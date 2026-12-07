@@ -12,6 +12,10 @@
        them on every apply. Managed entries are therefore appended to the live
        event arrays, skipping an event whose entry is already present.
 
+       toPrettyJson sorts keys, while other writers (Orca's hook installer) keep
+       their own order. When the merge changes nothing, the live text is emitted
+       as is, so a reordering alone never reads as drift.
+
        If the live file is ever corrupt (hand-edit, partial write), fromJson errors
        and apply stops on this target; recover with:
          rm ~/.claude/settings.json && chezmoi apply
@@ -44,4 +48,10 @@
   {{- end -}}
   {{- $_ := set $out "hooks" $merged -}}
 {{- end -}}
+{{- $unmerged := dict -}}
+{{- if trim $in -}}{{- $unmerged = $in | fromJson -}}{{- end -}}
+{{- if and (trim $in) (eq (toJson $out) (toJson $unmerged)) -}}
+{{- $in -}}
+{{- else -}}
 {{- $out | toPrettyJson -}}
+{{- end -}}
