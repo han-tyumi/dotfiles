@@ -50,6 +50,22 @@
           "icon": "https://cdn2.steamgriddb.com/icon/5dbc8390f17e019d300d5a162c3ce3bc.ico"
         }
       }
+    },
+    "yarg": {
+      "launcher": "standalone",
+      "exe": "D:\\YARC\\YARG Installs\\9818eb6a-1f11-4658-a752-df5180f6fa90\\installation\\YARG.exe",
+      "steam": {
+        "name": "YARG",
+        "launchOptions": "-download-location \"D:\\YARC\"",
+        "steamGridDb": 5452096,
+        "art": {
+          "portrait": "https://cdn2.steamgriddb.com/grid/3fdaa7c9ebcef10b7aefed75f3166a0c.png",
+          "wide": "https://cdn2.steamgriddb.com/grid/00ee071f7169f8c2b83b80f19e3b4f97.png",
+          "hero": "https://cdn2.steamgriddb.com/hero/6b3f17518b2688667707f5983b4a462c.png",
+          "logo": "https://cdn2.steamgriddb.com/logo/09a35bf932b814149cfdeb8f11ecc771.png",
+          "icon": "https://cdn2.steamgriddb.com/icon/fa80153c38c0265b4dbaaaabc54f7485.png"
+        }
+      }
     }
   }
 }
