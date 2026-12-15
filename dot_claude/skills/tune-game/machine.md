@@ -265,8 +265,10 @@ Without the eGPU the 890M renders, and a game tuned for the 9070 XT won't hold
 on it. `~/.config/gpu-profiles/gpu-profiles.json` (chezmoi source
 `dot_config/gpu-profiles/`) lists the GPUs by adapter-name pattern and, per
 game, its settings file and a profile per GPU: an RTSS `rtssLimit` and
-dotted-path `settings` for a JSON settings file (both optional, as is
-`settingsFile`). The `GpuProfiles` logon task
+dotted-path `settings` for a JSON settings file, or `SECTION.key` settings
+for an INI file (both optional, as is `settingsFile`). A JSON file is swapped
+whole; an INI file swaps only the keys the profiles name, because games such
+as Path of Exile 2 keep key bindings and UI options in the same file. The `GpuProfiles` logon task
 (registered unelevated by `run_onchange_after_45-gpu-profiles.ps1`) runs
 `switch-gpu-profile.ps1`, which picks the first GPU in the list that is working.
 The eGPU can't change while the machine is on, so once per logon is enough.

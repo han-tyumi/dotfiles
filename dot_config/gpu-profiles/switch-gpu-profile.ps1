@@ -10,7 +10,12 @@ logon task runs this once per boot.
 Switching saves the game's live settings file as the outgoing GPU's copy, then
 restores the incoming GPU's saved copy, so changes made in the game's menus
 stay with the GPU they were made on. A GPU with no saved copy yet gets the
-manifest's settings applied to the live file. -Reseed applies the manifest's
+manifest's settings applied to the live file.
+
+A JSON settings file is swapped whole, with settings keyed by dotted path. An
+INI file usually also holds key bindings and UI options that belong to every
+GPU, so only the keys the game's profiles name (SECTION.key) are saved and
+restored, and the rest of the file is left as it is. -Reseed applies the manifest's
 settings to the current GPU's file again, after the manifest changes. Each
 profile's rtssLimit sets the game's RTSS frame cap; watch-games.ps1 applies its
 panelHz while the game runs.
@@ -83,6 +88,60 @@ function Update-JsonFile([string] $settingsPath, $settings) {
   [IO.File]::WriteAllText($settingsPath, ($tabbedLines -join $lineEnding) + $trailingNewline, [Text.UTF8Encoding]::new($false))
 }
 
+function ConvertTo-IniValue($value) {
+  if ($value -is [bool]) { return $value.ToString().ToLowerInvariant() }
+  return [string] $value
+}
+
+function Split-IniKey([string] $path) {
+  $section, $key = $path.Split('.', 2)
+  if (-not $key) { throw "INI setting '$path' needs the form SECTION.key." }
+  return $section, $key
+}
+
+function Read-IniValues([string] $settingsPath, [string[]] $paths) {
+  $lines = [IO.File]::ReadAllLines($settingsPath)
+  $values = [ordered]@{}
+  foreach ($path in $paths) {
+    $section, $key = Split-IniKey $path
+    $currentSection = $null
+    foreach ($line in $lines) {
+      if ($line -match '^\s*\[(.+)\]\s*$') { $currentSection = $Matches[1]; continue }
+      if ($currentSection -eq $section -and $line.StartsWith("$key=")) { $values[$path] = $line.Substring($key.Length + 1); break }
+    }
+  }
+  return $values
+}
+
+# Keeps the file's byte order mark, line endings and key order; a missing key
+# goes at the end of its section.
+function Update-IniFile([string] $settingsPath, $settings) {
+  $bytes = [IO.File]::ReadAllBytes($settingsPath)
+  $hasBom = $bytes.Length -ge 3 -and $bytes[0] -eq 0xEF -and $bytes[1] -eq 0xBB -and $bytes[2] -eq 0xBF
+  $original = [IO.File]::ReadAllText($settingsPath)
+  $lineEnding = if ($original.Contains("`r`n")) { "`r`n" } else { "`n" }
+  $lines = [Collections.Generic.List[string]]::new([string[]] ($original -split "`r?`n"))
+  $trailingNewline = $lines.Count -gt 0 -and $lines[-1] -eq ''
+  if ($trailingNewline) { $lines.RemoveAt($lines.Count - 1) }
+
+  foreach ($path in $settings.Keys) {
+    $section, $key = Split-IniKey $path
+    $newLine = "$key=$(ConvertTo-IniValue $settings[$path])"
+    $sectionStart = $lines.FindIndex({ param($line) $line.Trim() -eq "[$section]" })
+    if ($sectionStart -lt 0) { throw "No [$section] section in $settingsPath." }
+    $sectionEnd = $sectionStart + 1
+    while ($sectionEnd -lt $lines.Count -and -not $lines[$sectionEnd].TrimStart().StartsWith('[')) { $sectionEnd++ }
+    $keyLine = -1
+    for ($lineIndex = $sectionStart + 1; $lineIndex -lt $sectionEnd; $lineIndex++) {
+      if ($lines[$lineIndex].StartsWith("$key=")) { $keyLine = $lineIndex; break }
+    }
+    if ($keyLine -ge 0) { $lines[$keyLine] = $newLine } else { $lines.Insert($sectionEnd, $newLine) }
+  }
+
+  $suffix = if ($trailingNewline) { $lineEnding } else { '' }
+  [IO.File]::WriteAllText($settingsPath, ($lines -join $lineEnding) + $suffix, [Text.UTF8Encoding]::new($hasBom))
+}
+
 function Set-RtssLimit([string] $exeName, [int] $limit) {
   $profilesDirectory = Join-Path ${env:ProgramFiles(x86)} 'RivaTuner Statistics Server\Profiles'
   if (-not (Test-Path -LiteralPath $profilesDirectory)) { return }
@@ -133,25 +192,40 @@ foreach ($gameKey in $manifest.games.Keys) {
     Write-SwitchLog "${gameKey}: no settings file at $settingsPath; skipped."
     continue
   }
-  $fileName = Split-Path -Leaf $settingsPath
+  $isIni = $settingsPath.EndsWith('.ini', [StringComparison]::OrdinalIgnoreCase)
+  $copyName = if ($isIni) { 'settings.json' } else { Split-Path -Leaf $settingsPath }
+  $managedIniKeys = if ($isIni) { @($game.profiles.Values | ForEach-Object { $_.settings.Keys } | Sort-Object -Unique) }
 
   if ($activeGpu -and $activeGpu -ne $targetGpu) {
     $outgoingDirectory = Join-Path $StoreDirectory "$gameKey\$activeGpu"
     New-Item -ItemType Directory -Force -Path $outgoingDirectory | Out-Null
-    Copy-Item -LiteralPath $settingsPath -Destination (Join-Path $outgoingDirectory $fileName) -Force
+    $outgoingCopy = Join-Path $outgoingDirectory $copyName
+    if ($isIni) {
+      Read-IniValues $settingsPath $managedIniKeys | ConvertTo-Json | Set-Content -LiteralPath $outgoingCopy -Encoding utf8
+    } else {
+      Copy-Item -LiteralPath $settingsPath -Destination $outgoingCopy -Force
+    }
   }
 
-  $savedCopy = Join-Path $StoreDirectory "$gameKey\$targetGpu\$fileName"
+  $savedCopy = Join-Path $StoreDirectory "$gameKey\$targetGpu\$copyName"
   if (-not $Reseed -and (Test-Path -LiteralPath $savedCopy)) {
-    Copy-Item -LiteralPath $savedCopy -Destination $settingsPath -Force
+    if ($isIni) {
+      Update-IniFile $settingsPath (Get-Content -Raw -LiteralPath $savedCopy | ConvertFrom-Json -AsHashtable)
+    } else {
+      Copy-Item -LiteralPath $savedCopy -Destination $settingsPath -Force
+    }
     $change = "restored the $targetGpu copy"
+  } elseif ($isIni) {
+    Update-IniFile $settingsPath $targetProfile.settings
+    $change = 'applied the manifest settings'
   } else {
     Update-JsonFile $settingsPath $targetProfile.settings
     $change = 'applied the manifest settings'
   }
   $state[$gameKey] = $targetGpu
   $from = if ($activeGpu) { $activeGpu } else { '(none)' }
-  Write-SwitchLog "${gameKey}: $from -> $targetGpu; $change, RTSS limit $($targetProfile.rtssLimit)."
+  $rtssNote = if ($targetProfile.rtssLimit) { ", RTSS limit $($targetProfile.rtssLimit)" } else { '' }
+  Write-SwitchLog "${gameKey}: $from -> $targetGpu; $change$rtssNote."
 }
 
 $state | ConvertTo-Json | Set-Content -LiteralPath $statePath -Encoding utf8

@@ -12,6 +12,46 @@
         "890m": { "panelHz": 40 }
       }
     },
+    "path-of-exile-2": {
+      "exe": "PathOfExileSteam.exe",
+      "settingsFile": "%USERPROFILE%\\Documents\\My Games\\Path of Exile 2\\poe2_production_Config.ini",
+      "profiles": {
+        "rx-9070-xt": {
+          "settings": {
+            "DISPLAY.shadow_type": "High",
+            "DISPLAY.light_quality": "2",
+            "DISPLAY.screenspace_effects": "2",
+            "DISPLAY.screenspace_effects_resolution": "2",
+            "DISPLAY.water_detail": "1",
+            "DISPLAY.upscale": "FSR",
+            "DISPLAY.upscale_quality": "UltraQuality",
+            "DISPLAY.upscale_resolution": "UltraQuality",
+            "DISPLAY.use_dynamic_resolution": "true",
+            "DISPLAY.dynamic_resolution_fps": "60",
+            "DISPLAY.use_dynamic_particle_culling2": "false",
+            "DISPLAY.framerate_limit": "60",
+            "DISPLAY.framerate_limit_enabled": "false"
+          }
+        },
+        "890m": {
+          "settings": {
+            "DISPLAY.shadow_type": "Low",
+            "DISPLAY.light_quality": "1",
+            "DISPLAY.screenspace_effects": "1",
+            "DISPLAY.screenspace_effects_resolution": "1",
+            "DISPLAY.water_detail": "0",
+            "DISPLAY.upscale": "FSR",
+            "DISPLAY.upscale_quality": "Balanced",
+            "DISPLAY.upscale_resolution": "Balanced",
+            "DISPLAY.use_dynamic_resolution": "true",
+            "DISPLAY.dynamic_resolution_fps": "60",
+            "DISPLAY.use_dynamic_particle_culling2": "true",
+            "DISPLAY.framerate_limit": "60",
+            "DISPLAY.framerate_limit_enabled": "true"
+          }
+        }
+      }
+    },
     "enshrouded": {
       "exe": "enshrouded.exe",
       "settingsFile": "%USERPROFILE%\\Saved Games\\keen games\\Enshrouded\\local_settings.json",
