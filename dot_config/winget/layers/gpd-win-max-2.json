@@ -5,9 +5,9 @@
     {
       "Packages": [
         { "PackageIdentifier": "Intel.PresentMon.Console" },
-        { "PackageIdentifier": "TechPowerUp.GPU-Z" },
-        { "PackageIdentifier": "REALiX.HWiNFO" },
-        { "PackageIdentifier": "Guru3D.RTSS" },
+        { "PackageIdentifier": "TechPowerUp.GPU-Z", "Scope": "machine" },
+        { "PackageIdentifier": "REALiX.HWiNFO", "Scope": "machine" },
+        { "PackageIdentifier": "Guru3D.RTSS", "Scope": "machine" },
         { "PackageIdentifier": "Microsoft.WinDbg" }
       ],
       "SourceDetails": {

@@ -10,8 +10,9 @@
 #   are moved into a stash first, then moved back if the upgrade failed to
 #   replace them; the stash is emptied on a later run once nothing holds them.
 # - Git for Windows refuses to upgrade while any Git Bash runs, and an agent
-#   session almost always has one. /SKIPIFINUSE turns that refusal into a clean
-#   skip, so the upgrade lands on the first run with no Git Bash open.
+#   session almost always has one. /SKIPIFINUSE (passed by the elevated task, or
+#   below when that task is absent) turns that refusal into a clean skip, so the
+#   upgrade lands on the first run with no Git Bash open.
 # - WSL needs elevation that a silent winget upgrade lacks; `wsl --update`
 #   prompts for it.
 # - Some winget builds report a portable's command alias as added without
@@ -29,6 +30,39 @@ if ($userPath.Contains('%') -and $environmentKey.GetValueKind('Path') -ne [Micro
   Write-Host 'apploi: restored the User PATH to REG_EXPAND_SZ so its %VAR% entries expand again (new shells pick it up)' -ForegroundColor Yellow
 }
 $environmentKey.Close()
+
+# Machine-wide packages (manifest entries with "Scope": "machine") upgrade first,
+# through the elevated task run_after_15-winget-elevated-task registers. Each
+# of their installers would otherwise raise its own UAC prompt in the
+# unelevated pass below, which then finds nothing of theirs left to upgrade.
+$elevatedTaskPath = '\dotfiles\'
+$elevatedTaskName = 'winget-elevated-upgrade'
+$elevatedTask = Get-ScheduledTask -TaskPath $elevatedTaskPath -TaskName $elevatedTaskName -ErrorAction SilentlyContinue
+if ($elevatedTask) {
+  Write-Host 'apploi: upgrading machine-wide packages through the elevated task...' -ForegroundColor Cyan
+  $taskStart = (Get-Date).AddSeconds(-1)
+  Start-ScheduledTask -TaskPath $elevatedTaskPath -TaskName $elevatedTaskName
+
+  # The task's run time updates a moment after the start request; one that has
+  # not started within 30 seconds never will, and a run is capped at an hour.
+  $startDeadline = (Get-Date).AddSeconds(30)
+  $finishDeadline = (Get-Date).AddMinutes(65)
+  do {
+    Start-Sleep -Seconds 2
+    $taskInfo = Get-ScheduledTaskInfo -TaskPath $elevatedTaskPath -TaskName $elevatedTaskName
+    $taskState = (Get-ScheduledTask -TaskPath $elevatedTaskPath -TaskName $elevatedTaskName).State
+    $taskStarted = $taskState -eq 'Running' -or $taskInfo.LastRunTime -ge $taskStart
+  } while (($taskState -eq 'Running' -or (-not $taskStarted -and (Get-Date) -lt $startDeadline)) -and (Get-Date) -lt $finishDeadline)
+  $elevatedLog = Join-Path $env:ProgramFiles 'dotfiles\winget-elevated\last-run.log'
+  if (Test-Path $elevatedLog) {
+    Get-Content $elevatedLog | Where-Object { $_ -notmatch ': (current|not installed)$' } | ForEach-Object { Write-Host "  $_" }
+  }
+  if (-not $taskStarted) {
+    Write-Warning 'The elevated upgrade task did not start; machine-wide packages fall through to the prompting pass below.'
+  } elseif ($taskInfo.LastTaskResult -ne 0) {
+    Write-Warning "The elevated upgrade task ended with $($taskInfo.LastTaskResult); see $elevatedLog."
+  }
+}
 
 $winget = Join-Path $env:LOCALAPPDATA 'Microsoft\WindowsApps\winget.exe'
 $commonArgs = @('--accept-package-agreements', '--accept-source-agreements', '--disable-interactivity')
@@ -78,7 +112,9 @@ Get-ChildItem $packageRoot -Directory -Filter "*$sourceSuffix" | ForEach-Object 
 
 & $winget upgrade --all --silent @commonArgs
 
-if (Test-UpgradeListed $upgradeList 'Git.Git') {
+if ((Test-UpgradeListed $upgradeList 'Git.Git') -and $taskStarted) {
+  Write-Host 'apploi: Git upgrade deferred: a Git Bash is running, so it lands on the next run with none open' -ForegroundColor Yellow
+} elseif (Test-UpgradeListed $upgradeList 'Git.Git') {
   $gitBefore = git --version
   & $winget upgrade --id Git.Git --exact --silent --custom '/SKIPIFINUSE' @commonArgs | Out-Null
   if ((git --version) -eq $gitBefore) {
@@ -104,6 +140,8 @@ foreach ($stashedFile in $stashedFiles) {
 $portableCommands = [ordered]@{
   'chezmoi.exe'   = "twpayne.chezmoi$sourceSuffix\chezmoi.exe"
   'claude.exe'    = "Anthropic.ClaudeCode$sourceSuffix\claude.exe"
+  'gh.exe'        = "GitHub.cli$sourceSuffix\bin\gh.exe"
+  'starship.exe'  = "Starship.Starship$sourceSuffix\starship.exe"
   'mise.exe'      = "jdx.mise$sourceSuffix\mise\bin\mise.exe"
   'mise-shim.exe' = "jdx.mise$sourceSuffix\mise\bin\mise-shim.exe"
 }

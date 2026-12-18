@@ -4,19 +4,19 @@
   "Sources": [
     {
       "Packages": [
-        { "PackageIdentifier": "Git.Git" },
-        { "PackageIdentifier": "GitHub.cli" },
+        { "PackageIdentifier": "Git.Git", "Scope": "machine" },
+        { "PackageIdentifier": "GitHub.cli", "Scope": "user" },
         { "PackageIdentifier": "twpayne.chezmoi" },
         { "PackageIdentifier": "jdx.mise" },
         { "PackageIdentifier": "Nushell.Nushell" },
-        { "PackageIdentifier": "Starship.Starship" },
+        { "PackageIdentifier": "Starship.Starship", "Scope": "user" },
         { "PackageIdentifier": "ajeetdsouza.zoxide" },
         { "PackageIdentifier": "junegunn.fzf" },
         { "PackageIdentifier": "sharkdp.bat" },
         { "PackageIdentifier": "eza-community.eza" },
         { "PackageIdentifier": "BurntSushi.ripgrep.MSVC" },
         { "PackageIdentifier": "M2Team.NanaZip" },
-        { "PackageIdentifier": "voidtools.Everything" },
+        { "PackageIdentifier": "voidtools.Everything", "Scope": "machine" },
         { "PackageIdentifier": "Microsoft.WindowsTerminal" },
         { "PackageIdentifier": "ZedIndustries.Zed" },
         { "PackageIdentifier": "Anthropic.Claude" },
@@ -24,7 +24,7 @@
         { "PackageIdentifier": "StablyAI.Orca" },
         { "PackageIdentifier": "Vivaldi.Vivaldi" },
         { "PackageIdentifier": "Bitwarden.Bitwarden" },
-        { "PackageIdentifier": "Tailscale.Tailscale" },
+        { "PackageIdentifier": "Tailscale.Tailscale", "Scope": "machine" },
         { "PackageIdentifier": "kangyu-california.PersistentWindows" },
         { "PackageIdentifier": "Blizzard.BattleNet" }
       ],

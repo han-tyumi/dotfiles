@@ -333,7 +333,11 @@ provisioned with **winget** and **mise** instead of Nix.
   `dot_config/winget/packages.json` plus each enabled layer's
   `dot_config/winget/layers/<layer>.json` with `--no-upgrade` (and verifies each declared
   package installed), then adds any missing pin from `dot_config/winget/pins.json` —
-  the apps left to their own updaters;
+  the apps left to their own updaters; `run_after_15-winget-elevated-task` keeps a
+  highest-privileges scheduled task, which runs an admin-only copy of
+  `elevated-upgrade.ps1`, in step with the manifest entries marked `"Scope": "machine"`,
+  so `apploi` upgrades them without a UAC prompt each (one prompt when the allowlist
+  changes; see `docs/windows.md`);
   `20-mise-install` runs `mise install` against the shared `dot_config/mise/config.toml.tmpl`
   and the layer fragments, both OS-gated down on Windows to the runtimes something
   there runs (node for the Orca skills' npx install, uv for the steam skill, bun for
@@ -364,7 +368,8 @@ provisioned with **winget** and **mise** instead of Nix.
   which stamps an agent's commits with the `Assisted-by:` trailer from
   `agent-identity` and runs beside each repository's own hooks). `.claude`
   applies on Windows too — settings.json (with the rtk hook, unix statusline, and
-  `/tmp` gated to macOS), the global CLAUDE.md, the portable `create-skill` skill,
+  `/tmp` gated to macOS), the global CLAUDE.md, the portable `create-skill` skill, the Windows-only
+  `maintenance` skill (`apploi` plus a read-only health check),
   (with the `personal` layer on) the `steam` and `character` skills, and (with the `gpd-win-max-2`
   layer on) the `tune-game` skill;
   the bash statusline, the agent-browser symlink, and the skills whose CLI only the

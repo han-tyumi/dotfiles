@@ -35,10 +35,12 @@ Documents
 .config/gpu-profiles
 .config/winutil
 .config/windows
+.claude/skills/maintenance
 .gitconfig
 .ssh/config
 .ssh/known_hosts.github
 10-winget-packages.ps1
+15-winget-elevated-task.ps1
 20-mise-install.ps1
 25-orca-skills.ps1
 30-nushell-activations.ps1

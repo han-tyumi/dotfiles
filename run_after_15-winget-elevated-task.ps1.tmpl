@@ -1,0 +1,113 @@
+{{ $manifestPaths := list "dot_config/winget/packages.json" -}}
+{{ range .layerList -}}
+{{ $layerManifest := printf "dot_config/winget/layers/%s.json" . -}}
+{{ if stat (joinPath $.chezmoi.sourceDir $layerManifest) -}}
+{{ $manifestPaths = append $manifestPaths $layerManifest -}}
+{{ end -}}
+{{ end -}}
+{{ $machinePackages := list -}}
+{{ range $manifestPaths -}}
+{{ range (index (include . | fromJson).Sources 0).Packages -}}
+{{ if eq (get . "Scope") "machine" -}}
+{{ $machinePackages = append $machinePackages .PackageIdentifier -}}
+{{ end -}}
+{{ end -}}
+{{ end -}}
+# Keep the elevated winget upgrade task in step with the manifests. Every
+# manifest entry with "Scope": "machine" (shared and enabled layers) is on its
+# allowlist. The task runs elevated-upgrade.ps1 with highest privileges, so
+# `apploi` upgrades those packages without a UAC prompt per installer.
+#
+# The task runs a copy kept in an admin-only folder under Program Files, never
+# the user-writable source. Installing or changing that copy takes one UAC
+# prompt, so a change to what runs elevated always needs the user's consent;
+# when the copy and the task already match, this does nothing. Kept PowerShell
+# 5.1-safe, like the other provisioners.
+$taskPath = '\dotfiles\'
+$taskName = 'winget-elevated-upgrade'
+$installDir = Join-Path $env:ProgramFiles 'dotfiles\winget-elevated'
+$runnerSource = Join-Path $env:USERPROFILE '.config\winget\elevated-upgrade.ps1'
+$allowlistText = @'
+{{ join "\n" $machinePackages }}
+'@ -replace "`r?`n", "`r`n"
+
+if (-not (Test-Path $runnerSource)) {
+  Write-Warning "Elevated upgrade runner not found at $runnerSource; re-run the apply."
+  exit 1
+}
+$runnerText = [IO.File]::ReadAllText($runnerSource)
+
+function Test-InstalledCopy {
+  $installedRunner = Join-Path $installDir 'elevated-upgrade.ps1'
+  $installedAllowlist = Join-Path $installDir 'allowlist.txt'
+  $task = Get-ScheduledTask -TaskPath $taskPath -TaskName $taskName -ErrorAction SilentlyContinue
+  return [bool]($task -and (Test-Path $installedRunner) -and (Test-Path $installedAllowlist) -and
+    [IO.File]::ReadAllText($installedRunner) -eq $runnerText -and
+    [IO.File]::ReadAllText($installedAllowlist) -eq $allowlistText)
+}
+
+if (Test-InstalledCopy) { exit 0 }
+
+# Stage the files for the elevated process, which accepts them only if their
+# hashes still match the ones fixed in its command line when the user consented.
+$stageDir = Join-Path $env:TEMP ('winget-elevated-' + [guid]::NewGuid().ToString())
+New-Item -ItemType Directory -Path $stageDir | Out-Null
+[IO.File]::WriteAllText((Join-Path $stageDir 'elevated-upgrade.ps1'), $runnerText)
+[IO.File]::WriteAllText((Join-Path $stageDir 'allowlist.txt'), $allowlistText)
+$runnerHash = (Get-FileHash -Algorithm SHA256 (Join-Path $stageDir 'elevated-upgrade.ps1')).Hash
+$allowlistHash = (Get-FileHash -Algorithm SHA256 (Join-Path $stageDir 'allowlist.txt')).Hash
+$errorPath = Join-Path $stageDir 'error.txt'
+
+$installer = @'
+$env:PSModulePath = [IO.Path]::Combine([Environment]::SystemDirectory, 'WindowsPowerShell\v1.0\Modules')
+$ErrorActionPreference = 'Stop'
+try {
+  $expectedHashes = @{ 'elevated-upgrade.ps1' = '__RUNNER_HASH__'; 'allowlist.txt' = '__ALLOWLIST_HASH__' }
+  [IO.Directory]::CreateDirectory('__INSTALL_DIR__') | Out-Null
+  foreach ($fileName in $expectedHashes.Keys) {
+    $installedPath = [IO.Path]::Combine('__INSTALL_DIR__', $fileName)
+    [IO.File]::Copy([IO.Path]::Combine('__STAGE_DIR__', $fileName), $installedPath, $true)
+    if ((Get-FileHash -Algorithm SHA256 $installedPath).Hash -ne $expectedHashes[$fileName]) {
+      [IO.File]::Delete($installedPath)
+      throw "$fileName changed after it was staged."
+    }
+  }
+  $powershellPath = [IO.Path]::Combine([Environment]::SystemDirectory, 'WindowsPowerShell\v1.0\powershell.exe')
+  $runnerPath = [IO.Path]::Combine('__INSTALL_DIR__', 'elevated-upgrade.ps1')
+  $action = New-ScheduledTaskAction -Execute $powershellPath -Argument "-NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$runnerPath`""
+  $principal = New-ScheduledTaskPrincipal -UserId ([Security.Principal.WindowsIdentity]::GetCurrent().Name) -LogonType Interactive -RunLevel Highest
+  $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit (New-TimeSpan -Hours 1) -MultipleInstances IgnoreNew
+  Register-ScheduledTask -TaskPath '__TASK_PATH__' -TaskName '__TASK_NAME__' -Action $action -Principal $principal -Settings $settings -Force `
+    -Description 'Upgrades the allowlisted machine-wide winget packages for apploi (dotfiles).' | Out-Null
+} catch {
+  [IO.File]::WriteAllText('__ERROR_PATH__', $_.Exception.Message)
+  exit 1
+}
+exit 0
+'@
+$installer = $installer.Replace('__RUNNER_HASH__', $runnerHash).Replace('__ALLOWLIST_HASH__', $allowlistHash).
+  Replace('__INSTALL_DIR__', $installDir).Replace('__STAGE_DIR__', $stageDir).
+  Replace('__TASK_PATH__', $taskPath).Replace('__TASK_NAME__', $taskName).Replace('__ERROR_PATH__', $errorPath)
+$encodedInstaller = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($installer))
+
+Write-Host 'winget: installing the elevated upgrade task (one UAC prompt)...' -ForegroundColor Cyan
+try {
+  $installProcess = Start-Process powershell.exe -Verb RunAs -Wait -PassThru -WindowStyle Hidden `
+    -ArgumentList '-NoProfile', '-NonInteractive', '-EncodedCommand', $encodedInstaller
+  $installExit = $installProcess.ExitCode
+} catch {
+  # A declined prompt lands here. Machine-wide upgrades keep prompting one by
+  # one until a later apply, which asks again, installs the task.
+  Write-Warning "Elevated upgrade task not installed: $($_.Exception.Message)"
+  Remove-Item -Recurse -Force $stageDir -ErrorAction SilentlyContinue
+  exit 0
+}
+
+$installError = if (Test-Path $errorPath) { Get-Content $errorPath -Raw } else { '' }
+Remove-Item -Recurse -Force $stageDir -ErrorAction SilentlyContinue
+if ($installExit -ne 0 -or -not (Test-InstalledCopy)) {
+  Write-Warning "Elevated upgrade task install failed (exit $installExit). $installError"
+  exit 1
+}
+Write-Host "winget: elevated upgrade task covers $(@($allowlistText -split "`r`n" | Where-Object { $_ }).Count) machine-wide package(s)." -ForegroundColor Cyan
+exit 0

@@ -43,6 +43,7 @@ targets.
 
 | Trigger | Scripts |
 |---|---|
+| `run_after` (every apply; acts only on a difference) | `15-winget-elevated-task` (the elevated upgrade task; one UAC prompt when its copy changes) |
 | `run_onchange` (re-runs when *its content* changes) | `10-winget` (install apps) · `20-mise` (runtimes, and mise's shims on the User PATH) · `30-nushell` (shell activations) · `35-registry-tweaks` (dev/privacy registry — self-elevates for the HKLM bits) |
 | `run_once` (once, then recorded) | `25-orca-skills` · `50-clone-hero-launcher` (personal layer) · `60-nerdfont` · `70-psfzf` |
 
@@ -63,8 +64,24 @@ goes through `upgrade.ps1`, which upgrades without anyone closing apps first:
   an upgrade pending are moved into `%TEMP%\winget-inuse` first. The old process
   keeps running from there; the new version starts next launch. A failed upgrade
   gets its files moved back.
+- **Machine-wide packages** (services, drivers and kernel tools: Tailscale,
+  Everything, Git, and the `gpd-win-max-2` layer's GPU-Z, HWiNFO and RTSS) are the
+  manifest entries marked `"Scope": "machine"`. Each of their installers would
+  raise its own UAC prompt, and the prompt focuses **No**, so a stray keypress
+  cancels it. They upgrade instead through a scheduled task,
+  `\dotfiles\winget-elevated-upgrade`, that runs with highest privileges and
+  takes no prompt. `upgrade.ps1` starts it before the unelevated pass and prints
+  its log. The task runs a copy of `elevated-upgrade.ps1` and its allowlist kept
+  in `C:\Program Files\dotfiles\winget-elevated`, which only administrators can
+  write, so nothing unelevated can change what runs elevated. That copy is
+  checked on every apply by `run_after_15-winget-elevated-task` and reinstalled,
+  with one UAC prompt, only when it differs. Adding a package to the allowlist
+  therefore always needs consent. Every other CLI is installed per-user
+  (`"Scope": "user"`, e.g. gh and starship as winget portables), which never
+  prompts. If the task is missing, as after a declined prompt, the machine-wide
+  packages fall back to the unelevated pass and prompt as before.
 - **Git** refuses to upgrade while any Git Bash runs — and an agent session nearly
-  always has one. It is pinned and upgraded on its own with `/SKIPIFINUSE`, which
+  always has one. It is pinned and upgraded by the elevated task with `/SKIPIFINUSE`, which
   turns the refusal into a clean skip; `apploi` reports it deferred and it lands on
   the first run with no Git Bash open (e.g. right after a reboot).
 - **WSL** needs elevation a silent winget upgrade lacks, so it goes through `wsl
