@@ -371,11 +371,13 @@ in
       ignores = [
         ".claude/*.local.md"
         ".claude/*.local.json"
+        "**/.claude/settings.local.json"
         ".env.local"
         ".mcp.local.json"
         ".scratch"
         "CLAUDE.local.md"
         "mise.local.toml"
+        "NUL"
       ];
     };
     java = {
