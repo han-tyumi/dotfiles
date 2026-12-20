@@ -1,0 +1,38 @@
+#!/bin/sh
+# Refuses a force push to, or a deletion of, the default branch. Git passes the
+# remote's name and URL as arguments and one line per ref on stdin.
+remote="$1"
+url="$2"
+
+# The remote knows its default branch even when the push names a URL, or when the
+# local record of it is missing or out of date.
+default_branch="$(git ls-remote --symref "$url" HEAD 2>/dev/null </dev/null |
+  sed -n 's|^ref: refs/heads/\(.*\)[[:space:]]HEAD$|\1|p')"
+if [ -z "$default_branch" ]; then
+  default_ref="$(git symbolic-ref --quiet "refs/remotes/$remote/HEAD" 2>/dev/null)"
+  default_branch="${default_ref#refs/remotes/"$remote"/}"
+fi
+[ -n "$default_branch" ] || default_branch=main
+
+# The local ref comes first and can hold spaces, as in `main@{1 hour ago}`, so the
+# other fields are taken from the end of the line.
+while IFS= read -r line; do
+  remote_oid="${line##* }"
+  line="${line% *}"
+  remote_ref="${line##* }"
+  line="${line% *}"
+  local_oid="${line##* }"
+  [ "$remote_ref" = "refs/heads/$default_branch" ] || continue
+  case "$local_oid" in
+    *[!0]*) ;;
+    *) echo "guard-push: refusing to delete $default_branch." >&2; exit 1 ;;
+  esac
+  case "$remote_oid" in
+    *[!0]*) ;;
+    *) continue ;;
+  esac
+  if ! git merge-base --is-ancestor "$remote_oid" "$local_oid" 2>/dev/null; then
+    echo "guard-push: refusing a push to $default_branch that is not a fast-forward." >&2
+    exit 1
+  fi
+done

@@ -1,0 +1,146 @@
+{
+  "id": "00000000-0000-4000-8000-000000000014",
+  "ok": true,
+  "result": {
+    "item": {
+      "uid": "00000000-0000-4000-8000-000000000009",
+      "number": 26,
+      "owner": {
+        "botId": "00000000-0000-4000-8000-000000000003",
+        "name": "Test Bot"
+      },
+      "assignee": {
+        "kind": "bot",
+        "botId": "00000000-0000-4000-8000-000000000003",
+        "name": "Test Bot"
+      },
+      "title": "Pick the heading",
+      "description": "Settle the wording of the guide.",
+      "doneMeans": null,
+      "status": "in_progress",
+      "chat": {
+        "id": "00000000-0000-4000-8000-000000000015",
+        "kind": "chat",
+        "title": "Job: octo-dev/widgets"
+      },
+      "madeBy": null,
+      "question": null,
+      "closeNote": null,
+      "wait": null,
+      "links": [
+        {
+          "kind": "dispatch",
+          "ref": "ctx_50da89878e2b",
+          "latest": "ctx_05dfa06a30e1",
+          "title": "Follow-up",
+          "state": "completed",
+          "agent": "claude",
+          "host": null,
+          "startedAt": 1797723724000,
+          "settledAt": 1797723729163,
+          "report": null,
+          "reason": null,
+          "pr": null
+        },
+        {
+          "kind": "dispatch",
+          "ref": "ctx_c9cbcf66ea11",
+          "latest": null,
+          "title": "Worker · item 26 implement",
+          "state": "completed",
+          "agent": "claude",
+          "host": null,
+          "startedAt": 1797723608000,
+          "settledAt": 1797723628705,
+          "report": null,
+          "reason": null,
+          "pr": null
+        }
+      ],
+      "version": 22,
+      "lastEventId": "e639",
+      "othersLastEventId": "e639",
+      "snoozedUntil": null,
+      "lastActivityAt": 1797723608826,
+      "createdAt": 1797720741737,
+      "updatedAt": 1797723608826,
+      "closedAt": null
+    },
+    "events": [
+      {
+        "id": "e582",
+        "kind": "made",
+        "actor": {
+          "kind": "bot",
+          "botId": "00000000-0000-4000-8000-000000000003",
+          "chatId": "00000000-0000-4000-8000-000000000010"
+        },
+        "data": {
+          "title": "Pick the heading",
+          "status": "planned",
+          "description": "Settle the wording of the guide.",
+          "actsFor": [
+            {
+              "kind": "owner"
+            }
+          ]
+        },
+        "at": 1797720741737
+      },
+      {
+        "id": "e608",
+        "kind": "commented",
+        "actor": {
+          "kind": "bot",
+          "botId": "00000000-0000-4000-8000-000000000003",
+          "chatId": "00000000-0000-4000-8000-000000000010"
+        },
+        "data": {
+          "text": "FACTORY dispatch k=1 max=6 role=implement row=routine model=claude-sonnet-5-5 effort=medium dispatch=ctx_50da89878e2b task=task_482d83288ce2 worktree=id:00000000-0000-4000-8000-000000000006::C:/Users/dev/orca/workspaces/widgets/f6-job created=yes state=ready lenses=none dropped=none need_ran=no fallback=none"
+        },
+        "at": 1797721116636
+      },
+      {
+        "id": "e638",
+        "kind": "reassigned",
+        "actor": {
+          "kind": "bot",
+          "botId": "00000000-0000-4000-8000-000000000003",
+          "chatId": "00000000-0000-4000-8000-000000000015"
+        },
+        "data": {
+          "from": {
+            "kind": "bot",
+            "botId": "00000000-0000-4000-8000-000000000003",
+            "name": "Test Bot"
+          },
+          "to": {
+            "kind": "bot",
+            "botId": "00000000-0000-4000-8000-000000000003",
+            "name": "Test Bot"
+          },
+          "note": "This chat takes the item over."
+        },
+        "at": 1797723607951
+      },
+      {
+        "id": "e639",
+        "kind": "linked",
+        "actor": {
+          "kind": "bot",
+          "botId": "00000000-0000-4000-8000-000000000003",
+          "chatId": "00000000-0000-4000-8000-000000000015"
+        },
+        "data": {
+          "links": [
+            "dispatch:ctx_c9cbcf66ea11"
+          ]
+        },
+        "at": 1797723608826
+      }
+    ]
+  },
+  "_meta": {
+    "runtimeId": "00000000-0000-4000-8000-000000000007"
+  }
+}

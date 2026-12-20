@@ -1,0 +1,22 @@
+{
+  "permissions": {
+    "deny": [
+      "mcp__*", "PowerShell", "Workflow", "ScheduleWakeup", "Agent", "AskUserQuestion", "ReportFindings", "ListAgents", "CronCreate", "CronDelete", "CronList", "EnterWorktree", "ExitWorktree", "Monitor", "NotebookEdit", "PushNotification", "RemoteTrigger", "SendMessage", "TaskStop", "WebFetch", "WebSearch", "ListMcpResourcesTool", "ReadMcpResourceTool", "ReadMcpResourceDirTool"
+    ]
+  },
+  "disableClaudeAiConnectors": true,
+  "enableArtifact": false,
+  "disableBundledSkills": true,
+  "skillOverrides": {
+    "character": "off", "create-skill": "off", "factory-worker": "off", "maintenance": "off", "steam": "off", "tune-game": "off", "orca-computer-use": "off", "android-widget-builder": "off", "built-in-browser": "off", "chrome-browser": "off", "computer-use": "off", "deep-research": "off", "anthropic-skills:deep-research": "off", "docs": "off", "docx": "off", "google-workspace": "off", "iphone-widget-builder": "off", "pdf": "off", "pptx": "off", "xlsx": "off", "dataviz": "off", "update-config": "off", "keybindings-help": "off", "code-review": "off", "simplify": "off", "fewer-permission-prompts": "off", "claude-approvals": "off", "loop": "off", "schedule": "off", "eval-builder": "off", "claude-api": "off", "workflow-authoring": "off", "run": "off", "plugin-authoring": "off", "init": "off", "security-review": "off", "sync": "off"
+  },
+  "claudeMdExcludes": [
+    "{{ .chezmoi.homeDir }}/.claude/CLAUDE.md",
+{{- if eq .chezmoi.os "windows" }}
+    "{{ .chezmoi.homeDir | replace "/" "\\\\" }}\\.claude\\CLAUDE.md",
+{{- end }}
+    "**/{{ base .chezmoi.homeDir }}/.claude/CLAUDE.md"
+  ],
+  "includeGitInstructions": false,
+  "outputStyle": "default"
+}

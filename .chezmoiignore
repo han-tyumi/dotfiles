@@ -21,6 +21,8 @@ docs/**
 .config/nix-darwin/modules/*/claude-permissions.json
 # Likewise the in-repo layers' AGENTS.md fragments, spliced into ~/.agents/AGENTS.md.
 .config/nix-darwin/modules/*/agents.md
+# The factory layer's repo rows are likewise read by a template, not applied.
+.config/nix-darwin/modules/*/factory-repos.toml
 # Paseo rewrites this file itself, migration flags and all, so a managed copy
 # would be reverted on every apply. Its declarative settings live in the work
 # layer, which jq-merges them into the same file for the same reason.
@@ -80,6 +82,12 @@ roc
 .chezmoiscripts/**
 1-mise-config.toml
 3-claude-mcp.sh
+{{ end -}}
+{{/* Orca creates the bot's folder and its bot.json itself, and refuses to adopt a
+     folder that already exists, so chezmoi manages the bot's files only once Orca
+     has created it. This gate cannot live in a layer manifest, which is included raw. */ -}}
+{{ if not (stat (joinPath .chezmoi.homeDir ".orca/bots/munt-machine/bot.json")) -}}
+.orca/bots/**
 {{ end -}}
 {{ range glob (joinPath .chezmoi.sourceDir ".chezmoilayers/*.ignore") -}}
 {{ $layer := trimSuffix ".ignore" (base .) -}}

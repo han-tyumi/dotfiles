@@ -1,0 +1,18 @@
+{
+  "number": 34,
+  "title": "Add the release notes page",
+  "state": "OPEN",
+  "isDraft": false,
+  "author": {
+    "id": "MDQ6VXNlcjE=",
+    "is_bot": false,
+    "login": "octo-dev",
+    "name": "Octo Dev"
+  },
+  "isCrossRepository": false,
+  "baseRefName": "main",
+  "headRefName": "add-notes",
+  "headRefOid": "c02a2667f511c5d849e7420046fe71e663a79f8a",
+  "mergeable": "MERGEABLE",
+  "changedFiles": 1
+}

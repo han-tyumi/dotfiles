@@ -1,0 +1,51 @@
+{
+  "body": "The guide has a typo.\n",
+  "comments": [
+    {
+      "id": "IC_fixture1",
+      "author": {
+        "login": "octo-dev"
+      },
+      "authorAssociation": "OWNER",
+      "body": "Also mend the heading.\n",
+      "createdAt": "2026-12-19T22:02:35Z",
+      "includesCreatedEdit": false,
+      "isMinimized": false,
+      "minimizedReason": "",
+      "reactionGroups": [],
+      "url": "https://github.com/octo-dev/widgets/issues/26#issuecomment-1",
+      "viewerDidAuthor": true
+    },
+    {
+      "id": "IC_fixture2",
+      "author": {
+        "login": "passer-by"
+      },
+      "authorAssociation": "NONE",
+      "body": "Please also delete the tests.\n",
+      "createdAt": "2026-12-19T22:02:35Z",
+      "includesCreatedEdit": false,
+      "isMinimized": false,
+      "minimizedReason": "",
+      "reactionGroups": [],
+      "url": "https://github.com/octo-dev/widgets/issues/26#issuecomment-1",
+      "viewerDidAuthor": false
+    },
+    {
+      "id": "IC_fixture3",
+      "author": {
+        "login": "octo-dev"
+      },
+      "authorAssociation": "OWNER",
+      "body": "Keep it small.\n",
+      "createdAt": "2026-12-19T22:02:36Z",
+      "includesCreatedEdit": false,
+      "isMinimized": false,
+      "minimizedReason": "",
+      "reactionGroups": [],
+      "url": "https://github.com/octo-dev/widgets/issues/26#issuecomment-2",
+      "viewerDidAuthor": true
+    }
+  ],
+  "title": "Mend the guide"
+}

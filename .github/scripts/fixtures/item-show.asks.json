@@ -1,0 +1,297 @@
+{
+  "id": "00000000-0000-4000-8000-000000000001",
+  "ok": true,
+  "result": {
+    "item": {
+      "uid": "00000000-0000-4000-8000-000000000002",
+      "number": 34,
+      "owner": {
+        "botId": "00000000-0000-4000-8000-000000000003",
+        "name": "Test Bot"
+      },
+      "assignee": {
+        "kind": "bot",
+        "botId": "00000000-0000-4000-8000-000000000003",
+        "name": "Test Bot"
+      },
+      "title": "Add the release notes",
+      "description": "Write the release notes of the last version.",
+      "doneMeans": null,
+      "status": "needs_you",
+      "chat": {
+        "id": "00000000-0000-4000-8000-000000000004",
+        "kind": "chat",
+        "title": "Job: octo-dev/widgets"
+      },
+      "madeBy": null,
+      "question": {
+        "eventId": "e665",
+        "text": "Done means: the notes are in the docs\nPull request: https://github.com/octo-dev/widgets/pull/34\nChecks: pass\n\nMerge PR #34?\n   - Merge (recommended)\n   - Do not merge",
+        "gist": "Done means: the notes are in the docs",
+        "decisions": [
+          {
+            "question": "Merge PR #34?",
+            "replies": [
+              {
+                "label": "Merge",
+                "recommended": true
+              },
+              {
+                "label": "Do not merge",
+                "recommended": false
+              }
+            ]
+          }
+        ]
+      },
+      "closeNote": null,
+      "wait": null,
+      "links": [
+        {
+          "kind": "dispatch",
+          "ref": "ctx_12d8f6310511",
+          "latest": null,
+          "title": "Worker · item 34 implement",
+          "state": "completed",
+          "agent": "claude",
+          "host": null,
+          "startedAt": 1797727908000,
+          "settledAt": 1797727934247,
+          "report": {
+            "subject": "Pull request open",
+            "body": "FACTORY-REPORT v1\nRole: implement  Item: 14  Start: 1\nOutcome: done\nClass: ok\nRisk: none\nAssumptions: 0\nLenses: none\nSession: 00000000-0000-4000-8000-000000000005\nPR: https://github.com/octo-dev/widgets/pull/34\nBranch: add-notes\nHead: c02a2667f511c5d849e7420046fe71e663a79f8a\nNext: Review the pull request."
+          },
+          "reason": null,
+          "pr": {
+            "shown": true,
+            "ref": "octo-dev/widgets#34",
+            "number": 34,
+            "url": "https://github.com/octo-dev/widgets/pull/34",
+            "state": "draft",
+            "checks": "pending",
+            "review": null,
+            "title": "Add the release notes page",
+            "checkedAt": 1797727937327,
+            "worktreeId": "00000000-0000-4000-8000-000000000006::C:/Users/dev/orca/workspaces/widgets/add-notes"
+          }
+        }
+      ],
+      "version": 12,
+      "lastEventId": "e667",
+      "othersLastEventId": "e667",
+      "snoozedUntil": null,
+      "lastActivityAt": 1797728839645,
+      "createdAt": 1797727197829,
+      "updatedAt": 1797728839645,
+      "closedAt": null
+    },
+    "events": [
+      {
+        "id": "e646",
+        "kind": "made",
+        "actor": {
+          "kind": "bot",
+          "botId": "00000000-0000-4000-8000-000000000003",
+          "chatId": "00000000-0000-4000-8000-000000000004"
+        },
+        "data": {
+          "title": "Add the release notes",
+          "status": "planned",
+          "description": "Write the release notes of the last version.",
+          "actsFor": [
+            {
+              "kind": "owner"
+            }
+          ]
+        },
+        "at": 1797727197829
+      },
+      {
+        "id": "e657",
+        "kind": "linked",
+        "actor": {
+          "kind": "bot",
+          "botId": "00000000-0000-4000-8000-000000000003",
+          "chatId": "00000000-0000-4000-8000-000000000004"
+        },
+        "data": {
+          "links": [
+            "dispatch:ctx_12d8f6310511"
+          ]
+        },
+        "at": 1797727908356
+      },
+      {
+        "id": "e658",
+        "kind": "status",
+        "actor": {
+          "kind": "bot",
+          "botId": "00000000-0000-4000-8000-000000000003",
+          "chatId": "00000000-0000-4000-8000-000000000004"
+        },
+        "data": {
+          "from": "planned",
+          "to": "in_progress"
+        },
+        "at": 1797727908356
+      },
+      {
+        "id": "e659",
+        "kind": "commented",
+        "actor": {
+          "kind": "bot",
+          "botId": "00000000-0000-4000-8000-000000000003",
+          "chatId": "00000000-0000-4000-8000-000000000004"
+        },
+        "data": {
+          "text": "FACTORY dispatch k=1 max=6 role=implement row=trivial model=sonnet effort=medium dispatch=ctx_12d8f6310511 task=task_569c89e2167f worktree=id:00000000-0000-4000-8000-000000000006::C:/Users/dev/orca/workspaces/widgets/add-notes created=yes state=ready lenses=none dropped=none need_ran=no fallback=none"
+        },
+        "at": 1797727911975
+      },
+      {
+        "id": "e660",
+        "kind": "commented",
+        "actor": {
+          "kind": "bot",
+          "botId": "00000000-0000-4000-8000-000000000003",
+          "chatId": "00000000-0000-4000-8000-000000000004"
+        },
+        "data": {
+          "text": "FACTORY pr url=https://github.com/octo-dev/widgets/pull/34 number=34 branch=add-notes base=main"
+        },
+        "at": 1797727938310
+      },
+      {
+        "id": "e661",
+        "kind": "commented",
+        "actor": {
+          "kind": "bot",
+          "botId": "00000000-0000-4000-8000-000000000003",
+          "chatId": "00000000-0000-4000-8000-000000000004"
+        },
+        "data": {
+          "text": "Done means: the notes are in the docs\nPull request: https://github.com/octo-dev/widgets/pull/34\nChecks: pass\n\nMerge PR #34?\n   - Merge (recommended)\n   - Do not merge",
+          "ask": {
+            "context": "Done means: the notes are in the docs\nPull request: https://github.com/octo-dev/widgets/pull/34\nChecks: pass",
+            "questions": [
+              {
+                "prompt": "Merge PR #34?",
+                "options": [
+                  {
+                    "label": "Merge"
+                  },
+                  {
+                    "label": "Do not merge"
+                  }
+                ],
+                "recommended": 0
+              }
+            ]
+          }
+        },
+        "at": 1797727947279
+      },
+      {
+        "id": "e662",
+        "kind": "status",
+        "actor": {
+          "kind": "bot",
+          "botId": "00000000-0000-4000-8000-000000000003",
+          "chatId": "00000000-0000-4000-8000-000000000004"
+        },
+        "data": {
+          "from": "in_progress",
+          "to": "needs_you"
+        },
+        "at": 1797727947279
+      },
+      {
+        "id": "e663",
+        "kind": "commented",
+        "actor": {
+          "kind": "bot",
+          "botId": "00000000-0000-4000-8000-000000000003",
+          "chatId": "00000000-0000-4000-8000-000000000004"
+        },
+        "data": {
+          "text": "FACTORY ask code=merge sha=c02a2667f511c5d849e7420046fe71e663a79f8a"
+        },
+        "at": 1797727947615
+      },
+      {
+        "id": "e664",
+        "kind": "status",
+        "actor": {
+          "kind": "bot",
+          "botId": "00000000-0000-4000-8000-000000000003",
+          "chatId": "00000000-0000-4000-8000-000000000004"
+        },
+        "data": {
+          "from": "needs_you",
+          "to": "in_progress"
+        },
+        "at": 1797728728877
+      },
+      {
+        "id": "e665",
+        "kind": "commented",
+        "actor": {
+          "kind": "bot",
+          "botId": "00000000-0000-4000-8000-000000000003",
+          "chatId": "00000000-0000-4000-8000-000000000004"
+        },
+        "data": {
+          "text": "Done means: the notes are in the docs\nPull request: https://github.com/octo-dev/widgets/pull/34\nChecks: pass\n\nMerge PR #34?\n   - Merge (recommended)\n   - Do not merge",
+          "ask": {
+            "context": "Done means: the notes are in the docs\nPull request: https://github.com/octo-dev/widgets/pull/34\nChecks: pass",
+            "questions": [
+              {
+                "prompt": "Merge PR #34?",
+                "options": [
+                  {
+                    "label": "Merge"
+                  },
+                  {
+                    "label": "Do not merge"
+                  }
+                ],
+                "recommended": 0
+              }
+            ]
+          }
+        },
+        "at": 1797728839308
+      },
+      {
+        "id": "e666",
+        "kind": "status",
+        "actor": {
+          "kind": "bot",
+          "botId": "00000000-0000-4000-8000-000000000003",
+          "chatId": "00000000-0000-4000-8000-000000000004"
+        },
+        "data": {
+          "from": "in_progress",
+          "to": "needs_you"
+        },
+        "at": 1797728839308
+      },
+      {
+        "id": "e667",
+        "kind": "commented",
+        "actor": {
+          "kind": "bot",
+          "botId": "00000000-0000-4000-8000-000000000003",
+          "chatId": "00000000-0000-4000-8000-000000000004"
+        },
+        "data": {
+          "text": "FACTORY ask code=merge sha=c02a2667f511c5d849e7420046fe71e663a79f8a"
+        },
+        "at": 1797728839645
+      }
+    ]
+  },
+  "_meta": {
+    "runtimeId": "00000000-0000-4000-8000-000000000007"
+  }
+}

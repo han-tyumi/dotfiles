@@ -1,0 +1,129 @@
+{{- /* The factory's policy. Every script reads it, and none edits it.
+
+       The layer fragments are spliced in below the static tables: in-repo layers
+       are read from the source tree and overlays from their clones, as for
+       ~/.agents/AGENTS.md. Each fragment holds [owners."<owner>"] and
+       [repos."<owner>/<name>"] tables only.
+
+       repos.local.toml comes last. It is the owner's own file beside the rendered
+       policy, outside git, and holds [repos."<owner>/<name>"] tables and one
+       [rates] table. The names of its repos are listed as local_repos, so the
+       scripts can tell them from the reviewed rows. */ -}}
+{{- $layerDirs := list -}}
+{{- range $layer := .layerList -}}
+{{-   $layerDirs = append $layerDirs (joinPath $.chezmoi.sourceDir "dot_config/nix-darwin/modules" $layer) -}}
+{{- end -}}
+{{- range $layer := .layerList -}}
+{{-   $layerDirs = append $layerDirs (joinPath $.chezmoi.homeDir ".config/nix-darwin/overlays" $layer) -}}
+{{- end -}}
+{{- $tables := list -}}
+{{- range $layerDir := $layerDirs -}}
+{{-   $fragment := joinPath $layerDir "factory-repos.toml.tmpl" -}}
+{{-   if stat $fragment -}}
+{{-     $rendered := output "chezmoi" "execute-template" (include $fragment) | trim -}}
+{{-     if $rendered -}}{{- $tables = append $tables $rendered -}}{{- end -}}
+{{-   end -}}
+{{- end -}}
+{{- $localRepos := list -}}
+{{- $localFile := joinPath .chezmoi.homeDir ".config/orca-factory/repos.local.toml" -}}
+{{- if stat $localFile -}}
+{{-   $localText := include $localFile -}}
+{{-   $localRepos = get (fromToml $localText) "repos" | default dict | keys | sortAlpha -}}
+{{-   $tables = append $tables ($localText | trim) -}}
+{{- end -}}
+[factory]
+bot = "Munt Machine"
+source_dir = {{ .chezmoi.sourceDir | quote }}
+owners = []
+local_repos = {{ $localRepos | toJson }}
+max_jobs = 2
+max_dispatches = 6
+max_reviews = 5
+max_waits = 4
+wait_minutes = 75
+max_consult_rounds = 3
+max_lenses = 3
+max_maintenance_open = 2
+max_intake_per_day = 10
+fable_gate = 90
+weekly_hold = 97
+digest_time = "08:30"
+intake_label = "factory"
+claimed_label = "factory-claimed"
+tested_orca_version = "1.4.314"
+
+[defaults]
+landing = "ask"
+intake = true
+merge_method = "squash"
+os = ["windows", "darwin"]
+events = "off"
+maintenance = "report"
+auto_admit = []
+request_comments = "none"
+lenses_off = []
+protected = [".github/**", "**/AGENTS.md", "**/CLAUDE.md", "**/.claude/**", "**/.agents/**", "**/.mcp.json"]
+
+[roster]
+lead = "Munt Machine"
+plan = "Nonagon Infinity"
+investigate = "People-Vultures"
+implement = "The Altered Beast"
+review = "The Lord of Lightning"
+verify = "Mr. Beat"
+security = "Inner Cell"
+docs = "The Reticent Raconteur"
+release = "Road Train"
+upkeep = "Big Fig Wasp"
+sweep = "Robot Stop"
+retro = "Gamma Knife"
+
+[kinds]
+ci-red = { role = "implement", row = "routine" }
+pins = { role = "implement", row = "trivial" }
+security = { role = "implement", row = "standard" }
+
+[path_tags]
+docs = ["**/*.md", "**/*.mdx", "**/*.rst", "docs/**"]
+ui = ["**/*.css", "**/*.scss", "**/*.html", "**/*.tsx", "**/*.jsx", "**/*.vue", "**/*.svelte"]
+deps = ["**/package.json", "**/package-lock.json", "**/bun.lock", "**/bun.lockb", "**/pnpm-lock.yaml", "**/yarn.lock", "**/Cargo.toml", "**/Cargo.lock", "**/go.mod", "**/go.sum", "**/build.zig.zon", "**/mise.toml", "**/.tool-versions", "**/flake.lock", "**/pyproject.toml", "**/uv.lock"]
+ci = [".github/workflows/**", ".github/actions/**"]
+security = ["**/.env*", "**/*secret*", "**/*credential*", "**/auth/**", "**/*.pem", "**/*.key"]
+
+[routing.implement]
+
+# trivial holds routine's values: Orca refuses the alias haiku with an effort. It keeps its name so a step-down is a one-line edit.
+trivial = { agent = "claude", model = "sonnet", effort = "medium" }
+routine = { agent = "claude", model = "sonnet", effort = "medium" }
+standard = { agent = "claude", model = "sonnet", effort = "high" }
+complex = { agent = "claude", model = "opus", effort = "high" }
+
+[routing.investigate]
+any = { agent = "claude", model = "opus", effort = "high" }
+
+[routing.plan]
+
+# xhigh needs a measured gain, and nothing measures one for planning. The epic fallback is the table's only xhigh.
+job = { agent = "claude", model = "opus", effort = "high" }
+epic = { agent = "claude", model = "fable", effort = "high", fallback_model = "opus", fallback_effort = "xhigh" }
+
+[routing.review]
+light = { agent = "claude", model = "sonnet", effort = "high" }
+deep = { agent = "claude", model = "opus", effort = "high" }
+
+# The risk fallback runs when the shared limit is nearly spent, so it stays at high.
+risk = { agent = "claude", model = "fable", effort = "high", fallback_model = "opus", fallback_effort = "high" }
+
+[lead]
+model = "opus"
+effort = "medium"
+
+[runs]
+
+# The full id passes Orca's launch check; the alias haiku with an effort does not.
+model = "claude-haiku-5-5"
+effort = "medium"
+{{- if $tables }}
+
+{{ join "\n\n" $tables }}
+{{- end }}

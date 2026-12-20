@@ -1,0 +1,179 @@
+{
+  "id": "00000000-0000-4000-8000-000000000019",
+  "ok": true,
+  "result": {
+    "item": {
+      "uid": "00000000-0000-4000-8000-000000000017",
+      "number": 22,
+      "owner": {
+        "botId": "00000000-0000-4000-8000-000000000003",
+        "name": "Test Bot"
+      },
+      "assignee": {
+        "kind": "bot",
+        "botId": "00000000-0000-4000-8000-000000000003",
+        "name": "Test Bot"
+      },
+      "title": "Count the pages",
+      "description": "An item with more than one page of events.",
+      "doneMeans": null,
+      "status": "in_progress",
+      "chat": {
+        "id": "00000000-0000-4000-8000-000000000018",
+        "kind": "chat",
+        "title": "Job: octo-dev/widgets"
+      },
+      "madeBy": null,
+      "question": null,
+      "closeNote": null,
+      "wait": null,
+      "links": [],
+      "version": 58,
+      "lastEventId": "e580",
+      "othersLastEventId": "e580",
+      "snoozedUntil": null,
+      "lastActivityAt": 1797720220598,
+      "createdAt": 1797720086398,
+      "updatedAt": 1797720220598,
+      "closedAt": null
+    },
+    "events": [
+      {
+        "id": "e573",
+        "kind": "commented",
+        "actor": {
+          "kind": "bot",
+          "botId": "00000000-0000-4000-8000-000000000003",
+          "chatId": "00000000-0000-4000-8000-000000000018"
+        },
+        "data": {
+          "text": "Comment 50"
+        },
+        "at": 1797720217713
+      },
+      {
+        "id": "e574",
+        "kind": "commented",
+        "actor": {
+          "kind": "bot",
+          "botId": "00000000-0000-4000-8000-000000000003",
+          "chatId": "00000000-0000-4000-8000-000000000018"
+        },
+        "data": {
+          "text": "Comment 51"
+        },
+        "at": 1797720218026
+      },
+      {
+        "id": "e575",
+        "kind": "commented",
+        "actor": {
+          "kind": "bot",
+          "botId": "00000000-0000-4000-8000-000000000003",
+          "chatId": "00000000-0000-4000-8000-000000000018"
+        },
+        "data": {
+          "text": "FACTORY dispatch k=5 max=6 role=implement row=routine model=sonnet effort=medium dispatch=ctx_95f97e14f04d task=task_26ca1fd722f4 worktree=none created=no state=ready lenses=none dropped=none need_ran=no fallback=none stopped=none"
+        },
+        "at": 1797720218337
+      },
+      {
+        "id": "e576",
+        "kind": "commented",
+        "actor": {
+          "kind": "bot",
+          "botId": "00000000-0000-4000-8000-000000000003",
+          "chatId": "00000000-0000-4000-8000-000000000018"
+        },
+        "data": {
+          "text": "Comment 53"
+        },
+        "at": 1797720218659
+      },
+      {
+        "id": "e577",
+        "kind": "commented",
+        "actor": {
+          "kind": "bot",
+          "botId": "00000000-0000-4000-8000-000000000003",
+          "chatId": "00000000-0000-4000-8000-000000000018"
+        },
+        "data": {
+          "text": "Comment 54"
+        },
+        "at": 1797720218980
+      },
+      {
+        "id": "e578",
+        "kind": "commented",
+        "actor": {
+          "kind": "bot",
+          "botId": "00000000-0000-4000-8000-000000000003",
+          "chatId": "00000000-0000-4000-8000-000000000018"
+        },
+        "data": {
+          "text": "Comment 55"
+        },
+        "at": 1797720219305
+      },
+      {
+        "id": "e579",
+        "kind": "linked",
+        "actor": {
+          "kind": "bot",
+          "botId": "00000000-0000-4000-8000-000000000003",
+          "chatId": "00000000-0000-4000-8000-000000000018"
+        },
+        "data": {
+          "links": [
+            "dispatch:ctx_00906b27b38e"
+          ]
+        },
+        "at": 1797720220598
+      },
+      {
+        "id": "e580",
+        "kind": "status",
+        "actor": {
+          "kind": "bot",
+          "botId": "00000000-0000-4000-8000-000000000003",
+          "chatId": "00000000-0000-4000-8000-000000000018"
+        },
+        "data": {
+          "from": "planned",
+          "to": "in_progress"
+        },
+        "at": 1797720220598
+      },
+      {
+        "id": "e581",
+        "kind": "commented",
+        "actor": {
+          "kind": "bot",
+          "botId": "00000000-0000-4000-8000-000000000003",
+          "chatId": "00000000-0000-4000-8000-000000000018"
+        },
+        "data": {
+          "text": "Comment 56"
+        },
+        "at": 1797720221598
+      },
+      {
+        "id": "e582",
+        "kind": "commented",
+        "actor": {
+          "kind": "bot",
+          "botId": "00000000-0000-4000-8000-000000000003",
+          "chatId": "00000000-0000-4000-8000-000000000018"
+        },
+        "data": {
+          "text": "FACTORY dispatch k=6 max=6 role=review row=light model=sonnet effort=medium dispatch=ctx_4559a9b1885e task=task_dff122f2814d worktree=none created=no state=ready lenses=none dropped=none need_ran=no fallback=none stopped=none"
+        },
+        "at": 1797720221598
+      }
+    ]
+  },
+  "_meta": {
+    "runtimeId": "00000000-0000-4000-8000-000000000007"
+  }
+}

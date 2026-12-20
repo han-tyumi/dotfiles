@@ -1,0 +1,19 @@
+{
+  "data": {
+    "repository": {
+      "isPrivate": true,
+      "hasVulnerabilityAlertsEnabled": false,
+      "defaultBranchRef": {
+        "name": "main",
+        "target": {
+          "oid": "778bfef6ef06e613afbb80df50d08915b55f0bc9",
+          "committedDate": "2026-12-19T21:58:23Z",
+          "statusCheckRollup": null
+        }
+      },
+      "vulnerabilityAlerts": {
+        "totalCount": 0
+      }
+    }
+  }
+}

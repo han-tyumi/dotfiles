@@ -1,0 +1,264 @@
+{
+  "id": "00000000-0000-4000-8000-000000000008",
+  "ok": true,
+  "result": {
+    "item": {
+      "uid": "00000000-0000-4000-8000-000000000009",
+      "number": 26,
+      "owner": {
+        "botId": "00000000-0000-4000-8000-000000000003",
+        "name": "Test Bot"
+      },
+      "assignee": {
+        "kind": "bot",
+        "botId": "00000000-0000-4000-8000-000000000003",
+        "name": "Test Bot"
+      },
+      "title": "Pick the heading",
+      "description": "Settle the wording of the guide.",
+      "doneMeans": null,
+      "status": "in_progress",
+      "chat": {
+        "id": "00000000-0000-4000-8000-000000000010",
+        "kind": "chat",
+        "title": "Job: octo-dev/widgets"
+      },
+      "madeBy": null,
+      "question": null,
+      "closeNote": null,
+      "wait": null,
+      "links": [],
+      "version": 13,
+      "lastEventId": "e606",
+      "othersLastEventId": "e606",
+      "snoozedUntil": null,
+      "lastActivityAt": 1797721024275,
+      "createdAt": 1797720741737,
+      "updatedAt": 1797721024275,
+      "closedAt": null
+    },
+    "events": [
+      {
+        "id": "e582",
+        "kind": "made",
+        "actor": {
+          "kind": "bot",
+          "botId": "00000000-0000-4000-8000-000000000003",
+          "chatId": "00000000-0000-4000-8000-000000000010"
+        },
+        "data": {
+          "title": "Pick the heading",
+          "status": "planned",
+          "description": "Settle the wording of the guide.",
+          "actsFor": [
+            {
+              "kind": "owner"
+            }
+          ]
+        },
+        "at": 1797720741737
+      },
+      {
+        "id": "e588",
+        "kind": "commented",
+        "actor": {
+          "kind": "bot",
+          "botId": "00000000-0000-4000-8000-000000000003",
+          "chatId": "00000000-0000-4000-8000-000000000010"
+        },
+        "data": {
+          "text": "The guide names one colour.\n\nWhich colour should the guide name?\n   - Red (recommended)\n   - Green\n   - Stop",
+          "ask": {
+            "context": "The guide names one colour.",
+            "questions": [
+              {
+                "prompt": "Which colour should the guide name?",
+                "options": [
+                  {
+                    "label": "Red"
+                  },
+                  {
+                    "label": "Green"
+                  },
+                  {
+                    "label": "Stop"
+                  }
+                ],
+                "recommended": 0
+              }
+            ]
+          }
+        },
+        "at": 1797720785133
+      },
+      {
+        "id": "e589",
+        "kind": "status",
+        "actor": {
+          "kind": "bot",
+          "botId": "00000000-0000-4000-8000-000000000003",
+          "chatId": "00000000-0000-4000-8000-000000000010"
+        },
+        "data": {
+          "from": "planned",
+          "to": "needs_you"
+        },
+        "at": 1797720785133
+      },
+      {
+        "id": "e593",
+        "kind": "commented",
+        "actor": {
+          "kind": "owner"
+        },
+        "data": {
+          "text": "Red",
+          "requestId": "00000000-0000-4000-8000-000000000011",
+          "answers": "e588"
+        },
+        "at": 1797720838714
+      },
+      {
+        "id": "e594",
+        "kind": "status",
+        "actor": {
+          "kind": "owner"
+        },
+        "data": {
+          "from": "needs_you",
+          "to": "in_progress",
+          "cause": "answer"
+        },
+        "at": 1797720838714
+      },
+      {
+        "id": "e595",
+        "kind": "commented",
+        "actor": {
+          "kind": "bot",
+          "botId": "00000000-0000-4000-8000-000000000003",
+          "chatId": "00000000-0000-4000-8000-000000000010"
+        },
+        "data": {
+          "text": "Noted: Red"
+        },
+        "at": 1797720840036
+      },
+      {
+        "id": "e599",
+        "kind": "commented",
+        "actor": {
+          "kind": "bot",
+          "botId": "00000000-0000-4000-8000-000000000003",
+          "chatId": "00000000-0000-4000-8000-000000000010"
+        },
+        "data": {
+          "text": "The guide needs a heading.\n\nWhich word should the heading use?\n   - Begin (recommended)\n   - Prepare\n   - Stop",
+          "ask": {
+            "context": "The guide needs a heading.",
+            "questions": [
+              {
+                "prompt": "Which word should the heading use?",
+                "options": [
+                  {
+                    "label": "Begin"
+                  },
+                  {
+                    "label": "Prepare"
+                  },
+                  {
+                    "label": "Stop"
+                  }
+                ],
+                "recommended": 0
+              }
+            ]
+          }
+        },
+        "at": 1797720894052
+      },
+      {
+        "id": "e600",
+        "kind": "status",
+        "actor": {
+          "kind": "bot",
+          "botId": "00000000-0000-4000-8000-000000000003",
+          "chatId": "00000000-0000-4000-8000-000000000010"
+        },
+        "data": {
+          "from": "in_progress",
+          "to": "needs_you"
+        },
+        "at": 1797720894052
+      },
+      {
+        "id": "e602",
+        "kind": "commented",
+        "actor": {
+          "kind": "owner"
+        },
+        "data": {
+          "text": "None of these. Use First steps.",
+          "requestId": "00000000-0000-4000-8000-000000000012",
+          "answers": "e599"
+        },
+        "at": 1797720988645
+      },
+      {
+        "id": "e603",
+        "kind": "status",
+        "actor": {
+          "kind": "owner"
+        },
+        "data": {
+          "from": "needs_you",
+          "to": "in_progress",
+          "cause": "answer"
+        },
+        "at": 1797720988645
+      },
+      {
+        "id": "e604",
+        "kind": "commented",
+        "actor": {
+          "kind": "bot",
+          "botId": "00000000-0000-4000-8000-000000000003",
+          "chatId": "00000000-0000-4000-8000-000000000010"
+        },
+        "data": {
+          "text": "Noted: First steps."
+        },
+        "at": 1797720990138
+      },
+      {
+        "id": "e605",
+        "kind": "commented",
+        "actor": {
+          "kind": "owner"
+        },
+        "data": {
+          "text": "A remark that answers nothing.",
+          "requestId": "00000000-0000-4000-8000-000000000013",
+          "plain": true
+        },
+        "at": 1797721022876
+      },
+      {
+        "id": "e606",
+        "kind": "commented",
+        "actor": {
+          "kind": "bot",
+          "botId": "00000000-0000-4000-8000-000000000003",
+          "chatId": "00000000-0000-4000-8000-000000000010"
+        },
+        "data": {
+          "text": "Noted: a second remark."
+        },
+        "at": 1797721024275
+      }
+    ]
+  },
+  "_meta": {
+    "runtimeId": "00000000-0000-4000-8000-000000000007"
+  }
+}

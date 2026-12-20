@@ -1,0 +1,76 @@
+{
+  "id": "00000000-0000-4000-8000-000000000033",
+  "ok": true,
+  "result": {
+    "repos": [
+      {
+        "id": "00000000-0000-4000-8000-000000000006",
+        "path": "C:/Users/dev/ghq/github.com/octo-dev/widgets",
+        "displayName": "widgets",
+        "badgeColor": "#737373",
+        "addedAt": 1797716725145,
+        "kind": "git",
+        "externalWorktreeVisibilityLegacy": false,
+        "gitUsername": "octo-dev",
+        "repoIcon": {
+          "type": "image",
+          "src": "https://github.com/octo-dev.png?size=64",
+          "source": "github",
+          "label": "octo-dev/widgets"
+        },
+        "upstream": null,
+        "gitRemoteIdentity": {
+          "canonicalKey": "github.com/octo-dev/widgets",
+          "remoteName": "origin",
+          "remoteUrl": "https://github.com/octo-dev/widgets.git"
+        },
+        "hookSettings": {
+          "mode": "auto",
+          "setupRunPolicy": "run-by-default",
+          "setupAgentStartupPolicy": "start-immediately",
+          "scripts": {
+            "setup": "",
+            "archive": ""
+          }
+        },
+        "externalWorktreeVisibility": "hide"
+      },
+      {
+        "id": "00000000-0000-4000-8000-000000000034",
+        "path": "C:/Users/dev/.local/share/dotfiles",
+        "displayName": "dotfiles",
+        "badgeColor": "#737373",
+        "addedAt": 1794000000000,
+        "kind": "git",
+        "externalWorktreeVisibilityLegacy": false,
+        "gitUsername": "octo-dev",
+        "repoIcon": {
+          "type": "image",
+          "src": "https://github.com/octo-dev.png?size=64",
+          "source": "github",
+          "label": "octo-dev/dotfiles"
+        },
+        "upstream": null,
+        "gitRemoteIdentity": {
+          "canonicalKey": "github.com/octo-dev/dotfiles",
+          "remoteName": "origin",
+          "remoteUrl": "https://github.com/octo-dev/dotfiles.git"
+        },
+        "projectHostSetupMethod": "imported-existing-folder",
+        "hookSettings": {
+          "mode": "auto",
+          "setupRunPolicy": "run-by-default",
+          "setupAgentStartupPolicy": "start-immediately",
+          "scripts": {
+            "setup": "",
+            "archive": ""
+          }
+        },
+        "externalWorktreeVisibility": "hide"
+      }
+    ]
+  },
+  "_meta": {
+    "runtimeId": "00000000-0000-4000-8000-000000000007"
+  }
+}

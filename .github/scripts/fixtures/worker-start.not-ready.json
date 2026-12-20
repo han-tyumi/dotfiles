@@ -1,0 +1,120 @@
+{
+  "id": "00000000-0000-4000-8000-000000000028",
+  "ok": true,
+  "result": {
+    "runId": "run_6cb9719b6298",
+    "taskId": "task_1b0a3529250a",
+    "dispatchId": "ctx_875112bf8d51",
+    "state": "outcome_unknown",
+    "stage": "turn_start_unobserved",
+    "turnStart": "unobserved",
+    "lastError": "The dispatch preamble was accepted, but the agent had not started to take it. It is delivered when the agent starts; if the worker then reports, this Dispatch settles normally.",
+    "setup": {
+      "requested": "inherit",
+      "effective": "skip",
+      "source": "orchestration_default",
+      "hookFound": false,
+      "startupPolicy": "start-immediately",
+      "state": "not_configured"
+    },
+    "launch": {
+      "requested": {
+        "agent": "claude",
+        "model": "sonnet",
+        "effort": "medium"
+      },
+      "effective": {
+        "agent": "claude",
+        "model": "sonnet",
+        "effort": "medium"
+      }
+    },
+    "mode": {
+      "mode": "structured",
+      "preferred": "structured",
+      "reason": "chat_lineage",
+      "detail": "Started a structured chat session worker. Workers started from a persistent agent's home, and their workers, run as structured chat sessions."
+    },
+    "timeoutMs": 1,
+    "effects": [
+      {
+        "kind": "worktree",
+        "action": "created_child",
+        "id": "00000000-0000-4000-8000-000000000006::C:/Users/dev/orca/workspaces/widgets/f44-job",
+        "name": "f44-job",
+        "createdAt": 1797720221703,
+        "hostScope": "{\"kind\":\"local\",\"hostId\":\"local\"}"
+      },
+      {
+        "kind": "setup",
+        "action": "skip",
+        "requested": "inherit",
+        "effective": "skip",
+        "source": "orchestration_default",
+        "hookFound": false,
+        "startupPolicy": "start-immediately",
+        "state": "not_configured"
+      },
+      {
+        "kind": "terminal",
+        "role": "agent",
+        "action": "created",
+        "id": "structworker_fc7693d83543-0000-4000-8000-000000000029",
+        "sessionId": "00000000-0000-4000-8000-000000000030",
+        "surface": "background"
+      },
+      {
+        "kind": "dispatch_input",
+        "role": "agent",
+        "id": "structworker_fc7693d83543-0000-4000-8000-000000000029",
+        "state": "accepted"
+      },
+      {
+        "kind": "dispatch_input",
+        "role": "agent",
+        "id": "structworker_fc7693d83543-0000-4000-8000-000000000029",
+        "state": "turn_unobserved"
+      }
+    ],
+    "residualResources": [
+      {
+        "kind": "worktree",
+        "action": "created_child",
+        "id": "00000000-0000-4000-8000-000000000006::C:/Users/dev/orca/workspaces/widgets/f44-job",
+        "name": "f44-job",
+        "createdAt": 1797720221703,
+        "hostScope": "{\"kind\":\"local\",\"hostId\":\"local\"}"
+      },
+      {
+        "kind": "terminal",
+        "role": "agent",
+        "action": "created",
+        "id": "structworker_fc7693d83543-0000-4000-8000-000000000029",
+        "sessionId": "00000000-0000-4000-8000-000000000030",
+        "surface": "background"
+      }
+    ],
+    "nextCommands": [
+      "orca orchestration worker-show --dispatch ctx_875112bf8d51 --json",
+      "orca orchestration worker-abandon --dispatch ctx_875112bf8d51 --json"
+    ],
+    "keepOpenByDefault": false,
+    "run": {
+      "id": "run_6cb9719b6298",
+      "objective": "Mend the parser",
+      "created": true
+    },
+    "linkedItem": {
+      "number": 22,
+      "title": "Mend the parser",
+      "chatTitle": "Job: octo-dev/widgets"
+    },
+    "mutation": {
+      "requestId": "00000000-0000-4000-8000-000000000031",
+      "replayed": false
+    }
+  },
+  "_meta": {
+    "runtimeId": "00000000-0000-4000-8000-000000000007"
+  }
+}

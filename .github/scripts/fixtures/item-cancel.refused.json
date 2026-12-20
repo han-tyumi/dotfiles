@@ -1,0 +1,25 @@
+{
+  "id": "00000000-0000-4000-8000-000000000032",
+  "ok": false,
+  "error": {
+    "code": "item_has_open_work",
+    "message": "Item 45 still has open work attached:\n- Live worker: dispatch:ctx_09d44ab4ba88 (Worker · item 45 implement · working)\nFinish or stop this work first, or pass `--force` with `--reason '...'` if dropping it is intentional.",
+    "data": {
+      "openWork": {
+        "pullRequests": [],
+        "workers": [
+          {
+            "ref": "ctx_09d44ab4ba88",
+            "latest": null,
+            "title": "Worker · item 45 implement",
+            "state": "working"
+          }
+        ],
+        "automations": []
+      }
+    }
+  },
+  "_meta": {
+    "runtimeId": "00000000-0000-4000-8000-000000000007"
+  }
+}

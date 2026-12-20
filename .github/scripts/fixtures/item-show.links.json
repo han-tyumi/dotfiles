@@ -1,0 +1,197 @@
+{
+  "id": "00000000-0000-4000-8000-000000000020",
+  "ok": true,
+  "result": {
+    "item": {
+      "uid": "00000000-0000-4000-8000-000000000021",
+      "number": 24,
+      "owner": {
+        "botId": "00000000-0000-4000-8000-000000000003",
+        "name": "Test Bot"
+      },
+      "assignee": {
+        "kind": "bot",
+        "botId": "00000000-0000-4000-8000-000000000003",
+        "name": "Test Bot"
+      },
+      "title": "Mend the parser",
+      "description": "Mend the parser of the widget list.",
+      "doneMeans": null,
+      "status": "in_progress",
+      "chat": {
+        "id": "00000000-0000-4000-8000-000000000022",
+        "kind": "chat",
+        "title": "Job: octo-dev/widgets"
+      },
+      "madeBy": null,
+      "question": null,
+      "closeNote": null,
+      "wait": null,
+      "links": [
+        {
+          "kind": "dispatch",
+          "ref": "ctx_9a987235f139",
+          "latest": "ctx_8c9a40539a86",
+          "title": "Follow-up",
+          "state": "completed",
+          "agent": "claude",
+          "host": null,
+          "startedAt": 1797720819000,
+          "settledAt": 1797720826283,
+          "report": null,
+          "reason": null,
+          "pr": null
+        },
+        {
+          "kind": "dispatch",
+          "ref": "ctx_7b0fab5b47d1",
+          "latest": null,
+          "title": "Worker · implement",
+          "state": "failed",
+          "agent": "claude",
+          "host": null,
+          "startedAt": 1797720755000,
+          "settledAt": 1797720760622,
+          "report": null,
+          "reason": "the check failed",
+          "pr": null
+        },
+        {
+          "kind": "dispatch",
+          "ref": "ctx_f67bd40e6fd6",
+          "latest": null,
+          "title": "Worker · implement",
+          "state": "failed",
+          "agent": "claude",
+          "host": null,
+          "startedAt": 1797720822000,
+          "settledAt": 1797720826790,
+          "report": null,
+          "reason": "the check failed",
+          "pr": null
+        },
+        {
+          "kind": "dispatch",
+          "ref": "ctx_438af197dcdb",
+          "latest": "ctx_171798b68972",
+          "title": "New messages",
+          "state": "completed",
+          "agent": "claude",
+          "host": null,
+          "startedAt": 1797720900000,
+          "settledAt": 1797720932921,
+          "report": null,
+          "reason": null,
+          "pr": null
+        }
+      ],
+      "version": 9,
+      "lastEventId": "e601",
+      "othersLastEventId": "e601",
+      "snoozedUntil": null,
+      "lastActivityAt": 1797720963879,
+      "createdAt": 1797720095311,
+      "updatedAt": 1797720963879,
+      "closedAt": null
+    },
+    "events": [
+      {
+        "id": "e522",
+        "kind": "made",
+        "actor": {
+          "kind": "bot",
+          "botId": "00000000-0000-4000-8000-000000000003",
+          "chatId": "00000000-0000-4000-8000-000000000022"
+        },
+        "data": {
+          "title": "Mend the parser",
+          "status": "planned",
+          "description": "Mend the parser of the widget list.",
+          "actsFor": [
+            {
+              "kind": "owner"
+            }
+          ]
+        },
+        "at": 1797720095311
+      },
+      {
+        "id": "e584",
+        "kind": "status",
+        "actor": {
+          "kind": "bot",
+          "botId": "00000000-0000-4000-8000-000000000003",
+          "chatId": "00000000-0000-4000-8000-000000000022"
+        },
+        "data": {
+          "from": "planned",
+          "to": "in_progress"
+        },
+        "at": 1797720747765
+      },
+      {
+        "id": "e585",
+        "kind": "linked",
+        "actor": {
+          "kind": "bot",
+          "botId": "00000000-0000-4000-8000-000000000003",
+          "chatId": "00000000-0000-4000-8000-000000000022"
+        },
+        "data": {
+          "links": [
+            "dispatch:ctx_9a987235f139"
+          ]
+        },
+        "at": 1797720751428
+      },
+      {
+        "id": "e586",
+        "kind": "linked",
+        "actor": {
+          "kind": "bot",
+          "botId": "00000000-0000-4000-8000-000000000003",
+          "chatId": "00000000-0000-4000-8000-000000000022"
+        },
+        "data": {
+          "links": [
+            "dispatch:ctx_7b0fab5b47d1"
+          ]
+        },
+        "at": 1797720755126
+      },
+      {
+        "id": "e590",
+        "kind": "linked",
+        "actor": {
+          "kind": "bot",
+          "botId": "00000000-0000-4000-8000-000000000003",
+          "chatId": "00000000-0000-4000-8000-000000000022"
+        },
+        "data": {
+          "links": [
+            "dispatch:ctx_f67bd40e6fd6"
+          ]
+        },
+        "at": 1797720822084
+      },
+      {
+        "id": "e591",
+        "kind": "linked",
+        "actor": {
+          "kind": "bot",
+          "botId": "00000000-0000-4000-8000-000000000003",
+          "chatId": "00000000-0000-4000-8000-000000000022"
+        },
+        "data": {
+          "links": [
+            "dispatch:ctx_438af197dcdb"
+          ]
+        },
+        "at": 1797720824451
+      }
+    ]
+  },
+  "_meta": {
+    "runtimeId": "00000000-0000-4000-8000-000000000007"
+  }
+}
