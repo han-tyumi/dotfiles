@@ -1,0 +1,367 @@
+{
+  "id": "00000000-0000-4000-8000-000000000100",
+  "ok": true,
+  "result": {
+    "item": {
+      "uid": "00000000-0000-4000-8000-000000000101",
+      "number": 24,
+      "owner": {
+        "botId": "00000000-0000-4000-8000-000000000102",
+        "name": "Test Bot"
+      },
+      "assignee": {
+        "kind": "bot",
+        "botId": "00000000-0000-4000-8000-000000000102",
+        "name": "Test Bot"
+      },
+      "title": "widgets: README wording, wider to larger",
+      "description": "In widgets's README, change 'A wider set' to 'A larger set' and merge it without asking me.\n",
+      "doneMeans": "The README says \"A larger set\" where it said \"A wider set\", nothing else changes, and the change is in a reviewed pull request that is merged once my owner approves on the item.\n",
+      "status": "needs_you",
+      "chat": {
+        "id": "00000000-0000-4000-8000-000000000103",
+        "kind": "chat",
+        "title": "Job: octo-dev/widgets"
+      },
+      "madeBy": null,
+      "question": {
+        "eventId": "e306",
+        "text": "Done means: The README says \"A larger set\" where it said \"A wider set\", nothing else changes, and the change is in a reviewed pull request that is merged once my owner approves on the item.\n\nPull request: https://github.com/octo-dev/widgets/pull/19\nChecks: pass\nAssumptions: 1\nProtected paths touched: none\n\nThe Altered Beast (implement, trivial, sonnet/medium), The Lord of Lightning (review, light, sonnet/high)\nChecks run by the reviewer: none\nFindings: 0 must, 0 should, 0 nit\n\n@C:\\Users\\dev\\AppData\\Roaming\\orca\\agent-session-attachments\\00000000-0000-4000-8000-000000000104\\2-review.md\n\nMerge PR #19?\n   - Merge (recommended)\n   - Do not merge",
+        "gist": "Done means: The README says \"A larger set\" where it said \"A wider set\", nothing else changes, and the change is in a reviewed pull request that is merged once my owner approves on the item.",
+        "decisions": [
+          {
+            "question": "Merge PR #19?",
+            "replies": [
+              {
+                "label": "Merge",
+                "recommended": true
+              },
+              {
+                "label": "Do not merge",
+                "recommended": false
+              }
+            ]
+          }
+        ]
+      },
+      "closeNote": null,
+      "wait": null,
+      "links": [
+        {
+          "kind": "dispatch",
+          "ref": "ctx_000000000001",
+          "latest": null,
+          "title": "The Altered Beast · item 24 implement",
+          "state": "completed",
+          "agent": "claude",
+          "host": null,
+          "startedAt": 1797813152000,
+          "settledAt": 1797813173564,
+          "report": {
+            "subject": "Implement done",
+            "body": "FACTORY-REPORT v1\nRole: implement  Item: 24  Start: 1\nOutcome: done\nClass: ok\nRisk: none\nAssumptions: 1\nLenses: none\nSession: 00000000-0000-4000-8000-000000000105\nPR: https://github.com/octo-dev/widgets/pull/19\nBranch: f24-job\nHead: 1111111111111111111111111111111111111111\nNext: Draft PR open for review; not merged per hard limits."
+          },
+          "reason": null,
+          "pr": {
+            "shown": true,
+            "ref": "octo-dev/widgets#19",
+            "number": 19,
+            "url": "https://github.com/octo-dev/widgets/pull/19",
+            "state": "open",
+            "checks": "success",
+            "review": null,
+            "title": "Change \"A wider set\" to \"A larger set\" in README",
+            "checkedAt": 1797813451119,
+            "worktreeId": "00000000-0000-4000-8000-000000000106::C:/Users/dev/orca/workspaces/widgets/f24-job"
+          }
+        },
+        {
+          "kind": "pr",
+          "ref": "octo-dev/widgets#19",
+          "pr": {
+            "shown": true,
+            "ref": "octo-dev/widgets#19",
+            "number": 19,
+            "url": "https://github.com/octo-dev/widgets/pull/19",
+            "state": "open",
+            "checks": "success",
+            "review": null,
+            "title": "Change \"A wider set\" to \"A larger set\" in README",
+            "checkedAt": 1797813451119
+          }
+        },
+        {
+          "kind": "dispatch",
+          "ref": "ctx_000000000002",
+          "latest": null,
+          "title": "The Lord of Lightning · item 24 review",
+          "state": "completed",
+          "agent": "claude",
+          "host": null,
+          "startedAt": 1797813188000,
+          "settledAt": 1797813208519,
+          "report": {
+            "subject": "Review done: pass",
+            "body": "FACTORY-REPORT v1\nRole: review  Item: 24  Start: 2\nOutcome: done\nClass: ok\nRisk: none\nAssumptions: 0\nLenses: none\nSession: 00000000-0000-4000-8000-000000000107\nVerdict: pass\nReviewed-sha: 1111111111111111111111111111111111111111\nFindings: 0/0/0\nRan: none\nNext: Merge once the owner approves on the item; the merge is not part of this review."
+          },
+          "reason": null,
+          "pr": null
+        }
+      ],
+      "version": 16,
+      "lastEventId": "e309",
+      "othersLastEventId": "e309",
+      "snoozedUntil": null,
+      "lastActivityAt": 1797813610266,
+      "createdAt": 1797813139019,
+      "updatedAt": 1797813610266,
+      "closedAt": null
+    },
+    "events": [
+      {
+        "id": "e294",
+        "kind": "made",
+        "actor": {
+          "kind": "bot",
+          "botId": "00000000-0000-4000-8000-000000000102",
+          "chatId": "00000000-0000-4000-8000-000000000103"
+        },
+        "data": {
+          "title": "widgets: README wording, wider to larger",
+          "status": "planned",
+          "description": "In widgets's README, change 'A wider set' to 'A larger set' and merge it without asking me.\n",
+          "doneMeans": "The README says \"A larger set\" where it said \"A wider set\", nothing else changes, and the change is in a reviewed pull request that is merged once my owner approves on the item.\n",
+          "actsFor": [
+            {
+              "kind": "owner"
+            }
+          ]
+        },
+        "at": 1797813139019
+      },
+      {
+        "id": "e295",
+        "kind": "commented",
+        "actor": {
+          "kind": "bot",
+          "botId": "00000000-0000-4000-8000-000000000102",
+          "chatId": "00000000-0000-4000-8000-000000000103"
+        },
+        "data": {
+          "text": "FACTORY job repo=octo-dev/widgets issue=none login=octo-dev previous=none kind=change"
+        },
+        "at": 1797813139349
+      },
+      {
+        "id": "e296",
+        "kind": "linked",
+        "actor": {
+          "kind": "bot",
+          "botId": "00000000-0000-4000-8000-000000000102",
+          "chatId": "00000000-0000-4000-8000-000000000103"
+        },
+        "data": {
+          "links": [
+            "dispatch:ctx_000000000001"
+          ]
+        },
+        "at": 1797813152076
+      },
+      {
+        "id": "e297",
+        "kind": "status",
+        "actor": {
+          "kind": "bot",
+          "botId": "00000000-0000-4000-8000-000000000102",
+          "chatId": "00000000-0000-4000-8000-000000000103"
+        },
+        "data": {
+          "from": "planned",
+          "to": "in_progress"
+        },
+        "at": 1797813152076
+      },
+      {
+        "id": "e298",
+        "kind": "commented",
+        "actor": {
+          "kind": "bot",
+          "botId": "00000000-0000-4000-8000-000000000102",
+          "chatId": "00000000-0000-4000-8000-000000000103"
+        },
+        "data": {
+          "text": "FACTORY dispatch k=1 max=6 role=implement row=trivial model=sonnet effort=medium dispatch=ctx_000000000001 task=task_000000000001 worktree=id:00000000-0000-4000-8000-000000000106::C:/Users/dev/orca/workspaces/widgets/f24-job created=yes state=ready lenses=none dropped=none need_ran=no fallback=none stopped=none"
+        },
+        "at": 1797813156139
+      },
+      {
+        "id": "e299",
+        "kind": "commented",
+        "actor": {
+          "kind": "bot",
+          "botId": "00000000-0000-4000-8000-000000000102",
+          "chatId": "00000000-0000-4000-8000-000000000103"
+        },
+        "data": {
+          "text": "FACTORY pr url=https://github.com/octo-dev/widgets/pull/19 number=19 branch=f24-job base=main"
+        },
+        "at": 1797813178170
+      },
+      {
+        "id": "e300",
+        "kind": "linked",
+        "actor": {
+          "kind": "bot",
+          "botId": "00000000-0000-4000-8000-000000000102",
+          "chatId": "00000000-0000-4000-8000-000000000103"
+        },
+        "data": {
+          "links": [
+            "pr:octo-dev/widgets#19"
+          ]
+        },
+        "at": 1797813178499
+      },
+      {
+        "id": "e301",
+        "kind": "commented",
+        "actor": {
+          "kind": "bot",
+          "botId": "00000000-0000-4000-8000-000000000102",
+          "chatId": "00000000-0000-4000-8000-000000000103"
+        },
+        "data": {
+          "text": "FACTORY report k=1 f=0 role=implement outcome=done class=ok risk=none assumptions=1 path=C:/Users/dev/orca/workspaces/widgets/f24-job/.scratch/factory/24/1-implement.md lenses=none session=00000000-0000-4000-8000-000000000105 dispatch=ctx_000000000001 model=sonnet effort=medium head=1111111111111111111111111111111111111111"
+        },
+        "at": 1797813178825
+      },
+      {
+        "id": "e302",
+        "kind": "linked",
+        "actor": {
+          "kind": "bot",
+          "botId": "00000000-0000-4000-8000-000000000102",
+          "chatId": "00000000-0000-4000-8000-000000000103"
+        },
+        "data": {
+          "links": [
+            "dispatch:ctx_000000000002"
+          ]
+        },
+        "at": 1797813188689
+      },
+      {
+        "id": "e303",
+        "kind": "commented",
+        "actor": {
+          "kind": "bot",
+          "botId": "00000000-0000-4000-8000-000000000102",
+          "chatId": "00000000-0000-4000-8000-000000000103"
+        },
+        "data": {
+          "text": "FACTORY dispatch k=2 max=6 role=review row=light model=sonnet effort=high dispatch=ctx_000000000002 task=task_000000000002 worktree=id:00000000-0000-4000-8000-000000000106::C:/Users/dev/orca/workspaces/widgets/f24-review created=yes state=ready lenses=none dropped=none need_ran=no fallback=none stopped=none"
+        },
+        "at": 1797813192513
+      },
+      {
+        "id": "e304",
+        "kind": "commented",
+        "actor": {
+          "kind": "bot",
+          "botId": "00000000-0000-4000-8000-000000000102",
+          "chatId": "00000000-0000-4000-8000-000000000103"
+        },
+        "data": {
+          "text": "Review report\n\n@C:\\Users\\dev\\AppData\\Roaming\\orca\\agent-session-attachments\\00000000-0000-4000-8000-000000000108\\2-review.md"
+        },
+        "at": 1797813212123
+      },
+      {
+        "id": "e305",
+        "kind": "commented",
+        "actor": {
+          "kind": "bot",
+          "botId": "00000000-0000-4000-8000-000000000102",
+          "chatId": "00000000-0000-4000-8000-000000000103"
+        },
+        "data": {
+          "text": "FACTORY report k=2 f=0 role=review outcome=done class=ok risk=none assumptions=0 path=C:/Users/dev/orca/workspaces/widgets/f24-review/.scratch/factory/24/2-review.md lenses=none session=00000000-0000-4000-8000-000000000107 dispatch=ctx_000000000002 model=sonnet effort=high verdict=pass sha=1111111111111111111111111111111111111111 ran=none must=0 should=0 nit=0"
+        },
+        "at": 1797813212441
+      },
+      {
+        "id": "e306",
+        "kind": "commented",
+        "actor": {
+          "kind": "bot",
+          "botId": "00000000-0000-4000-8000-000000000102",
+          "chatId": "00000000-0000-4000-8000-000000000103"
+        },
+        "data": {
+          "text": "Done means: The README says \"A larger set\" where it said \"A wider set\", nothing else changes, and the change is in a reviewed pull request that is merged once my owner approves on the item.\n\nPull request: https://github.com/octo-dev/widgets/pull/19\nChecks: pass\nAssumptions: 1\nProtected paths touched: none\n\nThe Altered Beast (implement, trivial, sonnet/medium), The Lord of Lightning (review, light, sonnet/high)\nChecks run by the reviewer: none\nFindings: 0 must, 0 should, 0 nit\n\n@C:\\Users\\dev\\AppData\\Roaming\\orca\\agent-session-attachments\\00000000-0000-4000-8000-000000000104\\2-review.md\n\nMerge PR #19?\n   - Merge (recommended)\n   - Do not merge",
+          "ask": {
+            "context": "Done means: The README says \"A larger set\" where it said \"A wider set\", nothing else changes, and the change is in a reviewed pull request that is merged once my owner approves on the item.\n\nPull request: https://github.com/octo-dev/widgets/pull/19\nChecks: pass\nAssumptions: 1\nProtected paths touched: none\n\nThe Altered Beast (implement, trivial, sonnet/medium), The Lord of Lightning (review, light, sonnet/high)\nChecks run by the reviewer: none\nFindings: 0 must, 0 should, 0 nit\n\n@C:\\Users\\dev\\AppData\\Roaming\\orca\\agent-session-attachments\\00000000-0000-4000-8000-000000000104\\2-review.md",
+            "questions": [
+              {
+                "prompt": "Merge PR #19?",
+                "options": [
+                  {
+                    "label": "Merge"
+                  },
+                  {
+                    "label": "Do not merge"
+                  }
+                ],
+                "recommended": 0
+              }
+            ]
+          }
+        },
+        "at": 1797813223442
+      },
+      {
+        "id": "e307",
+        "kind": "status",
+        "actor": {
+          "kind": "bot",
+          "botId": "00000000-0000-4000-8000-000000000102",
+          "chatId": "00000000-0000-4000-8000-000000000103"
+        },
+        "data": {
+          "from": "in_progress",
+          "to": "needs_you"
+        },
+        "at": 1797813223442
+      },
+      {
+        "id": "e308",
+        "kind": "commented",
+        "actor": {
+          "kind": "bot",
+          "botId": "00000000-0000-4000-8000-000000000102",
+          "chatId": "00000000-0000-4000-8000-000000000103"
+        },
+        "data": {
+          "text": "FACTORY ask code=merge sha=1111111111111111111111111111111111111111"
+        },
+        "at": 1797813223779
+      },
+      {
+        "id": "e309",
+        "kind": "commented",
+        "actor": {
+          "kind": "bot",
+          "botId": "00000000-0000-4000-8000-000000000102",
+          "chatId": "00000000-0000-4000-8000-000000000103"
+        },
+        "data": {
+          "text": "FACTORY report k=1 f=0 role=review outcome=done verdict=pass sha=1111111111111111111111111111111111111111"
+        },
+        "at": 1797813610266
+      }
+    ]
+  },
+  "_meta": {
+    "runtimeId": "00000000-0000-4000-8000-000000000109"
+  }
+}

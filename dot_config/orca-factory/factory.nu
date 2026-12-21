@@ -465,8 +465,7 @@ def "main record" [
     # the same verdict and commit.
     let is_review = $given.role == "review"
     let sent = read-sent-report $context $job $worker.dispatch (if $is_review { 3 } else { 0 })
-    let text = open --raw $report | into string
-    if (is-contradicted $text $sent) or ($is_review and not (is-review-confirmed $text $sent)) {
+    if (is-contradicted $given $sent) or ($is_review and not (is-review-confirmed $given $sent)) {
       return (do $reject header-line)
     }
 
@@ -491,10 +490,11 @@ def "main record" [
     if $given.role == "implement" and $given.pr != "none" {
       let pr = read-reported-pr $context $job $given.pr
       if $pr == null { return (do $reject pr) }
-      if $job.pr == null {
-        record-fact $context $item pr $pr
-        link-pr $context $job $pr
-      }
+
+      # A comment that says something else about the pull request is not the script's. This
+      # one beside it shows the two in dispute.
+      if $job.pr == null or ($job.pr | select -o ...($pr | columns)) != $pr { record-fact $context $item pr $pr }
+      if $job.pr == null { link-pr $context $job $pr }
     }
     if $given.role != "implement" {
       let text = $"($given.role | str capitalize) report"
@@ -714,12 +714,12 @@ def "main start" [
 }
 
 # The question and the options of a standard ask, the recommended option first. `details` is
-# {bot, cap, files, next}: what only some questions name.
+# {bot, cap, files, next, sha}: what only some questions name.
 def ask-form [state: record, code: string, details: record]: nothing -> record {
   let item = $state.item
   let pr = $"PR #($state.pr.number?)"
   match $code {
-    "merge" => {question: $"Merge ($pr)?", options: [Merge "Do not merge"]}
+    "merge" => {question: (merge-question $state.pr.number $details.sha), options: [Merge "Do not merge"]}
     "merge-refused" => {
       question: $"GitHub refused to merge ($pr). See the comment."
       options: ["Try again" "I will merge it" Stop]
@@ -773,7 +773,13 @@ def raise-ask [context: record, state: record, ask: record] {
   save-text $context $text_file $"($text)\n"
 
   let comment = if $text != "" { ["--comment-file" $text_file] } else { [] }
-  let attached = if $newest != null and ($newest.path | path exists) { ["--file" $newest.path] } else { [] }
+
+  # What Orca holds of a report does not name its file, so the comment's path is trusted only
+  # inside the worktree of the worker that wrote it.
+  let worker = $state.dispatches | where dispatch == $newest.dispatch? | get -o 0
+  let tree = $worker.worktree? | default none | split row "::" | get -o 1
+  let is_own_file = $tree != null and ($newest.path | path expand | slashed) starts-with $"($tree | slashed)/"
+  let attached = if $is_own_file and ($newest.path | path exists) { ["--file" $newest.path] } else { [] }
   let options = $ask.options | each {|option| ["--option" $option] } | flatten
   change-item $context [
     set $"($state.item)" "--status" needs-you ...$comment ...$attached "--ask" $ask.question ...$options "--recommended" "1"
@@ -820,11 +826,14 @@ def "main ask" [
       _ => ({})
     }
     let details = {bot: (load-policy $context.policy).factory.bot, cap: $cap, files: $pr.changed_files?, next: $next}
+    let doubts = if $code == "script-error" { doubted-records $job } else { [] }
     raise-ask $context $job (ask-form $job $code $details | merge {
       code: $code
       fields: $fields
       pr: $pr
-      before: null
+      before: (if ($doubts | is-not-empty) {
+        $"These records on the item do not count, since they contradict each other or what Orca holds: ($doubts | str join '; ')."
+      })
       after: (if $comment_file != null { open --raw $comment_file | into string | str trim })
     })
     show $context {asked: true, code: $code}
@@ -885,7 +894,7 @@ def "main land" [
       "merge" => { show $context (merge-pr $context $job $rows $pr $landing.sha) }
       "raise" => {
         let waived = dod-check $job $pr $rows | get line
-        raise-ask $context $job (ask-form $job merge {} | merge {
+        raise-ask $context $job (ask-form $job merge {sha: $landing.sha} | merge {
           code: merge
           fields: {sha: $landing.sha}
           pr: $pr

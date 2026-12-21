@@ -73,7 +73,8 @@ def complete-comment [text: string]: nothing -> string {
       created: yes, state: ready, lenses: none, dropped: none, need_ran: no, fallback: none, stopped: none
     }
     "report" => ({
-      f: 0, outcome: done, class: ok, risk: none, assumptions: 0, lenses: none, session: none, path: "C:/work/report.md"
+      f: 0, outcome: done, class: ok, risk: none, assumptions: (if $given.role? == "implement" { 1 } else { 0 })
+      lenses: none, session: none, path: "C:/work/report.md", dispatch: $"ctx_($k)"
     } | merge (if $given.role? == "review" { {sha: $SHA, ran: pass, must: 0, should: 0, nit: 0} } else { {} }))
     _ => ({})
   }
@@ -81,16 +82,49 @@ def complete-comment [text: string]: nothing -> string {
   [FACTORY $kind ...$fields] | str join " "
 }
 
+# The fields of a completed `FACTORY` comment.
+def comment-values []: string -> record {
+  split row " " | skip 2 | parse "{key}={value}" | reduce --fold {} {|pair, fields| $fields | insert $pair.key $pair.value }
+}
+
+# The header a worker sends to Orca with the report that a comment records.
+def sent-header [report: record]: nothing -> string {
+  let lines = [
+    "FACTORY-REPORT v1" $"Role: ($report.role)  Item: 12  Start: ($report.k)" $"Outcome: ($report.outcome)" $"Risk: ($report.risk)"
+    $"Assumptions: ($report.assumptions)" $"Lenses: ($report.lenses)"
+    (if $report.head? != null { $"Head: ($report.head)" })
+  ]
+  let review_lines = if $report.verdict? == null { [] } else {
+    [$"Verdict: ($report.verdict)" $"Reviewed-sha: ($report.sha)" $"Findings: ($report.must)/($report.should)/($report.nit)" $"Ran: ($report.ran)"]
+  }
+  $lines ++ $review_lines ++ ["Next: Go on."] | compact | str join "\n"
+}
+
+# What the owner is shown of an ask with no question of its own.
+const LEAD_QUESTION = "Done means: The parser reads an empty list.\n\nWhich way?\n   - Yes (recommended)\n   - Stop"
+
+# The question of an ask by a script, for the job's pull request, or one of the lead's.
+def usual-question [code: any, fields: string]: nothing -> string {
+  let given = $fields | split row " " | parse "{key}={value}" | reduce --fold {} {|pair, given| $given | insert $pair.key $pair.value }
+  match $code {
+    "merge" if $given.sha? != null => (merge-question 7 $given.sha)
+    "dod" if $given.sha? != null and $given.line? != null => (waiver-question 7 $given.sha ($given.line | split row ","))
+    _ => "Which way?"
+  }
+}
+
 # Builds an item record. A step is a `FACTORY` comment by the job's chat as a string, or
 # a record: {ask: <code or null>, fields}, {answer: <text>}, {note: <an owner's plain
 # comment>}, {moved: true} (a status move that ends an ask), {taken_by: <chat>},
 # {sweep: <text>} or {text, chat, actor}, whose `answering: true` makes it an answer to the
-# open ask. An ask's `chat` names another chat that raised it. An answer's `asks_ago` names
-# the ask it is for, open or not: 0 for the newest, 1 for the one before.
+# open ask. An ask's `chat` names another chat that raised it, and its `question` replaces
+# the usual one. An answer's `asks_ago` names the ask it is for, open or not: 0 for the
+# newest, 1 for the one before.
 #
 # Events are a minute apart. Every dispatch has a link, `completed` unless `states`
-# names another state for it, and what its worker sent once it has settled. A recorded pull
-# request has a link too.
+# names another state for it, and what its worker sent once it has settled: the header of
+# its newest report comment. The link's title names the role of the dispatch's first
+# comment. A recorded pull request has a link too.
 def build-item [steps: list<any>, --states: record = {}, --extra: record = {}]: nothing -> record {
   mut events: list<any> = [{kind: made, actor: bot, chat: $JOB_CHAT}]
   mut chat = $JOB_CHAT
@@ -101,8 +135,10 @@ def build-item [steps: list<any>, --states: record = {}, --extra: record = {}]: 
     } else if "ask" in $step {
       let asking_chat = $step.chat? | default $chat
       $question = $"e($events | length)"
+      let asked = $step.question? | default (usual-question $step.ask ($step.fields? | default ""))
+      let shown = $"($step.context? | default 'Done means: The parser reads an empty list.')\n\n($asked)\n   - Yes \(recommended)\n   - Stop"
       $events = ($events | append [
-        {kind: commented, actor: bot, chat: $asking_chat, text: "Which way?", ask: true}
+        {kind: commented, actor: bot, chat: $asking_chat, text: $shown, ask: true, prompt: $asked}
         {kind: status, actor: bot, chat: $asking_chat}
       ])
       if $step.ask != null {
@@ -136,12 +172,16 @@ def build-item [steps: list<any>, --states: record = {}, --extra: record = {}]: 
     }
   }
   let events = $events | enumerate | each {|entry|
-    {id: $"e($entry.index)", at: ($START + ($entry.index * 1min)), chat: null, text: null, ask: false, answers: null, cause: null}
+    {
+      id: $"e($entry.index)", at: ($START + ($entry.index * 1min)), chat: null, text: null, ask: false
+      prompt: null, answers: null, cause: null
+    }
     | merge $entry.item
     | insert plain {|event| $event.kind == "commented" and not $event.ask and $event.answers == null }
   }
-  let dispatches = $steps | where {|step| ($step | describe) == "string" and $step starts-with "dispatch " }
-    | parse --regex ' k=(?<k>\d+) role=(?<role>[a-z]+)'
+  let comments = $steps | where {|step| ($step | describe) == "string" } | each { complete-comment $in }
+  let dispatches = $comments | where $it starts-with "FACTORY dispatch " | each { comment-values } | uniq-by dispatch
+  let reports = $comments | where $it starts-with "FACTORY report " | each { comment-values }
   {
     number: 12
     status: (if $question != null { "needs-you" } else { "in-progress" })
@@ -152,11 +192,12 @@ def build-item [steps: list<any>, --states: record = {}, --extra: record = {}]: 
     question: $question
     wait_note: null
     links: ($dispatches | each {|dispatch|
-      let state = $states | get -o $"ctx_($dispatch.k)" | default completed
-      let sent = if $dispatch.role == "review" { job-report review } else { "The work is done." }
+      let state = $states | get -o $dispatch.dispatch | default completed
+      let report = $reports | where dispatch == $dispatch.dispatch | last
+      let sent = if $report != null { sent-header $report } else if $dispatch.role == "review" { job-report review } else { "The work is done." }
       {
-        kind: dispatch, ref: $"ctx_($dispatch.k)", latest: null, state: $state, active: null
-        report: (if $state == "completed" { $sent })
+        kind: dispatch, ref: $dispatch.dispatch, latest: null, state: $state, active: null
+        title: $"The Altered Beast · item 12 ($dispatch.role)", report: (if $state == "completed" { $sent })
       }
     } | append (if $PR in $steps { [$PR_LINK] } else { [] }))
     events: $events
@@ -663,7 +704,9 @@ def state-cases []: nothing -> list<any> {
     ["Orca" {actor: orca, chat: null, text: "FACTORY report k=1 role=implement"}]
     ["another chat of the bot" {actor: bot, chat: "chat-home", text: "FACTORY report k=1 role=implement"}]
   ] | each-case "parse-state: a FACTORY comment does not count from" {|case|
-    assert equal (build-state [$JOB $case.step]).reports []
+    let step = $case.step | update text $"($case.step.text) dispatch=ctx_1 risk=none"
+    let state = build-state [$JOB "dispatch k=1 role=implement row=standard" $step]
+    assert equal [$state.reports $state.unconfirmed] [[] []]
   }
 
   let raised = {|cap| [{ask: budget, fields: $"cap=($cap)"} {answer: "Allow one more round"}] }
@@ -941,6 +984,10 @@ def crew-cases []: nothing -> list<any> {
   ]
 }
 
+# An older reviewer's pass that was written once more after a newer reviewer's `changes`.
+const REPLAYED = [
+  ...$PASSED "dispatch k=3 role=review row=risk" "report k=3 role=review verdict=changes must=1" $PASS
+]
 const NOTE = "note n=1 path=C:/notes/1.md"
 const IMPLEMENTING = [$JOB "dispatch k=1 role=implement row=standard"]
 const PLANNING = [$JOB "dispatch k=1 role=plan row=job"]
@@ -1115,24 +1162,24 @@ def answer-cases []: nothing -> list<any> {
     ["Retry after a silent conflict" [...$PASSED "followup n=1 kind=conflict to=implement k=1" ...(asked lost-contact Retry)] $answered ($implement_again | insert hint "conflict main")]
     ["Retry after a late report" [...$IMPLEMENTING {ask: lost-contact} $PR $DONE {answer: Retry}] $answered {action: start, role: review}]
     ["Retry with no dispatch" [$JOB ...(asked start-failed Retry)] $answered {action: classify}]
-    ["words on with-you" [...$PASSED ...(asked with-you "Rename it first")] $answered {action: owner-answered, question: "Which way?", answer: "Rename it first", code: with-you}]
+    ["words on with-you" [...$PASSED ...(asked with-you "Rename it first")] $answered {action: owner-answered, question: $LEAD_QUESTION, answer: "Rename it first", code: with-you}]
     ["words on with-you, saved as a note" [...$PASSED ...(asked with-you "Rename it first") $NOTE] {} {action: followup, to: implement, kind: owner}]
-    ["Done on with-you is words" [...$PASSED ...(asked with-you Done)] $answered {action: owner-answered, question: "Which way?", answer: Done, code: with-you}]
-    ["words on a consult" [...$CONSULTED ...(asked consult "Why not both?")] $answered {action: owner-answered, question: "Which way?", answer: "Why not both?", code: consult}]
+    ["Done on with-you is words" [...$PASSED ...(asked with-you Done)] $answered {action: owner-answered, question: $LEAD_QUESTION, answer: Done, code: with-you}]
+    ["words on a consult" [...$CONSULTED ...(asked consult "Why not both?")] $answered {action: owner-answered, question: $LEAD_QUESTION, answer: "Why not both?", code: consult}]
     ["words on a consult, saved as a note" [...$CONSULTED ...(asked consult "Why not both?") $NOTE] {} {action: followup, to: plan, kind: owner}]
     ["a consult's fourth round" [...$CONSULTED ...$rounds "note n=4 path=4.md"] {} {action: ask, code: budget, cap: consult}]
     ["words on a merge" [...$PASSED ...(asked merge "Looks good")] $answered {action: land}]
     ["Land anyway on a merge is words" [...$PASSED ...(asked merge "Land anyway" $"($at_head)title")] $titled {action: followup, to: implement, kind: dod}]
     ["words on a refused merge" [...$PASSED ...(asked merge-refused "Hm")] $answered {action: ask, code: merge-refused}]
     ["words on a budget" [...$PASSED ...$waits ...(asked budget "Hm" cap=waits)] $answered {action: ask, code: budget, cap: waits}]
-    ["words on the lead's own ask" [...$PASSED ...(asked null Red)] $answered {action: owner-answered, question: "Which way?", answer: Red}]
-    ["Build it on the lead's own ask is words" [...$PASSED ...(asked null "Build it")] $answered {action: owner-answered, question: "Which way?", answer: "Build it"}]
+    ["words on the lead's own ask" [...$PASSED ...(asked null Red)] $answered {action: owner-answered, question: $LEAD_QUESTION, answer: Red}]
+    ["Build it on the lead's own ask is words" [...$PASSED ...(asked null "Build it")] $answered {action: owner-answered, question: $LEAD_QUESTION, answer: "Build it"}]
     ["an answer that was acted on" [...$PASSED ...(asked block Stop) "wait n=1"] $answered {action: land}]
     ["an answer without the flag" [...$PASSED ...(asked block Stop)] {} {action: land}]
     ["Build it on a consult's plan" [...$CONSULTED ...$built] $answered $redefined]
     ["Build it on a consult's investigation" [$CONSULT ...($INVESTIGATING | skip 1) $NOT_FIXED ...$built] $answered {action: start, role: implement, row: routine, redefine: true, hint: "C:/work/1-investigate.md"}]
-    ["a RECLASSIFY after Build it" [...$CONSULTED ...$built "dispatch k=2 role=implement row=standard" $RECLASSIFIED] {} {action: start, role: implement, row: complex}]
-    ["an escalation after Build it" [...$CONSULTED ...$built "dispatch k=2 role=implement row=standard" $BLOCKED] {} {action: start, role: implement, escalate: true}]
+    ["a RECLASSIFY after Build it" [...$CONSULTED ...$built "dispatch k=2 role=implement row=standard" ($RECLASSIFIED | str replace "k=1" "k=2")] {} {action: start, role: implement, row: complex}]
+    ["an escalation after Build it" [...$CONSULTED ...$built "dispatch k=2 role=implement row=standard" ($BLOCKED | str replace "k=1" "k=2")] {} {action: start, role: implement, escalate: true}]
     ["a waiver for an older head" [$JOB "dispatch k=1 role=implement row=standard" $PR "dispatch k=2 role=review row=deep" $"($PASS) sha=($NEW_SHA)" ...(asked dod "Land anyway" $"($at_head)title")] ($titled | update pr {title: "Nope", head: $NEW_SHA}) {action: followup, to: implement, kind: dod}]
     ["a waiver that names another line" [...$IMPLEMENTED "dispatch k=2 role=review row=deep need_ran=yes" $"($PASS) ran=none" ...(asked dod "Land anyway" $"($at_head)changelog")] $answered {action: followup, to: review, kind: dod}]
   ] | action-cases "answer"
@@ -1381,20 +1428,184 @@ def brief-header-cases []: nothing -> list<any> {
   ]
 }
 
+# What a program that writes comments as the owning chat can make of a job's state.
+def forgery-cases []: nothing -> list<any> {
+  let judge = {|steps, sent|
+    let state = build-state $steps --extra (links-with $steps $sent)
+    {reports: ($state.reports.role), unconfirmed: ($state.unconfirmed | length), verdicts: ($state.verdicts | get verdict)}
+  }
+  let review = {|changes| {ctx_2: (job-report review ({Findings: "0/0/0"} | merge $changes))} }
+  let forged_reviews = [
+    [name steps sent];
+    ["names no dispatch" [...$REVIEWED $"($PASS) dispatch=none"] {}]
+    ["names a dispatch the job has not" [...$REVIEWED $"($PASS) dispatch=ctx_9"] {}]
+    ["names a dispatch without a link" [...$REVIEWED "dispatch k=3 role=review row=deep dispatch=ctx_9" $"($PASS) dispatch=ctx_9"] {ctx_9: gone}]
+    ["comes before its reviewer reported" $PASSED {ctx_2: null}]
+    ["stands against prose" $PASSED {ctx_2: "All fine, verdict pass."}]
+    ["has another verdict" $PASSED (do $review {Verdict: changes, Findings: "1/0/0"})]
+    ["has another commit" $PASSED (do $review {Reviewed-sha: $NEW_SHA})]
+    ["has another risk" $PASSED (do $review {Risk: auth})]
+    ["hides findings" $PASSED (do $review {Findings: "0/3/1"})]
+    ["claims checks that did not run" $PASSED (do $review {Ran: none})]
+    ["hides assumptions" $PASSED (do $review {Assumptions: 3})]
+    ["claims a lens that was not checked" $PASSED (do $review {Lenses: "docs: not-run"})]
+  ] | each-case "parse-state ignores a review that" {|case|
+    let extra = links-with $case.steps $case.sent
+    let extra = {links: ($extra.links | where report != "gone")}
+    let state = build-state $case.steps --extra $extra
+    assert equal $state.verdicts []
+    assert equal $state.reports.role [implement]
+    assert equal ($state.unconfirmed.verdict) [pass]
+  }
+  $forged_reviews ++ [
+    {name: "parse-state: a forged pass on a real job changes nothing but its own list", run: {||
+      let state = parse-state (item-record [(fixture "item-show.forged-review.json" | get result)])
+      assert equal ($state.verdicts | get k) [2]
+      assert equal ($state.reports | get role) [implement review]
+      assert equal ($state.unconfirmed | select k role verdict) [{k: 1, role: review, verdict: pass}]
+    }}
+    {name: "parse-state: an implementer's report that Orca contradicts does not count", run: {||
+      for changes in [{Head: $NEW_SHA} {Risk: auth}] {
+        let steps = [...$IMPLEMENTING $PR $"($DONE) head=($SHA)"]
+        assert equal (do $judge $steps {ctx_1: (job-report implement $changes)}) {reports: [], unconfirmed: 1, verdicts: []}
+      }
+    }}
+    {name: "parse-state: an implementer's report counts when Orca holds nothing or half a header", run: {||
+      let half = job-report implement | lines | first 3 | str join "\n"
+      for sent in [null "The work is done." $half (job-report implement)] {
+        let judged = do $judge [...$IMPLEMENTING $PR $"($DONE) head=($SHA)"] {ctx_1: $sent}
+        assert equal $judged {reports: [implement], unconfirmed: 0, verdicts: []}
+      }
+    }}
+    {name: "parse-state: a pass counts when its reviewer wrote that there are no findings in a word", run: {||
+      let judged = do $judge $PASSED (do $review {Findings: none})
+      assert equal $judged {reports: [implement review], unconfirmed: 0, verdicts: [pass]}
+    }}
+    {name: "parse-state: a report counts while its dispatch is a link of the item, whatever state the link is in", run: {||
+      let steps = [...$PASSED "dispatch k=3 role=implement row=trivial dispatch=ctx_9" $"($DONE) head=($SHA) dispatch=ctx_9"]
+      let links = (links-with $steps {}).links | where ref != "ctx_9" | update state missing
+      let state = build-state $steps --extra {links: $links}
+      assert equal [$state.reports.role $state.verdicts.verdict] [[implement review] [pass]]
+      assert equal ($state.unconfirmed | get dispatch) [ctx_9]
+    }}
+    {name: "parse-state: rounds that Orca no longer holds still count, but an old pass does not", run: {||
+      assert equal (build-state $CHANGED_TWICE).changes 2
+      let rereview = [...$PASSED "followup n=1 kind=rereview to=review k=2"]
+      assert equal (build-state $rereview).verdicts []
+      assert equal (build-state $rereview).unconfirmed []
+    }}
+    {name: "parse-state: the first job, dispatch and pull request comments stand", run: {||
+      let other_url = "https://github.com/octo-dev/widgets/pull/8"
+      let state = build-state [
+        ...$PASSED ($JOB | str replace "login=octo-dev" "login=passer-by") "dispatch k=9 role=implement row=trivial dispatch=ctx_2"
+        $"pr url=($other_url) number=8 branch=other base=main"
+      ]
+      assert equal [$state.login ($state.dispatches | get role) $state.pr.number] [octo-dev [implement review] 7]
+      assert equal $state.disputed.record [job pr ctx_2]
+      assert equal ($state.unconfirmed | get dispatch) [ctx_2]
+    }}
+    {name: "parse-state: a comment that was written twice is not in dispute", run: {||
+      let state = build-state [...$PASSED $JOB $PR "dispatch k=2 role=review row=deep"]
+      assert equal [$state.disputed ($state.verdicts | length)] [[] 1]
+    }}
+    {name: "parse-state: Orca's title of a link says the role until the link is moved", run: {||
+      for case in [
+        [title latest disputed];
+        ["The Altered Beast · item 12 implement" null [ctx_2]] ["The Lord of Lightning · item 12 review" null []]
+        ["Follow-up" null []] ["The Altered Beast · item 12 implement" ctx_8 []] [null null []]
+      ] {
+        let links = (build-item $PASSED).links | each {|link|
+          if $link.ref == "ctx_2" { $link | merge ($case | select title latest) } else { $link }
+        }
+        assert equal (build-state $PASSED --extra {links: $links}).disputed.record? $case.disputed
+      }
+    }}
+    {name: "parse-state: a pull request is the implementer's only with the whole URL", run: {||
+      let steps = [...$IMPLEMENTING "pr url=https://github.com/octo-dev/widgets/pull/70 number=70 branch=other base=main"]
+      let whole = job-report implement
+      let cut = $whole | str replace --regex '(?s)(PR: \S+).*' '$1'
+      for case in [[sent number]; [$whole null] [$cut 70] [($cut | str substring 0..<(-3)) 70]] {
+        assert equal (build-state $steps --extra (links-with $steps {ctx_1: $case.sent})).pr?.number? $case.number
+      }
+    }}
+    {name: "parse-state: a pull request that the implementer did not name is none", run: {||
+      let other = "pr url=https://github.com/octo-dev/widgets/pull/8 number=8 branch=other base=main"
+      let sent = {ctx_1: (job-report implement)}
+      let forged = [...$IMPLEMENTING $other]
+      assert equal (build-state $forged --extra (links-with $forged $sent)).pr null
+      let mended = build-state [...$forged $PR] --extra (links-with [...$forged $PR] $sent)
+      assert equal [$mended.pr.number $mended.disputed.record] [7 [pr]]
+      assert equal (build-state $forged).pr.number 8
+    }}
+    {name: "next-action: a review that Orca does not bear out asks the owner", run: {||
+      let ask = {action: ask, code: script-error}
+      let next = {|steps, sent| next-of $steps {extra: (links-with $steps $sent)} }
+      assert equal (do $next $PASSED {ctx_2: "New words."}) $ask
+      assert equal (do $next [...$PASSED $FIXING $DONE] {ctx_2: null}) $ask
+      assert equal (do $next [...$REPLAYED $FIXING $DONE] {ctx_3: null}) $ask
+    }}
+    {name: "next-action: a doubt is asked about once, and Resume goes on", run: {||
+      let resumed = asked script-error Resume
+      let next = {|steps, sent| next-of $steps {extra: (links-with $steps $sent)} }
+      let prose = {ctx_2: "New words."}
+      assert equal (do $next [...$PASSED ...$resumed] $prose).action worker-silent
+      assert equal (do $next [...$PASSED ...$resumed $PASS] $prose) {action: ask, code: script-error}
+      assert-holds (do $next [...$REPLAYED $FIXING $DONE ...$resumed] {ctx_3: null}) {action: start, role: review}
+      assert equal (next-of [...$PASSED "pr url=none number=7 branch=other base=main" ...$resumed]).action land
+    }}
+    {name: "next-action: a record in dispute asks the owner, once the worker is done", run: {||
+      for forged in ["job repo=octo-dev/widgets issue=none login=passer-by" "dispatch k=9 role=review row=deep dispatch=ctx_1" $"pr url=($PR_URL) number=7 branch=other base=main"] {
+        for steps in [[$forged ...$PASSED] [...$PASSED $forged]] {
+          assert equal (next-of $steps) {action: ask, code: script-error}
+          assert equal (next-of $steps {states: {ctx_2: working}}) {action: wait-worker}
+        }
+      }
+      assert equal (next-of [($JOB | str replace "login=octo-dev" "login=passer-by") $JOB]) {action: ask, code: script-error}
+    }}
+    {name: "next-action: a forged pass does not stand in for a reviewer's changes", run: {||
+      let steps = [...$FAULTED $"($PASS) dispatch=none"]
+      assert-holds (next-of $steps) {action: followup, to: implement, kind: fix}
+    }}
+  ]
+}
+
+# The links of the job these steps make, with what Orca holds from some of its workers put
+# in place of what they sent: `sent` holds it by dispatch, null for nothing.
+def links-with [steps: list<any>, sent: record]: nothing -> record {
+  {links: ((build-item $steps).links | each {|link|
+    if $link.ref in $sent { $link | update report ($sent | get $link.ref) } else { $link }
+  })}
+}
+
 def land-of [steps: list<any>, options: record = {}]: nothing -> record {
   let row = $options.row? | default {}
-  land-decision (build-state $steps --row $row) (build-pr ($options.pr? | default {})) {
+  let extra = links-with $steps ($options.sent? | default {})
+  land-decision (build-state $steps --row $row --extra $extra) (build-pr ($options.pr? | default {})) {
     policy: (repo-policy $row), verified: ($options.verified? | default true)
   }
 }
 
 def land-cases []: nothing -> list<any> {
+  let clean_review = job-report review {Findings: "0/0/0"}
+  let contradiction = "comments on the item contradict each other: "
   let titled = {row: {title_pattern: $TITLE_PATTERN, changelog: "src/parser.ts"}, pr: {title: "Nope"}}
   let refused = [
     [name steps options reason];
     ["no pass" $FAULTED {} "the newest verdict is not a pass"]
     ["no verdict" $IMPLEMENTED {} "the newest verdict is not a pass"]
     ["the pass of a blocked review" [...$REVIEWED $"($PASS) outcome=blocked"] {} "the newest verdict is not a pass"]
+    ["a pass that Orca holds nothing of" $PASSED {sent: {ctx_2: null}} "the newest verdict is not a pass"]
+    ["a pass that names the implementer" [...$IMPLEMENTED "dispatch k=2 role=review row=deep" $"($PASS) dispatch=ctx_1"] {sent: {ctx_1: $clean_review}} "the newest verdict is not a pass"]
+    ["a pass after its implementer was named a reviewer" [...$IMPLEMENTED "dispatch k=2 role=review row=deep dispatch=ctx_1" $"($PASS) dispatch=ctx_1"] {sent: {ctx_1: $clean_review}} $"($contradiction)dispatch ctx_1, recorded as k=1 role=implement and k=2 role=review"]
+    ["a pass of an implementer who was named a reviewer before the script named it" [$JOB "dispatch k=2 role=review row=deep dispatch=ctx_1" "dispatch k=1 role=implement row=standard" $PR $DONE $"($PASS) dispatch=ctx_1"] {row: {landing: auto}, sent: {ctx_1: $clean_review}} $"($contradiction)dispatch ctx_1, recorded as k=2 role=review and k=1 role=implement"]
+    ["another job written before the script's" ["job repo=octo-dev/widgets issue=none login=octo-dev previous=3 kind=change" ...$PASSED] {} $"($contradiction)2 job comments that differ"]
+    ["another job written after the script's" [...$PASSED "job repo=octo-dev/widgets issue=none login=octo-dev previous=3 kind=change"] {} $"($contradiction)2 job comments that differ"]
+    ["another pull request written before the script's" [$JOB $"pr url=($PR_URL) number=7 branch=fix-parser base=next" ...($PASSED | skip 1)] {} $"($contradiction)2 pr comments that differ"]
+    ["a waiver on a question that does not name the lines" [...$PASSED {ask: dod, fields: $"sha=($SHA) line=title", question: "Shall I go on?"} {answer: "Land anyway"}] $titled "the definition of done is missed: title"]
+    ["a waiver on a question that names other lines" [...$PASSED {ask: dod, fields: $"sha=($SHA) line=title", question: (waiver-question 7 $SHA [ran])} {answer: "Land anyway"}] $titled "the definition of done is missed: title"]
+    ["a pass repeated after a newer reviewer's changes" $REPLAYED {} "the newest verdict is not a pass"]
+    ["a pass repeated after changes and a forged follow-up" [...($REPLAYED | drop 1) "followup n=1 kind=rereview to=review k=2" $PASS] {} "the newest verdict is not a pass"]
+    ["a pass while Orca holds nothing of a newer reviewer" ($REPLAYED | drop 1) {sent: {ctx_3: null}} "the newest reviewer gave no verdict"]
     ["a newer head" $PASSED {pr: {head: $NEW_SHA}} "the pull request moved after its review"]
     ["a closed pull request" $PASSED {pr: {state: CLOSED}} "the pull request is CLOSED"]
     ["another author" $PASSED {pr: {author: passer-by}} "the pull request is not by octo-dev"]
@@ -1416,10 +1627,21 @@ def land-cases []: nothing -> list<any> {
   let risky_review = [...$REVIEWED $"($PASS) risk=auth"]
   let auto = {landing: auto}
   let ask = $"sha=($SHA)"
+  let merge_question = merge-question 7 $SHA
   let decided = [
     [name steps options decision];
     ["auto merges" $PASSED {row: $auto} merge]
     ["auto without checks" $PASSED {row: $auto, pr: {checks: none}} raise]
+    ["auto without a word of the implementer's" $PASSED {row: $auto, sent: {ctx_1: null}} raise]
+    ["auto when the implementer sent another risk" $PASSED {row: $auto, sent: {ctx_1: (job-report implement {Risk: auth})}} raise]
+    ["auto when the reviewer sent no risk" $PASSED {row: $auto, sent: {ctx_2: (job-report review {Risk: null, Findings: "0/0/0"})}} raise]
+    ["auto after a newer implementer named a risk and the first one's report was repeated" [...$PASSED "dispatch k=3 role=implement row=complex" "report k=3 role=implement risk=auth" $DONE] {row: $auto} raise]
+    ["auto without an implementer" [$JOB $PR "dispatch k=2 role=review row=deep" $PASS] {row: $auto} raise]
+    ["Merge on a question that only ends with the script's" [...$PASSED {ask: merge, fields: $ask, question: $"Join the lists? ($merge_question)"} {answer: Merge}] {} raise]
+    ["Merge on another question below the script's" [...$PASSED {ask: merge, fields: $ask, question: "Join the lists?", context: $merge_question} {answer: Merge}] {} raise]
+    ["Merge on a question that names no pull request" [...$PASSED {ask: merge, fields: $ask, question: "Merge the two lists?"} {answer: Merge}] {} raise]
+    ["Merge on a question that names another head" [...$PASSED {ask: merge, fields: $ask, question: "Merge PR #7 at 2222222?"} {answer: Merge}] {} raise]
+    ["Merge on a question that names another pull request" [...$PASSED {ask: merge, fields: $ask, question: "Merge PR #17 at 1111111?"} {answer: Merge}] {} raise]
     ["auto with a protected hit" $PASSED {row: $auto, pr: {protected_hits: ["AGENTS.md"]}} raise]
     ["auto with a risk the implementer named" $risky_author {row: $auto} raise]
     ["auto with a risk the reviewer named" $risky_review {row: $auto} raise]
@@ -1614,6 +1836,8 @@ def adapter-cases []: nothing -> list<any> {
       assert equal ($item.events | where id == e663 | get 0.plain) true
       let state = parse-state $item
       assert equal ($state.asks | select id code answer) [[id code answer]; [e661 merge null] [e665 merge null]]
+      assert equal $state.asks.prompt (do $merge_item | get events.data | compact | each {|data| $data.ask?.questions?.0?.prompt? } | compact)
+      assert equal ($state.asks.prompt | uniq | length) 1
       assert equal $state.asks.sha ["c02a2667f511c5d849e7420046fe71e663a79f8a" "c02a2667f511c5d849e7420046fe71e663a79f8a"]
     }}
     {name: "item-record: a tapped answer, a typed one and a remark", run: {||
@@ -1805,7 +2029,9 @@ def item-page [item: record]: nothing -> record {
       kind: $event.kind
       actor: (if $event.actor == "bot" { {kind: bot, botId: bot-1, chatId: $event.chat} } else { {kind: $event.actor} })
       data: (if $event.kind == "commented" {
-        {text: $event.text, answers: $event.answers, ask: (if $event.ask { {questions: []} })}
+        {text: $event.text, answers: $event.answers, ask: (if $event.ask {
+          {context: "", questions: [{prompt: $event.prompt, options: [{label: Yes} {label: Stop}], recommended: 0}]}
+        })}
       } else { {cause: $event.cause} })
     }
   }
@@ -2441,6 +2667,18 @@ def record-cases []: nothing -> list<any> {
     assert-ended $run 0 {recorded: true}
   }
   let implemented = {|body| {links: [{kind: dispatch, ref: ctx_1, latest: null, state: completed, report: $body}]} }
+  let implement_contradicted = [
+    [name body];
+    ["another commit" (job-report implement {Head: $NEW_SHA})]
+    ["another pull request" (job-report implement {PR: "https://github.com/octo-dev/widgets/pull/8"})]
+    ["another risk" (job-report implement {Risk: auth})]
+  ] | each-case "record rejects an implementer's file when its worker sent" {|case|
+    let run = run-factory $RECORD {
+      steps: $IMPLEMENTING, files: {"report.md": (job-report implement)}, extra: (do $implemented $case.body)
+    }
+    assert-ended $run 0 {recorded: false}
+    assert equal (facts-written $run) ["malformed k=1 reason=header-line"]
+  }
   let implement_agreeing = [
     [name body];
     ["a header that was cut short" (job-report implement | lines | first 3 | str join "\n")]
@@ -2460,7 +2698,7 @@ def record-cases []: nothing -> list<any> {
     }
   }
   let reads_of = {|run| $run.calls | where $it == "orca bot item show 12 --json" | length }
-  $rejected ++ $foreign ++ $contradicted ++ $agreeing ++ $implement_agreeing ++ [
+  $rejected ++ $foreign ++ $contradicted ++ $agreeing ++ $implement_contradicted ++ $implement_agreeing ++ [
     {name: "record rejects a review whose reviewer sent nothing after three more looks", run: {||
       for nothing in [null ""] {
         let run = do $review_of [$nothing]
@@ -2535,7 +2773,8 @@ def record-cases []: nothing -> list<any> {
       assert-ended $again 0 {recorded: true}
       assert equal $again.changes []
       let review = run-factory $RECORD {
-        steps: [...$REVIEWED ($PASS | str replace "C:/work/2-review.md" "<dir>/report.md")], files: {"report.md": (job-report review)}
+        steps: [...$REVIEWED $"($PASS | str replace "C:/work/2-review.md" "<dir>/report.md") should=1 nit=2"]
+        files: {"report.md": (job-report review)}
       }
       assert-ended $review 0 {recorded: true}
       assert equal $review.changes []
@@ -2548,7 +2787,8 @@ def record-cases []: nothing -> list<any> {
         [[...$IMPLEMENTING $PR $"report k=1 role=implement path=<dir>/other.md head=($SHA)"] $SHA]
       ] {
         let text = job-report implement {Head: $case.head}
-        let run = run-factory $RECORD {steps: $case.steps, files: {"report.md": $text}}
+        let links = (build-item $case.steps).links | each {|link| if $link.ref == "ctx_1" { $link | update report $text } else { $link } }
+        let run = run-factory $RECORD {steps: $case.steps, files: {"report.md": $text}, extra: {links: $links}}
         assert-ended $run 0 {recorded: true}
         assert equal (facts-written $run | each { split row " " | first }) [report]
       }
@@ -2589,12 +2829,27 @@ def record-cases []: nothing -> list<any> {
         $"orca bot item comment 12 --text FACTORY report k=2 f=0 role=review outcome=done class=ok risk=none assumptions=0 path=($run.folder)/report.md lenses=none session=none dispatch=ctx_2 model=sonnet effort=high verdict=pass sha=($SHA) ran=pass must=0 should=1 nit=2 --json"
       ]
     }}
+    {name: "record: a header that spells its numbers and spaces another way than the comment", run: {||
+      let text = job-report review {Findings: "00/1/02", Assumptions: "03"} "Item:12 Start:2"
+      let run = run-factory $RECORD {steps: $REVIEWED, files: {"report.md": $text}, extra: (links-with $REVIEWED {ctx_2: $text})}
+      assert-ended $run 0 {recorded: true}
+      let steps = [...$REVIEWED $"($PASS) should=1 nit=2 assumptions=3"]
+      assert equal (build-state $steps --extra (links-with $steps {ctx_2: $text})).verdicts.verdict [pass]
+    }}
+    {name: "record: a pull request that a comment describes in another way is written beside it", run: {||
+      let steps = [...$IMPLEMENTING $"pr url=($PR_URL) number=7 branch=fix-parser base=next"]
+      let run = run-factory $RECORD {steps: $steps, files: {"report.md": (job-report implement)}}
+      assert-ended $run 0 {recorded: true}
+      assert equal (facts-written $run).0 $"pr url=($PR_URL) number=7 branch=fix-parser base=main"
+    }}
     {name: "record: a report is checked against the lenses of its brief", run: {||
       let lensed = [...$IMPLEMENTED "dispatch k=2 role=review row=deep lenses=docs,verify"]
       let files = {|lenses| {"report.md": (job-report review {Lenses: $lenses})} }
       let half = run-factory $RECORD {steps: $lensed, files: (do $files "docs: ok")}
       assert equal (facts-written $half) ["malformed k=2 reason=lenses"]
-      let whole = run-factory $RECORD {steps: $lensed, files: (do $files "docs: ok, verify: not-run")}
+      let answers = "docs: ok, verify: not-run"
+      let sent = links-with $lensed {ctx_2: (job-report review {Lenses: $answers})}
+      let whole = run-factory $RECORD {steps: $lensed, files: (do $files $answers), extra: $sent}
       assert ((facts-written $whole).0 has " lenses=docs:ok,verify:not-run ")
     }}
     {name: "record: a follow-up's report carries its number and the worker that wrote it", run: {||
@@ -2884,6 +3139,9 @@ def worker-cases []: nothing -> list<any> {
   ]
 }
 
+# The worktree of a worker, as its dispatch comment gives it, that is the folder of a run.
+const IN_FOLDER = "worktree=id:00000000-0000-4000-8000-000000000006::<dir>"
+
 def ask-cases []: nothing -> list<any> {
   let i_will_look = ["I will look" Stop]
   let next_line = "Which parser" | fill --width 100 --character x
@@ -2897,7 +3155,7 @@ def ask-cases []: nothing -> list<any> {
     ["checks" $PASSED [] "" "CI still fails on PR #7." $i_will_look]
     ["conflict" $PASSED [] "" "PR #7 keeps conflicting with main." $i_will_look]
     ["scope" $IMPLEMENTED [] "" "PR #7 touches 16 files for a small job. Review it anyway?" ["Review it" Stop]]
-    ["blocked" [...$IMPLEMENTING $"($BLOCKED) path=<dir>/report.md"] [] " fail=model" $"The implement worker is blocked: ('Which parser' | fill --width 80 --character x)" $i_will_look]
+    ["blocked" [$JOB $"dispatch k=1 role=implement row=standard ($IN_FOLDER)" $"($BLOCKED) path=<dir>/report.md"] [] " fail=model" $"The implement worker is blocked: ('Which parser' | fill --width 80 --character x)" $i_will_look]
     ["malformed" $IMPLEMENTING [] "" "A worker's report on item 12 cannot be read." $i_will_look]
     ["start-failed" [$JOB] [] "" "A worker did not start on item 12. Retry?" [Retry Stop]]
     ["lost-contact" $IMPLEMENTING [] "" "A worker on item 12 lost contact. Retry?" [Retry "I will look" Stop]]
@@ -2928,6 +3186,28 @@ def ask-cases []: nothing -> list<any> {
         "Done means: The parser reads an empty list." $"Pull request: ($PR_URL)" "Checks: pending" "Assumptions: 2"
         "Protected paths touched: AGENTS.md" "" "The parser is wrong." ""
       ] | str join "\n")
+    }}
+    {name: "ask: a doubt about the item's records says which", run: {||
+      let words = {|steps, sent|
+        let run = run-factory [ask "--item" "12" "--code" script-error] {steps: $steps, extra: (links-with $steps $sent)}
+        open --raw $"($run.folder)/state/bodies/12-ask.md" | lines | first
+      }
+      let start = "These records on the item do not count, since they contradict each other or what Orca holds: "
+      assert equal (do $words $PASSED {ctx_2: "New words."}) $"($start)report k=2 role=review verdict=pass."
+      let forged = [...$PASSED "dispatch k=9 role=implement row=trivial dispatch=ctx_2"]
+      assert equal (do $words $forged {}) $"($start)dispatch ctx_2, recorded as k=2 role=review and k=9 role=implement; report k=2 role=review verdict=pass."
+      assert equal (do $words $PASSED {}) "Done means: The parser reads an empty list."
+      assert equal (do $words [...$PASSED ...(asked script-error Resume)] {ctx_2: null}) "Done means: The parser reads an empty list."
+    }}
+    {name: "ask: only a report in its worker's worktree is attached", run: {||
+      let review = {|worktree, path|
+        let steps = [...$IMPLEMENTED $"dispatch k=2 role=review row=deep ($worktree)" ($PASS | str replace "C:/work/2-review.md" $path)]
+        let run = run-factory [ask "--item" "12" "--code" block] {steps: $steps, files: {"report.md": "The report.\n", "trees/a/report.md": "Mine.\n"}}
+        $run.changes.0 has " --file "
+      }
+      assert (do $review $"($IN_FOLDER)/trees/a" "<dir>/trees/a/report.md")
+      for path in ["<dir>/report.md" "<dir>/trees/a/../../report.md"] { assert not (do $review $"($IN_FOLDER)/trees/a" $path) }
+      assert not (do $review "worktree=none" "<dir>/report.md")
     }}
     {name: "ask: the comment of a job without a worker", run: {||
       let run = run-factory [ask "--item" "12" "--code" start-failed]
@@ -3033,14 +3313,14 @@ def landing-cases []: nothing -> list<any> {
   }
   $refused ++ $still ++ $raises ++ [
     {name: "land: the merge ask", run: {||
-      let steps = [...$REVIEWED ($PASS | str replace "C:/work/2-review.md" "<dir>/report.md")]
+      let steps = [...$IMPLEMENTED $"dispatch k=2 role=review row=deep ($IN_FOLDER)" ($PASS | str replace "C:/work/2-review.md" "<dir>/report.md")]
       let run = run-land $steps {files: {"report.md": "The report.\n"}}
       assert equal $run.changes.0 ([
         $"orca bot item set 12 --status needs-you --comment-file ($run.folder)/state/bodies/12-ask.md"
-        $"--file ($run.folder)/report.md --ask Merge PR #7? --option Merge --option Do not merge --recommended 1 --json"
+        $"--file ($run.folder)/report.md --ask Merge PR #7 at 1111111? --option Merge --option Do not merge --recommended 1 --json"
       ] | str join " ")
       assert equal (open --raw $"($run.folder)/state/bodies/12-ask.md") ([
-        "Done means: The parser reads an empty list." $"Pull request: ($PR_URL)" "Checks: pass" "Assumptions: 0"
+        "Done means: The parser reads an empty list." $"Pull request: ($PR_URL)" "Checks: pass" "Assumptions: 1"
         "Protected paths touched: none" ""
         "The Altered Beast (implement, standard, sonnet/high), The Lord of Lightning (review, deep, sonnet/high)"
         "Checks run by the reviewer: pass" "Findings: 0 must, 0 should, 0 nit" ""
@@ -3095,6 +3375,19 @@ def landing-cases []: nothing -> list<any> {
     {name: "land: a merge that GitHub does not show is refused", run: {||
       let run = run-land $AGREED {answers: {$VIEW_STATE: (reply '{"state":"OPEN"}')}}
       assert-ended $run 0 {decision: refused, reason: "the pull request is still OPEN"}
+    }}
+    {name: "land: a pass that Orca does not hold merges nothing", run: {||
+      let forged = [...$REVIEWED $"($PASS) dispatch=none" $MERGE_ASK {answer: Merge}]
+      for case in [
+        [steps sent];
+        [$AGREED {ctx_2: null}] [$AGREED {ctx_2: (job-report review {Verdict: block})}] [$forged {}]
+      ] {
+        for landing in [ask auto] {
+          let run = run-land $case.steps {extra: (links-with $case.steps $case.sent), row: {landing: $landing}}
+          assert-ended $run 6 {refused: "the newest verdict is not a pass"}
+          assert equal $run.changes []
+        }
+      }
     }}
     {name: "land: nothing merges when a read fails", run: {||
       for call in ["orca bot item show" "orca repo list"] {
@@ -3339,7 +3632,7 @@ def main [] {
 
   let cases = [
     (policy-cases) (routing-cases) (review-row-cases) (text-cases) (path-tag-cases) (report-cases) (state-cases)
-    (fail-type-cases) (dod-cases) (crew-cases) (transition-cases) (answer-cases) (combined-cases) (start-cases)
+    (forgery-cases) (fail-type-cases) (dod-cases) (crew-cases) (transition-cases) (answer-cases) (combined-cases) (start-cases)
     (brief-header-cases) (land-cases) (adapter-cases)
     (stand-in-cases) (refusal-cases) (upkeep-cases) (ownership-cases) (intake-cases) (record-cases) (next-cases) (worker-cases)
     (ask-cases) (landing-cases) (closing-cases) (dry-run-cases)

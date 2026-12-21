@@ -393,33 +393,64 @@ def header-value [lines: list<string>, key: string]: nothing -> any {
   if $line != null { $line | str substring ($start | str length).. | str trim }
 }
 
-# Whether the header a worker sent to Orca names another role, start, verdict or commit
-# than its report file. A worker may cut the header it sends short, so a line that is
-# missing or incomplete there, or no header at all, contradicts nothing.
-export def is-contradicted [text: string, sent: any]: nothing -> bool {
-  let sent_lines = $sent | default "" | str trim | lines
-  if ($sent_lines | get -o 0) != "FACTORY-REPORT v1" { return false }
-  let file_lines = $text | lines
-  [Role Verdict Reviewed-sha] | any {|key|
-    let values = [$file_lines $sent_lines] | each {|lines| header-line-value $lines $key }
-    not ($values.0 starts-with $values.1)
+# The value of a line in the header that a worker sent to Orca. It is "" when the line is
+# missing or the worker sent no header.
+def sent-value [sent: any, key: string]: nothing -> string {
+  let lines = $sent | default "" | str trim | lines
+  if ($lines | get -o 0) != "FACTORY-REPORT v1" { return "" }
+  header-value $lines $key | default ""
+}
+
+# Whether a line is the last that a worker sent, so that its end may be missing.
+def is-last-sent [sent: any, key: string]: nothing -> bool {
+  $sent | default "" | str trim | lines | last | default "" | str starts-with $"($key):"
+}
+
+# A header value without what `parse-report` does not read: spaces, zeros in front of a
+# number, and the two ways to say that there are no findings.
+def plain-value [key: string]: any -> string {
+  let value = default "" | into string | str replace --all --regex '\s+' '' | str replace --all --regex '\b0+(\d)' '$1'
+  if $key == "Findings" and $value == "none" { "0/0/0" } else { $value }
+}
+
+# Whether the header a worker sent to Orca says something else than `report`, which holds
+# the values of a report file or of the comment that recorded one, with its `item`. A
+# worker may cut the header it sends short, so a line that is missing there, or no header
+# at all, contradicts nothing. The last line may be cut itself: only its start is compared,
+# and a pull request there is not, since the start of its URL is another one's URL.
+export def is-contradicted [report: record, sent: any]: nothing -> bool {
+  let role_values = match $report.role {
+    "implement" => ({Head: $report.head?} | merge (if "pr" in $report { {PR: $report.pr} } else { {} }))
+    "review" => {
+      Verdict: $report.verdict?, Reviewed-sha: $report.sha?, Ran: $report.ran?
+      Findings: $"($report.must?)/($report.should?)/($report.nit?)"
+    }
+    _ => ({})
   }
+  {
+    Role: $"($report.role) Item: ($report.item) Start: ($report.k?)"
+    Risk: $report.risk?, Assumptions: $report.assumptions?, Lenses: $report.lenses?
+  }
+  | merge $role_values
+  | items {|key, value|
+    let given = $value | plain-value $key
+    let sent_value = sent-value $sent $key | plain-value $key
+    if $sent_value == "" {
+      false
+    } else if (is-last-sent $sent $key) {
+      $key != "PR" and not ($given starts-with $sent_value)
+    } else {
+      $given != $sent_value
+    }
+  } | any {|is_other| $is_other }
 }
 
 # Whether the header a reviewer sent to Orca gives the verdict and the reviewed commit of
-# its report file. Only the end of the verdict may be cut.
-export def is-review-confirmed [text: string, sent: any]: nothing -> bool {
-  let sent_lines = $sent | default "" | str trim | lines
-  if ($sent_lines | get -o 0) != "FACTORY-REPORT v1" { return false }
-  let file_lines = $text | lines
-  let verdicts = [$file_lines $sent_lines] | each {|lines| header-line-value $lines Verdict }
-  let shas = [$file_lines $sent_lines] | each {|lines| header-line-value $lines Reviewed-sha }
-  $verdicts.1 != "" and ($verdicts.0 starts-with $verdicts.1) and $shas.1 != "" and $shas.0 == $shas.1
-}
-
-# A header line's value with its spaces squeezed, or "" when the line is missing.
-def header-line-value [lines: list<string>, key: string]: nothing -> string {
-  header-value $lines $key | default "" | str replace --all --regex '\s+' ' '
+# `report`. Only the end of the verdict may be cut.
+export def is-review-confirmed [report: record, sent: any]: nothing -> bool {
+  let verdict = sent-value $sent Verdict
+  let sha = sent-value $sent Reviewed-sha
+  $verdict != "" and ($report.verdict? | default "" | str starts-with $verdict) and $sha != "" and $report.sha? == $sha
 }
 
 # Reads the header of a worker's report. `expected` is the lens list of the brief the
@@ -575,7 +606,7 @@ def read-events [events: list<any>]: nothing -> record {
       $newest_ask_id = $event.id
       if not $is_from_owning_chat { continue }
       $asks = ($asks | append {
-        ...$place id: $event.id question: $event.text
+        ...$place id: $event.id question: $event.text prompt: $event.prompt
         code: null cap: null sha: null line: null answer: null
       })
       continue
@@ -621,6 +652,61 @@ def comments-of [comments: list<any>, kind: string]: nothing -> list<any> {
   $comments | where comment == $kind | each {|entry| {...$entry.fields, order: $entry.order, at: $entry.at} }
 }
 
+# What the worker of a dispatch sent to Orca with its newest report, or null.
+def sent-by [links: list<any>, dispatch: string]: nothing -> any {
+  $links | where kind == "dispatch" and ref == $dispatch | get -o 0.report
+}
+
+# The comments that name the same thing in different ways, as {record, order, words}: the
+# comments of a job, of its pull request or of one dispatch that are not all alike, and a
+# dispatch whose role is not the one in Orca's title of its link. The script writes each
+# once, and no order of theirs shows which of them is the script's own. Orca replaces the
+# title when it moves a link to a later message.
+def disputed-records [comments: list<any>, links: list<any>]: nothing -> list<any> {
+  let dispatches = comments-of $comments dispatch
+  let groups = [
+    {record: job, entries: (comments-of $comments job)}
+    {record: pr, entries: (comments-of $comments pr)}
+  ] ++ ($dispatches.dispatch? | uniq | each {|dispatch|
+    {record: $dispatch, entries: ($dispatches | where dispatch? == $dispatch)}
+  })
+  $groups | where {|group|
+    let link = $links | where kind == "dispatch" and ref == $group.record | get -o 0
+    let titled_role = if $link != null and $link.latest == null {
+      $link.title? | default "" | parse --regex ' item \d+ (?<role>[a-z]+)$' | get -o 0.role
+    }
+    let is_mistitled = $titled_role != null and ($group.entries | any {|entry| $entry.role? != $titled_role })
+    $is_mistitled or ($group.entries | reject order at | uniq | length) > 1
+  } | each {|group|
+    let words = match $group.record {
+      "job" | "pr" => $"($group.entries | length) ($group.record) comments that differ"
+      _ => $"dispatch ($group.record), recorded as ($group.entries | each {|entry| $'k=($entry.k?) role=($entry.role?)' } | str join ' and ')"
+    }
+    {record: $group.record, order: ($group.entries | last).order, words: $words}
+  }
+}
+
+# How far Orca bears out a report comment: `confirmed`, `superseded` (its worker was sent
+# on after it) or `unconfirmed`.
+def report-standing [
+  report: record
+  item: record
+  dispatches: list<any>
+  followups: list<any>
+]: nothing -> string {
+  let worker = $dispatches | where role == $report.role? and dispatch == $report.dispatch? | get -o 0
+  let has_link = $item.links | any {|link| $link.kind == "dispatch" and $link.ref == $report.dispatch? }
+  if $worker == null or not $has_link { return "unconfirmed" }
+  if ($followups | any {|entry| $entry.k == $worker.k and $entry.order > $report.order }) { return "superseded" }
+
+  let sent = sent-by $item.links $worker.dispatch
+  let is_borne_out = (
+    not (is-contradicted ($report | insert item $item.number) $sent)
+    and ($report.role != "review" or (is-review-confirmed $report $sent))
+  )
+  if $is_borne_out { "confirmed" } else { "unconfirmed" }
+}
+
 # The state of a job, from its item record.
 #
 # Everything the factory knows about a job is a comment on its item. The result carries
@@ -629,8 +715,15 @@ def comments-of [comments: list<any>, kind: string]: nothing -> list<any> {
 # - `dispatches`: each with `id` (the id to give Orca), `link_state` and `foreign`.
 # - `newest`: the dispatch the newest dispatch or follow-up comment is about, with that
 #   comment's `brief_order`, `brief_at` and `followup` (its kind, or null).
-# - `verdicts`: the review reports that gave one, and `changes`, how many said `changes`.
-# - `asks`: each with its `code` and its first `answer` ({order, at, text, late, handled}, or
+# - `reports`: the report comments that count, and `unconfirmed`, those that do not. Any
+#   program that knows the owning chat's id can write a comment as that chat, so a report
+#   counts only as far as Orca's own copy of what its worker sent bears it out.
+# - `disputed`: the records whose comments contradict each other (`disputed-records`). No
+#   report of a disputed dispatch counts, and nothing merges while there is one.
+# - `verdicts`: the review reports that gave one, by the order in which their reviewers
+#   were started, and `changes`, how many said `changes`.
+# - `asks`: each with its `code`, its `prompt` (the question alone; `question` is the whole
+#   text the owner saw, options included) and its first `answer` ({order, at, text, late, handled}, or
 #   null). An answer is `late` when another ask had replaced its ask by then.
 # - `refusals`: every answer by the owner that refuses, on an ask of any chat.
 # - `caps`: how often each was used and raised. `header` and `nudge` are counted for the
@@ -638,17 +731,15 @@ def comments-of [comments: list<any>, kind: string]: nothing -> list<any> {
 export def parse-state [item: record]: nothing -> record {
   let read = read-events $item.events
   let comments = $read.comments
-  let job = comments-of $comments job | last
+  let job = comments-of $comments job | get -o 0
   let kinds = comments-of $comments kind
   let followups = comments-of $comments followup
-  let reports = comments-of $comments report
   let escalations = comments-of $comments escalation
   let waits = comments-of $comments wait
-  let pr = comments-of $comments pr | last
   let kind = $kinds | last | get -o kind | default ($job.kind?) | default "change"
 
   let orphaning = comments-of $comments adopted | where run == "none"
-  let dispatches = comments-of $comments dispatch | each {|dispatch|
+  let dispatches = comments-of $comments dispatch | uniq-by dispatch | each {|dispatch|
     let link = $item.links | where {|link| $link.kind == "dispatch" and $link.ref == $dispatch.dispatch } | get -o 0
     $dispatch | merge {
       id: ($link.latest? | default $link.ref? | default $dispatch.dispatch)
@@ -657,6 +748,22 @@ export def parse-state [item: record]: nothing -> record {
     }
   }
   let implements = $dispatches | where role == "implement"
+
+  # The pull request is one that an implementer named to Orca, when any did.
+  let sent_urls = $implements | each {|worker|
+    let sent = sent-by $item.links $worker.dispatch
+    if (is-last-sent $sent PR) { "" } else { sent-value $sent PR }
+  } | where $it not-in ["" none]
+  let pr = comments-of $comments pr | where {|entry| ($sent_urls | is-empty) or $entry.url in $sent_urls } | get -o 0
+
+  let disputed = disputed-records $comments $item.links
+  let judged = comments-of $comments report | each {|report|
+    let standing = if $report.dispatch? in $disputed.record? { "unconfirmed" } else {
+      report-standing $report $item $dispatches $followups
+    }
+    {report: $report, standing: $standing}
+  }
+  let reports = $judged | where standing != "unconfirmed" | get report
 
   let newest_brief = $dispatches | insert followup null
     | append ($followups | rename --column {kind: followup})
@@ -691,7 +798,12 @@ export def parse-state [item: record]: nothing -> record {
     }
   }
 
-  let verdicts = $reports | where role == "review" and outcome == "done" and verdict? in [pass changes block]
+  # A report whose worker was sent on since is history: Orca holds the worker's next report
+  # in its place. It still counts as a round, but a pass that nothing bears out is none.
+  let given = $judged | where standing != "unconfirmed" | where {|entry|
+    $entry.standing == "confirmed" or $entry.report.verdict? != "pass"
+  } | get report | where role == "review" and outcome? == "done" and verdict? in [pass changes block]
+  let verdicts = $dispatches | each {|worker| $given | where dispatch == $worker.dispatch } | flatten
   let followup_count = {|followup_kind| $followups | where kind == $followup_kind | length }
   let newest_count = {|followup_kind| $followups | where kind == $followup_kind and k == $newest.k? | length }
   let used = {
@@ -732,6 +844,8 @@ export def parse-state [item: record]: nothing -> record {
     dispatches: $dispatches
     followups: $followups
     reports: $reports
+    unconfirmed: ($judged | where standing == "unconfirmed" | get report)
+    disputed: $disputed
     malformed: (comments-of $comments malformed)
     notes: (comments-of $comments note)
     undelivered_notes: (comments-of $comments note | where order > $delivered)
@@ -773,14 +887,36 @@ def open-ask [state: record]: nothing -> any {
   if $ask != null and $ask.answer == null and $ask.id == $state.question { $ask }
 }
 
+# The records behind a doubt that the owner was not asked about yet, in words: what is
+# disputed, and a report that does not count where the newest worker of its role has given
+# none that does.
+export def doubted-records [state: record]: nothing -> list<string> {
+  let answered_at = $state.asks | where code == "script-error" and answer != null | last | get -o order | default (-1)
+  let reports = $state.dispatches.role? | uniq | each {|role|
+    let worker = $state.dispatches | where role == $role | last
+    let briefed_at = $state.followups | where k == $worker.k | get order | append $worker.order | math max
+    let has_counted = $state.reports | any {|report| $report.dispatch == $worker.dispatch and $report.order > $briefed_at }
+    if $has_counted { [] } else {
+      $state.unconfirmed | where {|report| $report.role? == $role and $report.order > $briefed_at }
+    }
+  } | flatten | each {|report|
+    {order: $report.order, words: $"report k=($report.k?) role=($report.role?) verdict=($report.verdict? | default none)"}
+  }
+  $state.disputed ++ $reports | where order > $answered_at | get words
+}
+
+# The question of an ask to waive lines of the definition of done, which names all that the
+# owner waives.
+export def waiver-question [number: int, sha: string, lines: list<string>]: nothing -> string {
+  $"PR #($number) at ($sha | str substring 0..6) passed review but misses the definition of done: ($lines | str join ', ')."
+}
+
 # The definition-of-done lines the owner waived at this head.
 def waived-lines [state: record, head: string]: nothing -> list<string> {
   let ask = $state.asks | where code == "dod" | last
-  if $ask != null and $ask.sha == $head and $ask.answer.text? == "Land anyway" {
-    list-field $ask.line
-  } else {
-    []
-  }
+  if $ask == null or $ask.sha != $head or $ask.answer.text? != "Land anyway" { return [] }
+  let lines = list-field $ask.line
+  if $ask.prompt == (waiver-question $state.pr.number $head $lines) { $lines } else { [] }
 }
 
 # The definition-of-done lines a passed pull request misses, as {line, to}: the line and
@@ -960,6 +1096,9 @@ def decide [state: record, pr: any, answered: bool, now: datetime]: nothing -> r
     if ($news | is-empty) { return {action: wait-owner} }
   }
 
+  if $newest != null and (is-live $state $now) { return {action: wait-worker} }
+  if (doubted-records $state | is-not-empty) { return (ask-action script-error) }
+
   if $newest == null {
     if $state.kind in $UPKEEP_KINDS {
       let role = $policy.kinds | get $state.kind | get role
@@ -967,8 +1106,6 @@ def decide [state: record, pr: any, answered: bool, now: datetime]: nothing -> r
     }
     return {action: classify, hint: ($state.notes | last | get -o path)}
   }
-
-  if (is-live $state $now) { return {action: wait-worker} }
 
   let has_report = $state.reports | any {|entry| $entry.order > $newest.brief_order }
   let has_malformed = $state.malformed | any {|entry| $entry.order > $newest.brief_order }
@@ -1026,7 +1163,7 @@ def decide [state: record, pr: any, answered: bool, now: datetime]: nothing -> r
     return (start-action $state implement --row ($report.class | split row " " | last))
   }
 
-  let verdict = $state.verdicts | last
+  let verdict = newest-verdict $state
   if $report.role == "implement" and $verdict == null {
     let is_reviewed_anyway = $state.asks | any {|ask| $ask.code == "scope" and $ask.answer.text? == "Review it" }
     if $state.implement_row in [trivial routine] and ($pr.changed_files? | default 0) > 15 and not $is_reviewed_anyway {
@@ -1076,6 +1213,13 @@ def decide [state: record, pr: any, answered: bool, now: datetime]: nothing -> r
   {action: land}
 }
 
+# The verdict of the newest reviewer, or null. An older reviewer's must not stand in for one
+# that is missing or does not count.
+def newest-verdict [state: record]: nothing -> any {
+  let reviewer = $state.dispatches | where role == "review" | last
+  $state.verdicts | where dispatch == $reviewer.dispatch? | last
+}
+
 def row-rank [row: string]: nothing -> int {
   $REVIEW_ROWS | enumerate | where item == $row | get 0.index
 }
@@ -1116,6 +1260,11 @@ export def next-action [
   }
 }
 
+# The question of a merge ask, which names the head that the owner agrees to.
+export def merge-question [number: int, sha: string]: nothing -> string {
+  $"Merge PR #($number) at ($sha | str substring 0..6)?"
+}
+
 # What `land` may do with a job's pull request: `refuse` (with a `reason`), `merge`,
 # `raise` (the merge ask), `asked` or `declined`, with the reviewed `sha`.
 #
@@ -1124,11 +1273,17 @@ export def next-action [
 #
 # A refusal by the owner holds until a merge ask at this head is raised after it. Nothing
 # merges while another ask is open, or on a `Merge` that a newer start, follow-up or note
-# has left behind.
+# has left behind, or while a record is disputed. An ask is a merge ask only when its
+# question is the one that names the pull request and the head. Without an ask, Orca must
+# hold `Risk: none` from the newest implementer and the newest reviewer.
 export def land-decision [state: record, pr: record, context: record]: nothing -> record {
-  let verdict = $state.verdicts | last
+  let verdict = newest-verdict $state
   let sha = $verdict.sha?
-  let refusal = if $verdict.verdict? != "pass" {
+  let refusal = if ($state.disputed | is-not-empty) {
+    $"comments on the item contradict each other: ($state.disputed.words | str join '; ')"
+  } else if $verdict == null and ($state.verdicts | is-not-empty) {
+    "the newest reviewer gave no verdict"
+  } else if $verdict.verdict? != "pass" {
     "the newest verdict is not a pass"
   } else if $pr.head != $sha {
     "the pull request moved after its review"
@@ -1150,12 +1305,16 @@ export def land-decision [state: record, pr: record, context: record]: nothing -
   }
   if $refusal != null { return {decision: refuse, reason: $refusal} }
 
-  let ask = $state.asks | where code == "merge" and sha == $sha | last
+  let question = merge-question $pr.number $sha
+  let ask = $state.asks | where code == "merge" and sha == $sha and prompt == $question | last
   let asked_at = $ask.order? | default (-1)
   if ($state.refusals | any {|refusal| $refusal.order > $asked_at }) { return {decision: declined, sha: $sha} }
 
   let is_other_ask_open = $state.question != null and $state.question != $ask.id?
-  let risks = [implement review] | each {|role| $state.reports | where role == $role | last | get -o risk }
+  let risks = [implement review] | each {|role|
+    let worker = $state.dispatches | where role == $role | last
+    if $worker == null { "missing" } else { sent-value (sent-by $state.links $worker.dispatch) Risk }
+  }
   if (
     $context.policy.landing == "auto"
     and $state.question == null
@@ -1496,7 +1655,7 @@ export def item-record [pages: list<any>]: nothing -> record {
     links: ($item.links | each {|link|
       $link | require-fields "a link" [kind ref] | {
         kind: $in.kind, ref: $in.ref, latest: $in.latest?, state: $in.state?, active: $in.active?
-        report: $in.report?.body?
+        title: $in.title?, report: $in.report?.body?
       }
     })
     events: ($pages | each {|page| $page | require-fields "item show" [events] | get events } | flatten
@@ -1514,6 +1673,7 @@ def event-record [event: any, bot_id: string]: nothing -> record {
   let is_comment = $event.kind == "commented"
   if $is_comment { $event.data | require-fields "a comment" [text] | ignore }
   let is_ask = $is_comment and $event.data.ask? != null
+  let prompt = if $is_ask { $event.data.ask | require-fields "an ask" [questions] | get questions.0?.prompt? }
   let answers = if $is_comment { $event.data.answers? }
   {
     id: $event.id
@@ -1523,6 +1683,7 @@ def event-record [event: any, bot_id: string]: nothing -> record {
     kind: $event.kind
     text: (if $is_comment { $event.data.text })
     ask: $is_ask
+    prompt: $prompt
     answers: $answers
     cause: $event.data.cause?
     plain: ($is_comment and not $is_ask and $answers == null)
