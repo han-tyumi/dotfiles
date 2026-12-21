@@ -1,0 +1,84 @@
+{
+  "ok": true,
+  "result": {
+    "botId": "bot-1",
+    "botName": "Munt Machine",
+    "items": [
+      {
+        "uid": "00000000-0000-4000-8000-000000000012",
+        "number": 12,
+        "owner": {
+          "botId": "bot-1",
+          "name": "Munt Machine"
+        },
+        "assignee": {
+          "kind": "bot",
+          "botId": "bot-1",
+          "name": "Munt Machine"
+        },
+        "title": "widgets: mend the parser",
+        "description": null,
+        "doneMeans": null,
+        "status": "in_progress",
+        "chat": {
+          "id": "chat-job",
+          "kind": "chat",
+          "title": "Job: octo-dev/widgets"
+        },
+        "madeBy": null,
+        "question": null,
+        "closeNote": null,
+        "wait": null,
+        "links": [],
+        "version": 3,
+        "lastEventId": "e3",
+        "othersLastEventId": null,
+        "snoozedUntil": null,
+        "lastActivityAt": 1767603600000,
+        "createdAt": 1767603600000,
+        "updatedAt": 1767603600000,
+        "closedAt": null
+      },
+      {
+        "uid": "00000000-0000-4000-8000-000000000014",
+        "number": 14,
+        "owner": {
+          "botId": "bot-1",
+          "name": "Munt Machine"
+        },
+        "assignee": {
+          "kind": "bot",
+          "botId": "bot-1",
+          "name": "Munt Machine"
+        },
+        "title": "widgets: mend the parser",
+        "description": null,
+        "doneMeans": null,
+        "status": "in_progress",
+        "chat": {
+          "id": "chat-gone",
+          "kind": "chat",
+          "title": "Job: octo-dev/widgets",
+          "gone": true
+        },
+        "madeBy": null,
+        "question": null,
+        "closeNote": null,
+        "wait": null,
+        "links": [],
+        "version": 3,
+        "lastEventId": "e3",
+        "othersLastEventId": null,
+        "snoozedUntil": null,
+        "lastActivityAt": 1767603600000,
+        "createdAt": 1767603600000,
+        "updatedAt": 1767603600000,
+        "closedAt": null
+      }
+    ],
+    "counts": {
+      "in_progress": 2
+    },
+    "nextCursor": "1767603600000:14"
+  }
+}

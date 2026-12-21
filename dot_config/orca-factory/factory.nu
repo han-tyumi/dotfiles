@@ -15,8 +15,9 @@
 #   4   the policy excludes the repo
 #   5   the item holds no job
 #   6   refused: a worker did not become ready or did not stop, a follow-up has no worker to
-#       reach or nothing left to say, a merge or a close lacks its ground, or `gh` is signed
-#       in as another account than the job's
+#       reach or nothing left to say, a merge or a close lacks its ground, `gh` is signed in
+#       as another account than the job's, the owner was not shown a repo's open jobs, or the
+#       owner's added words have no open job to go to
 #   7   Orca started no worker
 #   8   the request is too long to hand on
 #   9   the task holds a line that only the script may write
@@ -32,8 +33,8 @@ const OWN_POLICY = path self policy.toml
 
 const NO_USAGE = {weekly: null, fable_weekly: null, series: []}
 const RAISABLE_CAPS = [dispatches reviews waits fix checks conflict consult]
-const FOLLOWUPS = [fix checks conflict rereview header nudge]
-const UNBUILT_FOLLOWUPS = [owner dod]
+const FOLLOWUPS = [fix checks conflict owner rereview header nudge]
+const UNBUILT_FOLLOWUPS = [dod]
 const UNBUILT_ASKS = [epic dod consult stalled orphaned unanswered health]
 
 # How long Orca gets before it is asked again: whether a worker began its turn, and what a
@@ -248,7 +249,7 @@ def read-pr-state [context: record, url: string]: nothing -> string {
 }
 
 def main [] {
-  print --stderr "Usage: factory.nu <repos|policy|draft|job|admit|open|state|record|next|start|followup|wait|ask|land|close> [flags]"
+  print --stderr "Usage: factory.nu <repos|policy|draft|job|forward|admit|open|state|record|next|start|followup|note|wait|ask|land|close> [flags]"
   exit 2
 }
 
@@ -296,48 +297,132 @@ def "main draft" [
   }
 }
 
-# Hands a typed request to a new chat of the bot.
+# Ends the script when the owner's words are too long to hand on as typed.
+def require-short [words: string] {
+  if ($words | split chars | length) > 2000 {
+    stop 8 {sent: false, refused: "too long"} "The request is over 2,000 characters."
+  }
+}
+
+# Ends the script unless jobs may run in a repo.
+def require-listed-repo [context: record, repo: string] {
+  let allowed = list-allowed-repos $context
+  if ($repo | lowercase) not-in $allowed {
+    let choices = if $allowed == [] { "none" } else { $allowed | str join ", " }
+    stop 4 {sent: false, refused: "not a listed repo"} $"Jobs may not run in ($repo). The repos they may run in: ($choices)."
+  }
+}
+
+# Ends the script unless `beside` names every open job of a repo, so that a request which may
+# be about one of them is never handed on by a chat that was not shown it.
+def require-known-jobs [context: record, repo: string, bot: string, beside: list<int>] {
+  let open_jobs = list-job-items $context.orca $bot | where {|job| ($job.repo | lowercase) == ($repo | lowercase) }
+  if ($open_jobs | all {|job| $job.item in $beside }) { return }
+  let names = $open_jobs | each {|job| $"item ($job.item) \(($job.title)\)" } | str join ", "
+  stop 6 {sent: false, refused: "open jobs", open: ($open_jobs | select item title)} $"Open jobs in ($repo): ($names)."
+}
+
+# Ends the script unless an item holds a job of this repo.
+def require-previous-job [context: record, repo: string, item: int] {
+  let previous = parse-state (read-item $context.orca $item)
+  if not $previous.has_job or ($previous.repo | lowercase) != ($repo | lowercase) {
+    stop 5 {sent: false, refused: "no previous job"} $"Item ($item) holds no factory job in ($repo)."
+  }
+}
+
+# Sends a saved body to a chat of the bot, and prints what came of it. Nothing of the
+# receipt is printed: a chat would take Orca's words in it for an instruction.
+def send-handoff [context: record, bot: string, place: list<string>, subject: string, body_file: string] {
+  let mail = change-orca $context [
+    orchestration send "--to" $"bot:($bot)" ...$place "--type" handoff "--subject" $subject
+    "--body-file" $body_file "--json"
+  ]
+  if not $mail.ok {
+    stop 1 {sent: false, refused: $mail.error.code} $"($mail.error.code): ($mail.error.message)"
+  }
+  if $context.dry_run { return (show $context {sent: false, body_file: $body_file, message_id: null}) }
+  let receipt = $mail.result | require-fields "the send receipt" [messageId]
+  show $context {sent: true, body_file: $body_file, message_id: $receipt.messageId}
+}
+
+# Hands a typed request to a new chat of the bot, or with --resend a saved one once more.
 def "main job" [
   --repo: string
   --request-file: path
+  --previous: int
+  --beside: string
+  --resend: path
   --issue: string
-  --previous: string
-  --resend: string
   --adopt: string
   --orca: path = "orca", --gh: path = "gh", --state: path, --policy: path, --dry-run
 ] {
-  refuse-unbuilt-flags job {
-    issue: ($issue != null), previous: ($previous != null), resend: ($resend != null), adopt: ($adopt != null)
+  refuse-unbuilt-flags job {issue: ($issue != null), adopt: ($adopt != null)}
+  if $resend != null and [$repo $request_file $previous $beside] != [null null null null] {
+    misuse "--resend goes with none of --repo, --request-file, --previous and --beside."
   }
-  require-flags {repo: $repo, request-file: $request_file}
+  if $resend == null { require-flags {repo: $repo, request-file: $request_file} }
+  let known_jobs = $beside | default "" | split row "," | str trim | compact --empty
+  if ($known_jobs | any {|number| $number !~ '^\d+$' }) { misuse "--beside takes item numbers, comma-separated." }
   run-command {||
     let context = open-context {orca: $orca, gh: $gh, state: $state, policy: $policy, dry_run: $dry_run}
+    if $resend != null {
+      let body_file = $resend | path expand | slashed
+      require-saved $context $body_file "The file to send again"
+      let job = read-handoff $context job $body_file
+      if not ($job.request_file | path exists) { error make {msg: $"The request ($job.request_file) is gone."} }
+      require-listed-repo $context $job.repo
+      let bot = (load-policy $context.policy).factory.bot
+      return (send-handoff $context $bot ["--chat" new] $"Job: ($job.repo)" $body_file)
+    }
+
     let request = open --raw $request_file | into string
-    if ($request | split chars | length) > 2000 {
-      stop 8 {sent: false, refused: "too long"} "The request is over 2,000 characters."
-    }
-    let allowed = list-allowed-repos $context
-    if ($repo | lowercase) not-in $allowed {
-      let choices = if $allowed == [] { "none" } else { $allowed | str join ", " }
-      stop 4 {sent: false, refused: "not a listed repo"} $"Jobs may not run in ($repo). The repos they may run in: ($choices)."
-    }
+    require-short $request
+    require-listed-repo $context $repo
     let bot = (load-policy $context.policy).factory.bot
+    if not (is-new-job $request) { require-known-jobs $context $repo $bot ($known_jobs | into int) }
+    if $previous != null { require-previous-job $context $repo $previous }
+
     let name = $"($context.state)/handoffs/(file-stamp)"
     let body_file = $"($name).md"
     save-text $context $"($name)-request.md" $request
-    save-text $context $body_file (handoff-body {repo: $repo, request_file: $"($name)-request.md"})
-
-    let mail = change-orca $context [
-      orchestration send "--to" $"bot:($bot)" "--chat" new "--type" handoff "--subject" $"Job: ($repo)"
-      "--body-file" $body_file "--json"
-    ]
-    if not $mail.ok {
-      stop 1 {sent: false, refused: $mail.error.code} $"($mail.error.code): ($mail.error.message)"
-    }
-    if $dry_run { return (show $context {sent: false, body_file: $body_file, message_id: null}) }
-    let receipt = $mail.result | require-fields "the send receipt" [messageId]
-    show $context {sent: true, body_file: $body_file, message_id: $receipt.messageId}
+    save-text $context $body_file (handoff-body {
+      repo: $repo, request_file: $"($name)-request.md", previous: $previous
+    })
+    send-handoff $context $bot ["--chat" new] $"Job: ($repo)" $body_file
   }
+}
+
+# Passes words the owner added to an open job on to the chat that runs it.
+def "main forward" [
+  --item: int
+  --request-file: path
+  --orca: path = "orca", --gh: path = "gh", --state: path, --policy: path, --dry-run
+] {
+  require-flags {item: $item, request-file: $request_file}
+  run-command {||
+    let context = open-context {orca: $orca, gh: $gh, state: $state, policy: $policy, dry_run: $dry_run}
+    let words = open --raw $request_file | into string
+    require-short $words
+    let refuse = {|reason, sentence| stop 6 {sent: false, refused: $reason} $"The words were not passed on: ($sentence)." }
+    if (is-new-job $words) { do $refuse "a new job" "they ask for a new job" }
+    let job = parse-state (read-item $orca $item)
+    if not $job.has_job { do $refuse "no job" $"item ($item) holds no factory job" }
+    if $job.closed { do $refuse "closed" $"item ($item) is closed" }
+
+    # Orca lands mail for an item whose chat is gone in the Home Chat, where nobody acts on it.
+    let bot = (load-policy $context.policy).factory.bot
+    if $job.chat_id not-in (list-chats $orca $bot) { do $refuse "no chat" $"the chat of item ($item) is closed" }
+
+    let body_file = $"($context.state)/handoffs/followup-($item)-(file-stamp).md"
+    save-text $context $body_file (forward-body $item $words)
+    send-handoff $context $bot ["--item" $"($item)"] "Follow-up" $body_file
+  }
+}
+
+# Refuses a file that `job` did not save, as `what`.
+def require-saved [context: record, file: string, what: string] {
+  let folder = $"($context.state)/handoffs" | path expand | slashed
+  if not ($file starts-with $"($folder)/") { error make {msg: $"($what) is not in ($folder)."} }
 }
 
 # Reads a handoff body for a subcommand, whose name an unbuilt form is refused with. The
@@ -346,11 +431,8 @@ def read-handoff [context: record, command: string, file: path]: nothing -> reco
   let job = try { handoff-record (open --raw $file | into string) } catch {|problem|
     error make {msg: ($problem.msg | str replace "factory.nu admit" $"factory.nu ($command)")}
   }
-  let folder = $"($context.state)/handoffs" | path expand | slashed
   let request_file = $job.request_file | path expand | slashed
-  if not ($request_file starts-with $"($folder)/") {
-    error make {msg: $"The handoff's request file is not in ($folder)."}
-  }
+  require-saved $context $request_file "The handoff's request file"
   $job | update request_file $request_file
 }
 
@@ -402,7 +484,7 @@ def "main open" [
     }
     try {
       record-fact $context $item job {
-        repo: $job.repo, issue: none, login: $login, previous: none, kind: (job-kind "" [] $kind)
+        repo: $job.repo, issue: none, login: $login, previous: $job.previous, kind: (job-kind "" [] $kind)
       }
     } catch {|problem|
       let cancel = change-orca $context [
@@ -636,12 +718,14 @@ def stop-worker [context: record, dispatch: string]: nothing -> any {
 # Stops every worker of the job that may still run, and returns the ids. A worker that does
 # not stop ends the script.
 def stop-workers [context: record, state: record]: nothing -> list<string> {
-  $state.links | where kind == dispatch and state in $LIVE_LINK_STATES | each {|link|
+  mut stopped = []
+  for link in ($state.links | where kind == dispatch and state in $LIVE_LINK_STATES) {
     let id = $link.latest | default $link.ref
     let failure = stop-worker $context $id
     if $failure != null { stop 6 {refused: $failure} $failure }
-    $id
+    $stopped = $stopped | append $id
   }
+  $stopped
 }
 
 # Whether a worker that Orca had not seen begin its turn is at work, or done, by now.
@@ -663,6 +747,19 @@ def require-plan [plan: record] {
     13 => { refuse-unbuilt $plan.part }
     _ => { stop $plan.exit {refused: $plan.reason} $plan.reason }
   }
+}
+
+# The texts of notes. One that cannot be read ends the step, since what is sent without it
+# would count as its delivery.
+def read-notes [notes: list<any>]: nothing -> list<string> {
+  mut texts = []
+  for note in $notes {
+    let text = try { open --raw $note.path | into string } catch {
+      error make {msg: $"The owner's words in ($note.path | default 'a note without a path') cannot be read, so nothing was sent."}
+    }
+    $texts = $texts | append $text
+  }
+  $texts
 }
 
 # Starts a worker for a job, or with --retry-of gives a stopped or failed worker's Task to
@@ -709,7 +806,11 @@ def "main start" [
       pr: (read-live-pr $context $job $place.policy)
       task: (if $task_file != null { open --raw $task_file | into string })
       request: $job.description
-      notes: ($job.notes.path? | where {|file| $file | path exists } | each {|file| open --raw $file | into string })
+      notes: (if $retry_of == null {
+        read-notes ($job.notes | where {|note|
+          $note in $job.undelivered_notes or ($note.path | default "" | path exists)
+        })
+      })
       done_means: (if $done_means_file != null { open --raw $done_means_file | into string })
       retried_task: $retried_task
       usage: $NO_USAGE
@@ -797,6 +898,7 @@ def "main followup" [
       home: ("~" | path expand | slashed)
       bodies: $"($context.state)/bodies"
       pr: (if $kind == "checks" and $job.pr != null { read-pr $gh $job.pr.url $place.policy })
+      notes: (if $kind == "owner" { read-notes $job.undelivered_notes })
     }
     require-plan $plan
 
@@ -812,6 +914,34 @@ def "main followup" [
   }
 }
 
+# Saves words that the owner added to a job, for the next worker that can act on them.
+def "main note" [
+  --item: int
+  --text-file: path
+  --orca: path = "orca", --gh: path = "gh", --state: path, --policy: path, --dry-run
+] {
+  require-flags {item: $item, text-file: $text_file}
+  run-command {||
+    let context = open-context {orca: $orca, gh: $gh, state: $state, policy: $policy, dry_run: $dry_run}
+    let job = read-own-job $context $item
+    if $job.closed { stop 6 {refused: closed} $"Item ($item) is closed, so no worker gets these words." }
+    let words = open --raw $text_file | into string
+    if ($words | str trim) == "" { misuse "The text file is empty." }
+
+    # The same words a second time, while no worker has the first, are one note.
+    let saved = $job.undelivered_notes | where {|note|
+      (try { open --raw $note.path | into string | str trim }) == ($words | str trim)
+    } | get -o 0
+    if $saved != null { return (show $context ($saved | select n path)) }
+
+    let n = ($job.notes | length) + 1
+    let fact = {n: $n, path: $"($context.state)/notes/($item)-($n).md"}
+    save-text $context $fact.path $words
+    record-done $context $item note $fact $"Note ($n) was saved in ($fact.path)"
+    show $context $fact
+  }
+}
+
 def reminder-name [item: int]: nothing -> string { $"Checks item ($item)" }
 
 # The ids of the reminders of a job's item, those that have fired included.
@@ -824,14 +954,18 @@ def list-reminders [context: record, state: record]: nothing -> list<string> {
 
 # Removes the reminders of a job's item, and returns what Orca refused to remove.
 def remove-reminders [context: record, state: record]: nothing -> list<string> {
-  let refused = list-reminders $context $state | each {|id|
+  mut refused = []
+  for id in (list-reminders $context $state) {
     let removal = change-orca $context [automations remove $id "--json"]
-    if not $removal.ok { {id: $id, words: $"The reminder ($id) was not removed: (orca-words $removal)"} }
-  } | compact
+    if not $removal.ok {
+      $refused = $refused | append {id: $id, words: $"The reminder ($id) was not removed: (orca-words $removal)"}
+    }
+  }
   if $refused == [] { return [] }
 
   # A reminder that has fired removes itself, also between the list and the removal.
-  let left = try { list-reminders $context $state } catch { $refused.id }
+  let ids = $refused.id
+  let left = try { list-reminders $context $state } catch { $ids }
   $refused | where id in $left | get words
 }
 
@@ -942,9 +1076,25 @@ def ask-form [state: record, code: string, details: record]: nothing -> record {
   }
 }
 
+# The file of one of a job's reports, or null when it is not there. What Orca holds of a report
+# does not name its file, so the comment's path is trusted only inside the worktree of the
+# worker that wrote it.
+def report-file [state: record, report: any]: nothing -> any {
+  let worker = $state.dispatches | where dispatch == $report.dispatch? | get -o 0
+  let tree = $worker.worktree? | default none | split row "::" | get -o 1
+  let is_own_file = $tree != null and ($report.path | path expand | slashed) starts-with $"($tree | slashed)/"
+  if $is_own_file and ($report.path | path exists) { $report.path }
+}
+
+# The `Next` line of a report, or null when the file cannot be read.
+def next-line [file: string]: nothing -> any {
+  try { (parse-report (open --raw $file | into string) []).next } catch { null }
+}
+
 # Raises an ask on a job's item, then writes the comment that names it. `ask` is {code,
-# question, options, fields, pr, before, after}: the comment's fields, the live pull request
-# or null, and the paragraphs that stand before and after the job's own lines.
+# question, options, fields, pr, before, after, report}: the comment's fields, the live pull
+# request or null, the paragraphs that stand before and after the job's own lines, and the
+# report to attach, or null.
 def raise-ask [context: record, state: record, ask: record] {
   let implemented = $state.reports | where role == implement | last
   let newest = $state.reports | last
@@ -960,13 +1110,8 @@ def raise-ask [context: record, state: record, ask: record] {
   save-text $context $text_file $"($text)\n"
 
   let comment = if $text != "" { ["--comment-file" $text_file] } else { [] }
-
-  # What Orca holds of a report does not name its file, so the comment's path is trusted only
-  # inside the worktree of the worker that wrote it.
-  let worker = $state.dispatches | where dispatch == $newest.dispatch? | get -o 0
-  let tree = $worker.worktree? | default none | split row "::" | get -o 1
-  let is_own_file = $tree != null and ($newest.path | path expand | slashed) starts-with $"($tree | slashed)/"
-  let attached = if $is_own_file and ($newest.path | path exists) { ["--file" $newest.path] } else { [] }
+  let report_file = report-file $state $ask.report
+  let attached = if $report_file != null { ["--file" $report_file] } else { [] }
   let options = $ask.options | each {|option| ["--option" $option] } | flatten
   change-item $context [
     set $"($state.item)" "--status" needs-you ...$comment ...$attached "--ask" $ask.question ...$options "--recommended" "1"
@@ -1004,8 +1149,7 @@ def "main ask" [
       if $code == "scope" { error make {msg: $problem.msg} }
     }
     let next = if $code == "blocked" {
-      try { (parse-report (open --raw $report.path | into string) []).next } catch { "see its report." }
-      | shortened 80
+      next-line $report.path | default "see its report." | shortened 80
     }
     let fields = match $code {
       "budget" => {cap: $cap}
@@ -1022,6 +1166,7 @@ def "main ask" [
         $"These records on the item do not count, since they contradict each other or what Orca holds: ($doubts | str join '; ')."
       })
       after: (if $comment_file != null { open --raw $comment_file | into string | str trim })
+      report: ($job.reports | last)
     })
     show $context {asked: true, code: $code}
   }
@@ -1087,6 +1232,7 @@ def "main land" [
           pr: $pr
           before: (if ($waived | is-not-empty) { $"Definition of done waived: ($waived | str join ', ')." })
           after: (crew-block $job $rows | str join "\n")
+          report: ($job.verdicts | where sha == $landing.sha | last)
         })
         show $context {decision: asked}
       }
@@ -1098,11 +1244,13 @@ def "main land" [
 # Stops or releases every worker of a job, and returns what Orca refused to release.
 def end-workers [context: record, state: record]: nothing -> list<string> {
   stop-workers $context $state | ignore
-  $state.links | where kind == dispatch and state not-in [...$LIVE_LINK_STATES missing] | each {|link|
+  mut notes = []
+  for link in ($state.links | where kind == dispatch and state not-in [...$LIVE_LINK_STATES missing]) {
     let id = $link.latest | default $link.ref
     let release = change-orca $context [orchestration worker-release "--dispatch" $id "--json"]
-    if not $release.ok { $"The worker ($id) was not released: (orca-words $release)" }
-  } | compact
+    if not $release.ok { $notes = $notes | append $"The worker ($id) was not released: (orca-words $release)" }
+  }
+  $notes
 }
 
 # Deletes the local branch of a reviewer, which is never pushed. One that holds a commit
@@ -1128,9 +1276,10 @@ def delete-review-branch [context: record, state: record]: nothing -> any {
 
 # Removes the worktrees the job made, never by force, and returns what was left behind.
 def remove-worktrees [context: record, state: record]: nothing -> list<string> {
-  $state.dispatches | where created == yes | uniq-by worktree | each {|dispatch|
+  mut notes = []
+  for dispatch in ($state.dispatches | where created == yes | uniq-by worktree) {
     let removal = change-orca $context [worktree rm "--worktree" $dispatch.worktree "--delete-branch" "--json"]
-    if not $removal.ok {
+    let note = if not $removal.ok {
       $"The worktree ($dispatch.worktree) was not removed: (orca-words $removal)"
     } else if $dispatch.role == "review" {
       # Orca says that it keeps this branch also when it is gone a moment later.
@@ -1138,7 +1287,9 @@ def remove-worktrees [context: record, state: record]: nothing -> list<string> {
     } else if not $context.dry_run and $removal.result.branchDeleted? != true {
       $"The branch of ($dispatch.worktree) was kept: ($removal.result.branchDeleteOutcome? | default unknown)"
     }
-  } | compact
+    $notes = $notes | append $note
+  }
+  $notes | compact
 }
 
 # What is left in the worktrees the job made, in words: `kept`, each worktree with the
@@ -1188,8 +1339,19 @@ def cancel-item [context: record, item: int, reason: string] {
   if not $forced.ok { stop 6 {refused: $forced.error.code} (orca-words $forced) }
 }
 
-# Ends a job: its workers, its reminders, its reviewer's branch, its worktrees when it
-# merged, and its item, unless an earlier run closed that already.
+# What to tell the owner of words that no worker was sent before the job ended.
+def undelivered-words [state: record]: nothing -> list<string> {
+  $state.undelivered_notes | each {|note| $"No worker was sent your words in ($note.path)." }
+}
+
+# Marks a job's item done. A refusal ends the script.
+def finish-item [context: record, item: int, note: string] {
+  let done = change-orca $context [bot item done $"($item)" "--note" $note "--json"]
+  if not $done.ok { stop 6 {refused: $done.error.code} (orca-words $done) }
+}
+
+# Ends a job: its workers, its reminders, its reviewer's branch, its worktrees unless it was
+# abandoned, and its item, unless an earlier run closed that already.
 def "main close" [
   --item: int
   --merged
@@ -1197,9 +1359,9 @@ def "main close" [
   --answered
   --orca: path = "orca", --gh: path = "gh", --state: path, --dry-run
 ] {
-  refuse-unbuilt-flags close {answered: $answered}
   require-flags {item: $item}
-  if $merged == $abandoned { misuse "close takes one of --merged and --abandoned." }
+  let ways = {merged: $merged, abandoned: $abandoned, answered: $answered} | items {|way, is_asked| if $is_asked { $way } } | compact
+  if ($ways | length) != 1 { misuse "close takes one of --merged, --abandoned and --answered." }
   run-command {||
     let context = open-context {orca: $orca, gh: $gh, state: $state, dry_run: $dry_run}
     let job = read-own-job $context $item
@@ -1208,10 +1370,26 @@ def "main close" [
         stop 6 {refused: "the pull request is not merged"} "The pull request is not merged."
       }
       let notes = (end-workers $context $job) ++ (clear-reminders $context $job) ++ (remove-worktrees $context $job)
-      if not $job.closed {
-        let done = change-orca $context [bot item done $"($item)" "--note" $"($job.pr.url) merged." "--json"]
-        if not $done.ok { stop 6 {refused: $done.error.code} (orca-words $done) }
+      if not $job.closed { finish-item $context $item $"($job.pr.url) merged." }
+      $notes
+    } else if $answered {
+      if $job.pr != null {
+        stop 6 {refused: "a pull request is recorded"} $"The pull request ($job.pr.url) is recorded, so the job is not over."
       }
+      if not (is-answered-job $job) {
+        stop 6 {refused: "nothing says the job is answered"} "Nothing says the job is answered."
+      }
+      let ended = (end-workers $context $job) ++ (clear-reminders $context $job)
+
+      # `record` attached every other report. This one would go with its worktree.
+      let report = $job.reports | last
+      let report_file = report-file $job $report
+      let outcome = if $report != null { next-line $report.path }
+      if not $job.closed and $report_file != null and $report.role == "implement" {
+        change-item $context [comment $"($item)" "--text" "Implement report" "--file" $report_file] | ignore
+      }
+      let notes = $ended ++ (remove-worktrees $context $job)
+      if not $job.closed { finish-item $context $item ($outcome | default "Left to my owner") }
       $notes
     } else {
       let ground = abandon-ground $context $job
@@ -1234,14 +1412,10 @@ def "main close" [
       }
       $unended ++ $uncommitted ++ $worktrees.kept ++ ([$kept_branch $kept_pr] | compact)
     }
-    record-fact $context $item closed {how: (if $merged { "merged" } else { "abandoned" })}
-    show $context {closed: true, notes: $notes}
+    record-fact $context $item closed {how: $ways.0}
+    show $context {closed: true, notes: ($notes ++ (undelivered-words $job))}
   }
 }
-
-def --wrapped "main note" [...arguments: string] { refuse-unbuilt "factory.nu note" }
-
-def --wrapped "main forward" [...arguments: string] { refuse-unbuilt "factory.nu forward" }
 
 def --wrapped "main issues" [...arguments: string] { refuse-unbuilt "factory.nu issues" }
 

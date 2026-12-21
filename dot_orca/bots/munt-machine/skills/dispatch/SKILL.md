@@ -44,9 +44,9 @@ A job chat does not acknowledge its handoff. It replies only when the job will n
 | `epic` | `nu ~/.config/orca-factory/factory.nu issues --item <item> --preview`, then `ask --code epic` |
 | `epic-create` | `nu ~/.config/orca-factory/factory.nu issues --item <item>`, then `close --answered` |
 | `ask` (with `code`, maybe `cap`) | `nu ~/.config/orca-factory/factory.nu ask --item <item> --code <code> [--cap <cap>]`. Exit 6 (only from `--code dod`, when the pull request changed under it): `next` again once; a second exit 6 this turn: the other-exit rule |
-| `close` (with `how`) | `nu ~/.config/orca-factory/factory.nu close --item <item> --<how>`. When `notes` holds any, end the turn with them, one per line: they are what my owner still has to clear |
+| `close` (with `how`) | `nu ~/.config/orca-factory/factory.nu close --item <item> --<how>`. Exit 6 from `close --answered`: `ask --code with-you`, then end the turn. When `notes` holds any, end the turn with them, one per line: they are what my owner still has to clear |
 | `worker-silent` (with `dispatch`, `role`, `link`) | Orca's mail this turn says why it stopped: `escalate` skill, Stopped worker. No such mail and `link` is `stopped` or `failed` (a stop brings no mail): `nu ~/.config/orca-factory/factory.nu start --item <item> --role <role> --retry-of <dispatch>`. No such mail and any other `link`: `followup --kind nudge --to <role>` |
-| `owner-answered` (with `question`, `answer`, maybe `code`) | `code=with-you` (my owner told me what to do next) or `code=consult` (my owner asked the worker something more): write the answer to `<dir>/note.md`, `nu ~/.config/orca-factory/factory.nu note --item <item> --text-file "<dir>/note.md"`, then `next` again. No `code` (an ask I worded myself): do what the chosen option says, record it as a `DECISION:` comment, then `next` again |
+| `owner-answered` (with `question`, `answer`, maybe `code`) | `code=with-you` or `code=blocked` (my owner told me what to do next) or `code=consult` (my owner asked the worker something more): write the answer to `<dir>/note.md`, `nu ~/.config/orca-factory/factory.nu note --item <item> --text-file "<dir>/note.md"`, then `next` again. No `code` (an ask I worded myself): do what the chosen option says, record it as a `DECISION:` comment, then `next` again |
 | `wait-worker`, `wait-checks`, `wait-owner`, `none` | Nothing. End the turn |
 
 4. Mail that arrives while this turn runs (Orca shows it as "The user sent a new message while you were working", with the mail under it) is handled in this turn, by the row of Other wakes it matches; a `worker_done` is step 2, then step 3.
@@ -57,6 +57,8 @@ Every `classify` and `start` action also carries `kind`, `done_means`, `source`,
 **Exit 3** from any `factory.nu` command prints the spent `cap`. `escalation`: `ask --code start-failed`. `nudge`: `ask --code lost-contact`. `header`: `ask --code malformed`. `dod`: `ask --code dod`. Any other cap: `ask --code budget --cap <cap>`.
 **Exit 12** from any `factory.nu` command: this item now belongs to another chat of mine. Run nothing more for it, raise no ask, end the turn with `NO_REPLY`.
 **Exit 2** from `ask` whose last stderr line is `Item <n> is closed.`: the job is over. Raise nothing, by hand either; end the turn with `NO_REPLY`.
+**Exit 6** from `note`: the job is over. End the turn with its last stderr line, so my owner sees that no worker gets the words.
+**Exit 1** from `note`: the other-exit rule below. When my owner answers that ask `Resume`, run `note` once more with the same file before `next`: no worker has the words yet.
 
 **Any other non-zero exit** this skill does not list, from any command, `ask` included: write the last stderr line to `<dir>/error.md` and `ask --code script-error --comment-file "<dir>/error.md"`. Only when that `script-error` ask itself exits non-zero (any exit but 12) do I raise it by hand with the `escalate` skill's Ask form: `<dir>/error.md` as the context file, the question 'The factory script failed. See the comment.', the options `Resume` and `Stop`. An exit a row answers once counts as not listed the second time in a turn.
 

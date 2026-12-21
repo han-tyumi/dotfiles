@@ -19,16 +19,16 @@ description: "Home Chat front door and the scheduled intake run: answer status, 
 
 **New work.** A question for one role ("ask the planner whether …", by role or by its roster name) is new work like any other: hand it on unchanged; the job chat decides its kind.
 1. Which repo? When the request does not give a full `<owner>/<name>` I am sure of, `nu ~/.config/orca-factory/factory.nu repos` lists the repos I may work in. Pick one. If none is clear, ask one short question in chat and stop. A request to review the routing needs no repo of its own: use the first one listed.
-2. Does it belong to an open job? Look at `orca bot item list --bot 'Munt Machine'` (titles start with the repo name). Clearly yes: Follow-up. Unclear: ask one short question. When it refers to finished work, find that item with `orca bot item list --bot 'Munt Machine' --all`.
+2. When it refers to finished work, find that item with `orca bot item list --bot 'Munt Machine' --all`. Whether it belongs to an open job is not mine to remember: `job` tells me (step 4, exit 6).
 3. `nu ~/.config/orca-factory/factory.nu draft` prints `dir`. Write my owner's words, unchanged, to `<dir>/request.md`.
-4. `nu ~/.config/orca-factory/factory.nu job --repo '<repo>' --request-file "<dir>/request.md"`. When the request is an issue URL of that repo use `--issue '<url>'` instead of `--request-file`. When it follows up finished work, add `--previous <item>`. A request that begins "A new job:" never takes `--previous`. Exit 8 (too long to hand on as typed): reply "That is too long to hand on as typed. Put it in an issue in `<repo>` and send me the link." and start nothing. Exit 4: its last stderr line lists the repos I may work in; when one of them is clearly the one meant, run `job` once more with it, else reply with that line.
+4. `nu ~/.config/orca-factory/factory.nu job --repo '<repo>' --request-file "<dir>/request.md"`. When the request is an issue URL of that repo use `--issue '<url>'` instead of `--request-file`. When it follows up finished work, add `--previous <item>`. A request that begins "A new job:" never takes `--previous`. Exit 8 (too long to hand on as typed): reply "That is too long to hand on as typed. Put it in an issue in `<repo>` and send me the link." and start nothing. Exit 4: its last stderr line lists the repos I may work in; when one of them is clearly the one meant, run `job` once more with it, else reply with that line. Exit 6: the repo has open jobs, and `open` lists them. The words clearly add to one: Follow-up. They clearly ask for something else: run `job` once more with `--beside '<every item listed, comma-separated>'`. Unclear: ask one short question that names them.
 5. Reply in one line: what was handed off.
 
 Any other non-zero exit of a script on a typed request: reply with its last stderr line in one line and run nothing more for that request.
 
 A request about a pull request the factory did not open: say so in one line and start nothing in version 1.
 
-**Follow-up to an open job.** `nu ~/.config/orca-factory/factory.nu draft`, write the words unchanged to `<dir>/request.md`, then `nu ~/.config/orca-factory/factory.nu forward --item <item> --request-file "<dir>/request.md"` (exit 8 as above).
+**Follow-up to an open job** (one that `job` listed). The words are already in `<dir>/request.md`: `nu ~/.config/orca-factory/factory.nu forward --item <item> --request-file "<dir>/request.md"` (exit 8 as above).
 
 **"Resume" or "what is stuck?"** `nu ~/.config/orca-factory/factory.nu sweep --apply` and report its lines. For an item with an open ask, say in one line that the answer goes on the item.
 

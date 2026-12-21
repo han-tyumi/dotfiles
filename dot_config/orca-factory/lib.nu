@@ -304,9 +304,10 @@ export def fail-type [state: record, kind: string, to: string]: nothing -> strin
   } else if $kind in [header dod] {
     "effort"
   } else if $kind in [escalate blocked changes] {
+    # Nothing in a blocked report tells a weak model from a cause outside the job.
     let is_blocked = is-blocked ($state.reports | last)
     let is_second_changes = $state.changes >= 2 and ($state.verdicts | last | get -o verdict) == "changes"
-    if $is_blocked or $is_second_changes { "model" } else { "none" }
+    if $is_second_changes and not $is_blocked { "model" } else { "none" }
   } else {
     "none"
   }
@@ -775,6 +776,7 @@ export def parse-state [item: record]: nothing -> record {
   # A comment that Orca reported as failed may be there all the same, beside its second try.
   let followups = comments-of $comments followup | uniq-by n kind to k
   let waits = comments-of $comments wait | each {|wait| {n: null, by: null} | merge $wait } | uniq-by n by
+  let notes = comments-of $comments note | each {|note| {n: null, path: null} | merge $note } | uniq-by n path
 
   # An escalation is written right before the dispatch it is for. Without that dispatch after
   # it, its worker could not be recorded and was stopped, and the escalation is not spent.
@@ -894,8 +896,8 @@ export def parse-state [item: record]: nothing -> record {
     unconfirmed: ($judged | where standing == "unconfirmed" | get report)
     disputed: $disputed
     malformed: (comments-of $comments malformed | update reason {|entry| report-reason $entry.reason })
-    notes: (comments-of $comments note)
-    undelivered_notes: (comments-of $comments note | where order > $delivered)
+    notes: $notes
+    undelivered_notes: ($notes | where order > $delivered)
     waits: $waits
     escalations: $escalations
     asks: $asks
@@ -1098,6 +1100,28 @@ def ask-action [code: string, cap: any = null]: nothing -> record {
   {action: ask, code: $code} | merge (if $cap != null { {cap: $cap} } else { {} })
 }
 
+# Whether the owner's answer to an ask ends the job as answered.
+def is-answered-done [ask: record]: nothing -> bool {
+  $ask.answer.text == "I will do it" or ($ask.code == "consult" and $ask.answer.text == "Done")
+}
+
+# Whether an investigator's report is all that its job was for.
+def is-investigation-enough [state: record, report: record]: nothing -> bool {
+  $report.role == "investigate" and $state.kind != "consult" and $report.fix != "yes" and not $state.kind_changed
+}
+
+# Whether a job may be closed as answered: its owner's answer to the newest ask says so and no
+# worker was sent on since, or an investigation is enough and nothing was asked for since.
+export def is-answered-job [state: record]: nothing -> bool {
+  let ask = $state.asks | last
+  if $ask.answer? != null and (is-answered-done $ask) {
+    return ($state.dispatches ++ $state.followups | all {|comment| $comment.order < $ask.answer.order })
+  }
+  let report = $state.reports | last
+  if $report == null or ($state.undelivered_notes | is-not-empty) { return false }
+  $report.order > $state.newest.brief_order and (is-investigation-enough $state $report)
+}
+
 # What the owner's answer to the newest ask calls for, or null when the job goes on from
 # where it stands.
 def answer-action [state: record, pr: any]: nothing -> any {
@@ -1107,10 +1131,9 @@ def answer-action [state: record, pr: any]: nothing -> any {
   match $label {
     "Build it" if $ask.code == "consult" => null
     "Land anyway" if $ask.code == "dod" => null
-    "Done" if $ask.code == "consult" => {action: close, how: answered}
+    _ if (is-answered-done $ask) => {action: close, how: answered}
     "Merge" | "Allow one more round" | "Review it" | "Resume" | "Try again" => null
     _ if $label in $REFUSALS => {action: close, how: abandoned}
-    "I will do it" => {action: close, how: answered}
     "Create the issues" => {action: epic-create}
     "I will look" | "I will merge it" => (ask-action with-you)
     "Retry" => {
@@ -1122,7 +1145,7 @@ def answer-action [state: record, pr: any]: nothing -> any {
     }
     _ => (match $ask.code {
       null => $answered
-      "with-you" | "consult" => ($answered | insert code $ask.code)
+      "with-you" | "consult" | "blocked" => ($answered | insert code $ask.code)
       "merge" => null
       _ => (ask-action $ask.code $ask.cap)
     })
@@ -1214,8 +1237,8 @@ def decide [state: record, pr: any, answered: bool, now: datetime]: nothing -> r
   if $report.role == "plan" {
     let plan_row = $state.dispatches | where role == "plan" | last | get row
     if $plan_row == "epic" {
-      if $report.slices == 0 { return (ask-action blocked) }
       if $has_note { return (start-action $state $newest.role --row $newest.row) }
+      if $report.slices == 0 { return (ask-action blocked) }
       return {action: epic}
     }
     if $state.kind == "consult" { return (ask-action consult) }
@@ -1223,7 +1246,7 @@ def decide [state: record, pr: any, answered: bool, now: datetime]: nothing -> r
   }
   if $report.role == "investigate" {
     if $state.kind == "consult" { return (ask-action consult) }
-    if $report.fix == "yes" or $state.kind_changed {
+    if not (is-investigation-enough $state $report) {
       return (start-action $state implement --row $report.recommend --hint $report.path)
     }
     if $has_note { return (start-action $state $newest.role --row $newest.row) }
@@ -1347,7 +1370,7 @@ export def merge-question [number: int, sha: string]: nothing -> string {
 #
 # A refusal by the owner holds until a merge ask at this head is raised after it. Nothing
 # merges while another ask is open, or on a `Merge` that a newer start, follow-up or note
-# has left behind, or while a record is disputed. An ask is a merge ask only when its
+# has left behind, or while a record is disputed or words of the owner wait for a worker. An ask is a merge ask only when its
 # question is the one that names the pull request and the head. Without an ask, Orca must
 # hold `Risk: none` from the newest implementer and the newest reviewer.
 export def land-decision [state: record, pr: record, context: record]: nothing -> record {
@@ -1395,13 +1418,15 @@ export def land-decision [state: record, pr: record, context: record]: nothing -
     and $pr.checks == "pass"
     and ($pr.protected_hits | is-empty)
     and ($risks | all {|risk| $risk == "none" })
+    and ($state.undelivered_notes | is-empty)
     and $context.verified
   ) {
     return {decision: merge, sha: $sha}
   }
 
-  let is_outdated = $state.dispatches ++ $state.followups ++ $state.notes
-    | any {|comment| $comment.order > ($ask.answer?.order? | default $asked_at) }
+  let sent_since = $state.dispatches ++ $state.followups ++ $state.notes
+    | where {|comment| $comment.order > ($ask.answer?.order? | default $asked_at) }
+  let is_outdated = $sent_since ++ $state.undelivered_notes | is-not-empty
   let decision = if $ask == null or $is_other_ask_open {
     "raise"
   } else if $ask.answer.text? == "Merge" and not $ask.answer.late and not $is_outdated {
@@ -1514,13 +1539,14 @@ export def header-text [reason: string, lenses: list<string>, place: record]: no
 # arguments for `orca`, the body and the fields of its comment, or another `exit` with its
 # `cap` or `reason`.
 #
-# `policy` is what `policy-for` returns. `facts` is {home, bodies, pr}:
-# `bodies` is the folder for body files, and `pr` what `read-pr` returns, needed only by the
-# kind `checks`.
+# `policy` is what `policy-for` returns. `facts` is {home, bodies, pr, notes}: `bodies` is the
+# folder for body files, `pr` what `read-pr` returns, needed only by the kind `checks`, and
+# `notes` the text of each undelivered note, needed only by the kind `owner`.
 export def followup-plan [state: record, policy: record, to: string, kind: string, facts: record]: nothing -> record {
   let own_role = match $kind {
     "fix" | "checks" | "conflict" => "implement"
     "rereview" => "review"
+    "owner" if $to == "review" => "implement"
     _ => $to
   }
   if $to != $own_role { return {exit: 2, reason: $"The kind ($kind) goes to the role ($own_role)."} }
@@ -1531,13 +1557,17 @@ export def followup-plan [state: record, policy: record, to: string, kind: strin
   if $kind in [header nudge] and $worker.k != $state.newest.k {
     return {exit: 2, reason: $"The kind ($kind) goes to the job's newest worker, in the role ($state.newest.role)."}
   }
-  let cap = if $kind == "rereview" { "reviews" } else { $kind }
-  if not (is-under-cap $state $policy $cap) { return {exit: 3, cap: $cap} }
+  let cap = match $kind {
+    "rereview" => "reviews"
+    "owner" => (if $state.kind == "consult" { "consult" })
+    _ => $kind
+  }
+  if $cap != null and not (is-under-cap $state $policy $cap) { return {exit: 3, cap: $cap} }
   if (is-out-of-reach $worker) { return {exit: 6, reason: $"The worker ($worker.dispatch) has ended or is lost, so nothing is sent to it."} }
 
   let verdict = newest-verdict $state
   let rejected = $state.malformed | where k == $worker.k | last
-  let lacking = if $kind not-in [header nudge] and $state.pr == null {
+  let lacking = if $kind not-in [header nudge owner] and $state.pr == null {
     "a recorded pull request"
   } else if $kind in [fix rereview] and $verdict == null {
     "a review's report"
@@ -1547,14 +1577,20 @@ export def followup-plan [state: record, policy: record, to: string, kind: strin
   if $lacking != null { return {exit: 2, reason: $"The kind ($kind) needs ($lacking)."} }
   let failed_checks = $facts.pr?.failed_checks? | default []
   if $kind == "checks" and $failed_checks == [] { return {exit: 6, reason: $"No check fails on ($state.pr.url) now."} }
+  if $kind == "owner" and $facts.notes == [] { return {exit: 6, reason: "No words of the owner wait for a worker."} }
 
   let n = ($state.followups | length) + 1
   let is_rereview = $kind == "rereview"
   let lenses = if $is_rereview { [] } else { expected-lenses $state $worker }
   let text = match $kind {
     "fix" => $"Findings: `($verdict.path)`. PR: `($state.pr.url)`. Fix every `must`, and a `should` where it is cheap; push, and report with the new head."
-    "checks" => $"These checks failed on `($state.pr.url)`: `($failed_checks | str join ', ' | str replace --all --regex '\s+' ' ')`. Fix, push, and report with the new head."
+    "checks" => $"These checks failed on `($state.pr.url)`: `($failed_checks | str join ', ' | str replace --all --regex '\s+' ' ')`. Change only what makes them fail, push, and report with the new head. If a check's log cannot be read, or its cause is not in the repo, change nothing and report `Outcome: blocked`, with the reason in `Next`."
     "conflict" => $"`($state.pr.url)` conflicts with `($state.pr.base)`. Merge `origin/($state.pr.base)` into your branch, resolve, push, and report with the new head. Do not rebase."
+    "owner" => ([
+      $"Your owner added:\n($facts.notes | str trim | str join "\n\n")"
+      (if $to == "implement" and $verdict.verdict? == "changes" { $"Open findings: `($verdict.path)`." })
+      (if $to == "implement" { "Do it, push, and report with the new head." } else { "Answer in a new report file, and report." })
+    ] | compact | str join "\n\n")
     "rereview" => $"PR: `($state.pr.url)`. Branch: `($state.pr.branch)`. The branch moved. Fetch, review the new head against your findings in `($verdict.path)`, and report."
     "header" => ([
       $"Your report was rejected: `($rejected.reason)`."
@@ -1750,31 +1786,48 @@ export def start-plan [state: record, policy: record, flags: record, facts: reco
   }
 }
 
-# The body of a job's opening mail. `fields` is {repo, request_file}.
-export def handoff-body [fields: record]: nothing -> string {
-  for input in [issue previous adopt] {
-    if ($fields | get -o $input) != null { error make {msg: $"Not built yet: factory.nu job --($input)."} }
-  }
-  $"FACTORY-JOB v1
-Repo: ($fields.repo)
-Source: ($OWNER_REQUEST)
-Request-file: ($fields.request_file)
-Do not hand this off again. Reply only if this job will not run.
-"
+# Whether the owner's words ask for a job of their own, whatever is open.
+export def is-new-job [words: string]: nothing -> bool { $words =~ '(?i)^\s*a new job:' }
+
+# The body of the mail that brings the owner's added words to the chat of their job.
+export def forward-body [item: int, words: string]: nothing -> string {
+  $"FACTORY-FOLLOWUP v1 item ($item): not a new job. Words my owner added.\n\n($words)"
 }
 
-# Reads a body `handoff-body` wrote, as {repo, source, request_file}.
+# The body of a job's opening mail. `fields` is {repo, request_file, previous}, where
+# `previous` is the item of the finished job that this one follows up, or null.
+export def handoff-body [fields: record]: nothing -> string {
+  for input in [issue adopt] {
+    if ($fields | get -o $input) != null { error make {msg: $"Not built yet: factory.nu job --($input)."} }
+  }
+  [
+    "FACTORY-JOB v1"
+    $"Repo: ($fields.repo)"
+    $"Source: ($OWNER_REQUEST)"
+    $"Request-file: ($fields.request_file)"
+    (if $fields.previous? != null { $"Previous: item ($fields.previous)" })
+    "Do not hand this off again. Reply only if this job will not run.\n"
+  ] | compact | str join "\n"
+}
+
+# Reads a body `handoff-body` wrote, as {repo, source, request_file, previous}.
 export def handoff-record [body: string]: nothing -> record {
   let lines = $body | str trim | lines
   if ($lines | get -o 0) != "FACTORY-JOB v1" { error make {msg: "The body does not begin with FACTORY-JOB v1."} }
   let source = header-value $lines "Source"
-  if (header-value $lines "Adopt") != null or (header-value $lines "Previous") != null or $source != $OWNER_REQUEST {
+  if (header-value $lines "Adopt") != null or $source != $OWNER_REQUEST {
     error make {msg: "Not built yet: factory.nu admit --handoff."}
   }
   let repo = header-value $lines "Repo"
   let request_file = header-value $lines "Request-file"
   if $repo == null or $request_file == null { error make {msg: "The body names no repo or no request file."} }
-  {repo: ($repo | lowercase), source: $source, request_file: $request_file}
+  let previous = header-value $lines "Previous"
+  let previous_item = if $previous != null { $previous | parse --regex '^item (?<number>\d+)$' | get -o 0.number }
+  if $previous != null and $previous_item == null { error make {msg: "The body names no item as the previous one."} }
+  {
+    repo: ($repo | lowercase), source: $source, request_file: $request_file
+    previous: (if $previous_item != null { $previous_item | into int })
+  }
 }
 
 # Runs a command and returns {exit_code, stdout, stderr}, also when its executable is
@@ -1799,6 +1852,16 @@ export def require-fields [what: string, fields: list<string>]: any -> any {
     error make {msg: $"Orca output changed: ($what) has no ($missing | str join ', ')."}
   }
   $value
+}
+
+# Raises unless every entry of a list from outside holds these fields.
+#
+# Only a `for` loop may raise an error whose text a caller reads: before nu 0.117, one raised
+# in the closure of `each`, `par-each` or `items` reaches `catch` with a text of nu's own.
+export def require-each-fields [what: string, fields: list<string>]: any -> list<any> {
+  let entries = $in
+  for entry in $entries { $entry | require-fields $what $fields | ignore }
+  $entries
 }
 
 # The standard output of a `gh` call, or an error that holds its standard error.
@@ -1844,8 +1907,7 @@ export def list-repos [orca: string]: nothing -> list<any> {
 }
 
 export def repo-records [result: any]: nothing -> list<any> {
-  $result | require-fields "repo list" [repos] | get repos
-  | each {|entry| $entry | require-fields "a repo" [id path gitRemoteIdentity] }
+  $result | require-fields "repo list" [repos] | get repos | require-each-fields "a repo" [id path gitRemoteIdentity]
   | where {|entry| ($entry.gitRemoteIdentity.canonicalKey? | default "") starts-with "github.com/" }
   | each {|entry|
     {
@@ -1879,6 +1941,12 @@ export def item-record [pages: list<any>]: nothing -> record {
   if $status not-in [planned in-progress waiting needs-you done canceled] {
     error make {msg: $"Orca output changed: the item status ($item.status)."}
   }
+  mut events = []
+  for page in $pages {
+    for event in ($page | require-fields "item show" [events] | get events) {
+      $events = $events | append (event-record $event $bot_id)
+    }
+  }
   {
     number: $item.number
     bot_id: $bot_id
@@ -1889,14 +1957,13 @@ export def item-record [pages: list<any>]: nothing -> record {
     chat_id: $item.chat.id?
     question: $item.question.eventId?
     wait_note: $item.wait.text?
-    links: ($item.links | each {|link|
-      $link | require-fields "a link" [kind ref] | {
-        kind: $in.kind, ref: $in.ref, latest: $in.latest?, state: $in.state?, active: $in.active?
-        title: $in.title?, report: $in.report?.body?
+    links: ($item.links | require-each-fields "a link" [kind ref] | each {|link|
+      {
+        kind: $link.kind, ref: $link.ref, latest: $link.latest?, state: $link.state?, active: $link.active?
+        title: $link.title?, report: $link.report?.body?
       }
     })
-    events: ($pages | each {|page| $page | require-fields "item show" [events] | get events } | flatten
-      | each {|event| event-record $event $bot_id })
+    events: $events
   }
 }
 
@@ -1927,6 +1994,36 @@ def event-record [event: any, bot_id: string]: nothing -> record {
   }
 }
 
+# The jobs of a bot that are not over, as the states of their items.
+export def list-job-items [orca: string, bot: string]: nothing -> list<any> {
+  mut numbers = []
+  mut place = []
+  loop {
+    let page = orca-json $orca [bot item list "--bot" $bot "--limit" "100" ...$place]
+    $numbers = $numbers ++ (item-numbers $page)
+    let cursor = $page | get -o nextCursor
+    if $cursor == null { break }
+    $place = ["--cursor" $cursor]
+  }
+  mut jobs = []
+  for number in ($numbers | uniq) { $jobs = $jobs | append (parse-state (read-item $orca $number)) }
+  $jobs | where {|job| $job.has_job and not $job.closed }
+}
+
+export def item-numbers [result: any]: nothing -> list<int> {
+  $result | require-fields "item list" [items] | get items | require-each-fields "a listed item" [number] | each { get number }
+}
+
+# The ids of a bot's chats that can take mail.
+export def list-chats [orca: string, bot: string]: nothing -> list<string> {
+  chat-ids (orca-json $orca [bot chats "--bot" $bot])
+}
+
+export def chat-ids [result: any]: nothing -> list<string> {
+  $result | require-fields "chat list" [chats] | get chats | require-each-fields "a chat" [id closed]
+  | where {|chat| not $chat.closed } | each { get id }
+}
+
 # The bot's dispatches whose worktree still exists, as [{dispatch, state, idle}]. Orca
 # may list a dispatch twice: it is idle when any of its rows says so.
 export def list-work [orca: string, bot: string]: nothing -> list<any> {
@@ -1934,8 +2031,7 @@ export def list-work [orca: string, bot: string]: nothing -> list<any> {
 }
 
 export def work-records [result: any]: nothing -> list<any> {
-  let rows = $result | require-fields "work list" [items] | get items
-    | each {|row| $row | require-fields "a work row" [dispatchId state] }
+  let rows = $result | require-fields "work list" [items] | get items | require-each-fields "a work row" [dispatchId state]
   $rows | get dispatchId | uniq | each {|dispatch|
     let own = $rows | where dispatchId == $dispatch
     {dispatch: $dispatch, state: $own.0.state, idle: ($own | any {|row| $row.idle? == true })}
@@ -1951,9 +2047,9 @@ export def list-automations [orca: string]: nothing -> record {
 # The adapter for that list. Orca leaves `firedWaits` out when no reminder has just run.
 export def automation-records [result: any]: nothing -> record {
   let fired = $result.firedWaits? | default []
-  let entries = $result | require-fields "automations list" [automations] | get automations | each {|entry|
-    $entry | require-fields "an automation" [id name] | {id: $in.id, name: $in.name, bot_id: $in.bot?.botId?}
-  }
+  let entries = $result | require-fields "automations list" [automations] | get automations
+    | require-each-fields "an automation" [id name]
+    | each {|entry| {id: $entry.id, name: $entry.name, bot_id: $entry.bot?.botId?} }
   {automations: ($entries | where id not-in $fired), fired: ($entries | where id in $fired)}
 }
 
@@ -1990,7 +2086,7 @@ export def read-pr [gh: string, url: string, policy: record, --ready-at: string]
 export def check-records [run: record]: nothing -> list<any> {
   let printed = try { $run.stdout | from json } catch { null }
   if ($printed | describe) =~ '^(list|table)' {
-    $printed | each {|check| $check | require-fields "a check" [name bucket] | select name bucket }
+    $printed | require-each-fields "a check" [name bucket] | each { select name bucket }
   } else if $run.stderr =~ 'no checks reported' {
     []
   } else {

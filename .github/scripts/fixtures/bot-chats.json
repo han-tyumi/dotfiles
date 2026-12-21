@@ -1,0 +1,40 @@
+{
+  "ok": true,
+  "result": {
+    "bot": "Munt Machine",
+    "chats": [
+      {
+        "id": "chat-home",
+        "title": "Home",
+        "lastActivityAt": 1767603600000,
+        "lastAsked": "Mend the parser.",
+        "lastSaid": "Done.",
+        "home": true,
+        "self": false,
+        "closed": false,
+        "homeOf": "owner"
+      },
+      {
+        "id": "chat-job",
+        "title": "Job: octo-dev/widgets",
+        "lastActivityAt": 1767603600000,
+        "lastAsked": "Mend the parser.",
+        "lastSaid": "Done.",
+        "home": false,
+        "self": false,
+        "closed": false
+      },
+      {
+        "id": "chat-old",
+        "title": "Job: octo-dev/widgets",
+        "lastActivityAt": 1767603600000,
+        "lastAsked": "Mend the parser.",
+        "lastSaid": "Done.",
+        "home": false,
+        "self": false,
+        "closed": true,
+        "reason": "quiet"
+      }
+    ]
+  }
+}
