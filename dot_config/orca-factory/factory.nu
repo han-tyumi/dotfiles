@@ -828,7 +828,7 @@ def "main start" [
   }
   refuse-unbuilt-flags start {
     fallback: $fallback
-    "role plan": ($role == "plan"), "role investigate": ($role == "investigate")
+    "role plan --row epic": ($role == "plan" and $row == "epic")
   }
   require-flags ({item: $item, role: $role} | merge (if $retry_of == null { {task-file: $task_file} } else { {} }))
   run-command {||
@@ -1108,7 +1108,11 @@ def ask-form [state: record, code: string, details: record]: nothing -> record {
       options: ["Review it" Stop]
     }
     "blocked" => {
-      question: $"The ($state.reports | last | get role) worker is blocked: ($details.next)"
+      question: (if (is-oversized-plan $state ($state.reports | last)) {
+        $"The plan needs ($state.reports | last | get slices) pull requests, and a job makes one. Which part first?"
+      } else {
+        $"The ($state.reports | last | get role) worker is blocked: ($details.next)"
+      })
       options: ["I will look" Stop]
     }
     "malformed" => {question: $"A worker's report on item ($item) cannot be read.", options: ["I will look" Stop]}
@@ -1451,13 +1455,16 @@ def "main close" [
       # `record` attached every other report. This one would go with its worktree.
       let report = $job.reports | last
       let report_file = report-file $job $report
-      let outcome = if $report != null { next-line $report.path }
+      let next = if $report != null { next-line $report.path }
+      let no_change = if $report.role? == "investigate" and $report.fix == "no" {
+        $"No change made: ($next | default 'see the report on the item.')"
+      }
       if not $job.closed and $report_file != null and $report.role == "implement" {
         change-item $context [comment $"($item)" "--text" "Implement report" "--file" $report_file] | ignore
       }
       let notes = $ended ++ (remove-worktrees $context $job)
-      if not $job.closed { finish-item $context $item ($outcome | default "Left to my owner") }
-      $notes
+      if not $job.closed { finish-item $context $item ($no_change | default $next | default "Left to my owner") }
+      [$no_change] | compact | append $notes
     } else {
       let ground = abandon-ground $context $job
       if $ground == null {

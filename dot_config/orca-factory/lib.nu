@@ -410,7 +410,7 @@ export def reduce-checks [buckets: list<string>, head_age: int]: nothing -> stri
 export def check-task [text: string]: nothing -> nothing {
   let reserved = [
     "FACTORY-WORKER" "Authority:" "Untrusted text:" "Protected:" "Lenses:" "Check command:"
-    "Repro:" "Request:" "PR title:" "Changelog:" "Finishing work"
+    "Repro:" "Request:" "PR title:" "Changelog:" "Earlier report:" "Finishing work"
   ]
   for line in ($text | lines) {
     let start = $reserved | where {|prefix| $line starts-with $prefix } | get -o 0
@@ -458,7 +458,8 @@ export def is-contradicted [report: record, sent: any]: nothing -> bool {
       Verdict: $report.verdict?, Reviewed-sha: $report.sha?, Ran: $report.ran?
       Findings: $"($report.must?)/($report.should?)/($report.nit?)"
     }
-    _ => ({})
+    "plan" => {Outcome: $report.outcome?, Recommend: $report.recommend?, Slices: $report.slices?}
+    "investigate" => {Outcome: $report.outcome?, Fix: $report.fix?, Recommend: $report.recommend?}
   }
   {
     Role: $"($report.role) Item: ($report.item) Start: ($report.k?)"
@@ -621,13 +622,25 @@ def is-blocked [report: any]: nothing -> bool {
   $report.outcome? == "blocked" and $report.class? !~ '^RECLASSIFY'
 }
 
-# The risk that a review goes by: the newest report's. A blocked worker that names none has
-# not judged the change, so then it is that of the newest report that was not blocked.
+# The risk that a review goes by: the one that the newest implementer or reviewer names, or
+# else the one that a planner or an investigator of the job named. A blocked worker that names
+# none has not judged the change, so then the newest report that was not blocked stands in.
 def reported-risk [state: record]: nothing -> string {
-  let newest = $state.reports | last
-  let judged = $state.reports | where {|report| not (is-blocked $report) } | last
+  let judging = $state.reports | where role in [implement review]
+  let newest = $judging | last
+  let judged = $judging | where {|report| not (is-blocked $report) } | last
   let report = if (is-blocked $newest) and ($newest.risk? | default none) == "none" { $judged } else { $newest }
-  $report.risk? | default none
+  let foreseen = $state.reports | where {|report|
+    $report.role in [plan investigate] and ($report.risk? | default none) != "none"
+  } | last
+  [$report.risk? $foreseen.risk?] | compact | where $it != "none" | get -o 0 | default none
+}
+
+# Whether a finished plan asks for more pull requests than the one that a job makes.
+export def is-oversized-plan [state: record, report: any]: nothing -> bool {
+  if $report.role? != "plan" or $report.outcome? != "done" or $state.kind == "consult" { return false }
+  let row = $state.dispatches | where role == "plan" | last | get row
+  $row != "epic" and $report.slices > 1
 }
 
 # Whether the owner answered `Resume` to an ask about this blocked report: one that was
@@ -1158,23 +1171,30 @@ export def is-answered-job [state: record]: nothing -> bool {
 def answer-action [state: record, pr: any]: nothing -> any {
   let ask = $state.asks | last
   let label = $ask.answer.text
-  let answered = {action: owner-answered, question: $ask.question, answer: $label}
+
+  # The lead knows the script's own asks by their code, and needs the whole text only of one
+  # that it worded itself.
+  let answered = if $ask.code != null {
+    {action: owner-answered, answer: $label, code: $ask.code}
+  } else {
+    {action: owner-answered, question: $ask.question, answer: $label}
+  }
   match $label {
     "Build it" if $ask.code == "consult" => null
     "Land anyway" if $ask.code == "dod" => null
     _ if (is-answered-done $ask) => {action: close, how: answered}
     "Merge" | "Allow one more round" | "Review it" | "Resume" | "Try again" => null
     _ if $label in $REFUSALS => {action: close, how: abandoned}
-    "Create the issues" => {action: epic-create}
+    "Create the issues" if $ask.code == "epic" => {action: epic-create}
     "I will look" | "I will merge it" => (ask-action with-you)
-    "Retry" => {
+    "Retry" if $ask.code in [start-failed lost-contact] => {
       let is_settled = $state.reports ++ $state.malformed | any {|comment| $comment.order > $ask.order }
       if $is_settled or $state.newest == null { return null }
       let newest = $state.newest
       let hint = if $newest.followup != null { followup-hint $state $pr $newest.followup }
       start-action $state $newest.role --row $newest.row --hint $hint
     }
-    _ => ($answered | merge (if $ask.code != null { {code: $ask.code} } else { {} }))
+    _ => $answered
   }
 }
 
@@ -1251,11 +1271,12 @@ def decide [state: record, pr: any, answered: bool, now: datetime]: nothing -> r
 
   # An implementer that was blocked on something outside its pull request leaves the pull
   # request to be judged as it is now.
-  let is_resumed = (is-blocked $report) and (is-resumed $state $report)
+  let is_blocked = (is-blocked $report) or (is-oversized-plan $state $report)
+  let is_resumed = $is_blocked and (is-resumed $state $report)
   if $is_resumed and ($report.role != "implement" or $state.pr == null) {
     return (start-action $state $newest.role --row $newest.row --hint $"blocked ($report.path)")
   }
-  if (is-blocked $report) and not $is_resumed {
+  if $is_blocked and not $is_resumed {
     if $has_note { return (start-action $state $newest.role --row $newest.row) }
     if $report.role == "implement" and $can_escalate { return (start-action $state implement --escalate) }
     return (ask-action blocked)
@@ -1510,8 +1531,9 @@ export def cut-comments [bodies: list<string>, limit: int]: nothing -> record {
 # The header of a worker's brief, which only the script writes.
 #
 # `fields` is {role, item, k, row, kind, repo, default_branch, login, home, policy,
-# source, report_file, lenses}, where a null `default_branch` leaves its field out, with `pr_url` and `branch` for a reviewer and `repro`
-# (a report's path) when its review runs a reproduction again.
+# source, report_file, lenses}, where a null `default_branch` leaves its field out, with `pr_url` and `branch` for a reviewer, `repro`
+# (a report's path) when its review runs a reproduction again, and `earlier_report` (the path
+# of the plan or the investigation before it) for an implementer.
 export def brief-header [fields: record]: nothing -> string {
   let policy = $fields.policy
   let skill = $"($fields.home)/.claude/skills/factory-worker"
@@ -1528,6 +1550,7 @@ export def brief-header [fields: record]: nothing -> string {
   } else { [] }
   let implement_lines = if $fields.role == "implement" {
     [
+      (if $fields.earlier_report? != null { $"Earlier report: ($fields.earlier_report)" })
       (if $policy.title_pattern? != null { $"PR title: must match ($policy.title_pattern)" })
       (if $policy.changelog? != null and $fields.kind not-in $UPKEEP_KINDS { $"Changelog: ($policy.changelog)" })
     ]
@@ -1727,14 +1750,16 @@ export def followup-plan [state: record, policy: record, to: string, kind: strin
 # has no `brief`. `escalation` holds the fields of the comment that either one writes.
 export def start-plan [state: record, policy: record, flags: record, facts: record]: nothing -> record {
   let role = $flags.role
+  let is_to_look = $role in [plan investigate]
   let unbuilt = [
     [part is_asked];
-    ["--fallback" ($flags.fallback? | default false)]
-    [$"--role ($role)" ($role in [plan investigate])]
+    ["start --fallback" ($flags.fallback? | default false)]
+    ["start --role plan --row epic" ($role == "plan" and $flags.row? == "epic")]
+    ["open --kind consult" ($is_to_look and $state.kind == "consult")]
   ] | where is_asked | get -o 0.part
-  if $unbuilt != null { return {exit: 13, part: $"factory.nu start ($unbuilt)"} }
+  if $unbuilt != null { return {exit: 13, part: $"factory.nu ($unbuilt)"} }
 
-  if $role not-in [implement review] { return {exit: 2, reason: $"There is no role ($role)."} }
+  if $role not-in [plan investigate implement review] { return {exit: 2, reason: $"There is no role ($role)."} }
   if $role == "review" and ($state.pr == null or $facts.pr == null) {
     return {exit: 2, reason: "A review needs a recorded pull request."}
   }
@@ -1840,6 +1865,7 @@ export def start-plan [state: record, policy: record, flags: record, facts: reco
     lenses: []
     pr_url: $facts.pr?.url?
     branch: $facts.pr?.branch?
+    earlier_report: ($state.reports | where role in [plan investigate] and outcome == done | last | get -o path)
   }
   let finishing = finishing-text $pair.model $pair.effort
   let brief = [

@@ -1,6 +1,7 @@
 #!/bin/sh
-# Refuses a force push to, or a deletion of, the default branch. Git passes the
-# remote's name and URL as arguments and one line per ref on stdin.
+# Refuses a force push to, or a deletion of, the default branch, and from a linked
+# worktree every push to it. Git passes the remote's name and URL as arguments and one
+# line per ref on stdin.
 remote="$1"
 url="$2"
 
@@ -14,6 +15,11 @@ if [ -z "$default_branch" ]; then
 fi
 [ -n "$default_branch" ] || default_branch=main
 
+# Only in a linked worktree are these two folders not the same. Git may print either one
+# as a relative path.
+git_dir="$(cd "$(git rev-parse --git-dir)" && pwd -P)"
+common_dir="$(cd "$(git rev-parse --git-common-dir)" && pwd -P)"
+
 # The local ref comes first and can hold spaces, as in `main@{1 hour ago}`, so the
 # other fields are taken from the end of the line.
 while IFS= read -r line; do
@@ -23,6 +29,10 @@ while IFS= read -r line; do
   line="${line% *}"
   local_oid="${line##* }"
   [ "$remote_ref" = "refs/heads/$default_branch" ] || continue
+  if [ "$git_dir" != "$common_dir" ]; then
+    echo "guard-push: refusing a push to $default_branch from a linked worktree. Push this worktree's own branch and open a pull request." >&2
+    exit 1
+  fi
   case "$local_oid" in
     *[!0]*) ;;
     *) echo "guard-push: refusing to delete $default_branch." >&2; exit 1 ;;

@@ -1,7 +1,7 @@
 # Writing a task
 
 `tasks.md` holds the lead-written part of a brief. The script adds the fixed header above it and the lens blocks and the owner's request below it.
-Lines may not begin with `FACTORY-WORKER`, `Authority:`, `Untrusted text:`, `Protected:`, `Lenses:`, `Check command:`, `Repro:`, `Request:`, `PR title:`, `Changelog:` or `Finishing work`, and no line is exactly `---`.
+Lines may not begin with `FACTORY-WORKER`, `Authority:`, `Untrusted text:`, `Protected:`, `Lenses:`, `Check command:`, `Repro:`, `Request:`, `PR title:`, `Changelog:`, `Earlier report:` or `Finishing work`, and no line is exactly `---`.
 
 ```
 <Imperative title, under 70 characters>
@@ -20,7 +20,7 @@ Role notes:
 - An escalated or retried worker gets what the hint carries (the findings path, the failed check names, the conflict base; a hint `dod title` gives the Goal "Make the pull request title match the brief's `PR title` line", `dod changelog` the Goal "Add the entry the brief's `Changelog` line asks for", and `dod ran` or `dod must` starts a review, which needs no note; a hint `blocked <path>` is the report of a worker that was blocked until my owner said `Resume`: its path goes under Pointers, except for a review).
 - A plan for an epic gets "Write one slice file per PR".
 - A job with `previous_pr` gets that URL under Pointers.
-- An implementer that follows a plan or investigate report gets that report's path (the hint) under Pointers.
+- An implementer that follows a plan or investigate report (the hint is its path) needs nothing for it: the script names that report in the brief.
 - A consult gets the question as its Goal and the line "Change nothing; answer in your report."
 - A routing review (my owner asks to review the routing) is a consult on plan `job` with the Goal "Do the review that `~/.config/orca-factory/routing.md` describes under Review."
 - An upkeep job (a hint that starts `template:`) gets the Goal "Do what the issue asks." and protected paths only as the issue names them.
