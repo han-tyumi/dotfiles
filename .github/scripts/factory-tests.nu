@@ -596,6 +596,7 @@ def report-cases []: nothing -> list<any> {
     }]
     ["no Lenses line when none was expected" review {Lenses: null} [] {lenses: none}]
     ["a done review that ran nothing" review {Ran: none} [] {ran: none}]
+    ["a done review with Findings none" review {Findings: none} [] {verdict: pass, must: 0, should: 0, nit: 0}]
     ["a blocked review" review $blocked_review [] {outcome: blocked, verdict: none, sha: none, must: 0}]
     ["no Session line" implement {Session: null} [] {session: none}]
     ["a Session that is no UUID" implement {Session: "the one from today"} [] {session: none}]
@@ -630,9 +631,9 @@ def report-cases []: nothing -> list<any> {
     ["an unknown answer" review {Lenses: "docs:fine"} [docs] lenses]
     ["a lens answered twice" review {Lenses: "docs:ok, docs:findings"} [docs] lenses]
     ["Findings that are no counts" review {Findings: few} [] findings]
-    ["a done review with Findings none" review {Findings: none} [] findings]
     ["an unknown Ran" review {Ran: maybe} [] ran]
     ["changes without a must" review {Verdict: changes} [] verdict-must]
+    ["changes with Findings none" review {Verdict: changes, Findings: none} [] verdict-must]
     ["pass with a must" review {Findings: "1/0/0"} [] verdict-must]
     ["pass with Ran fail" review {Ran: fail} [] verdict-ran]
   ] | each-case "parse-report" {|case|

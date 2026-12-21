@@ -519,7 +519,7 @@ export def parse-report [text: string, expected: list<string>]: nothing -> recor
 # The verdict lines of a review report, checked against each other.
 def review-values [values: record, outcome: string]: nothing -> record {
   let counts = $values.Findings | parse --regex '^(?<must>\d+)/(?<should>\d+)/(?<nit>\d+)$' | get -o 0
-  if $counts == null and not ($values.Findings == "none" and $outcome == "blocked") {
+  if $counts == null and $values.Findings != "none" {
     error make {msg: "findings"}
   }
   if $values.Ran not-in [pass fail none] { error make {msg: "ran"} }
