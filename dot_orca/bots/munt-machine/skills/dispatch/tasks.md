@@ -9,7 +9,7 @@ Goal: <what must be true when you finish>
 Done means: <done_means from the action, verbatim; with redefine, the text of <dir>/done.md>
 Source: <the issue URL, or "owner request" (the script appends the text)>
 Pointers: <absolute paths of earlier reports this role may read, or none>
-Allowed protected paths: <paths the request itself names, or none>
+Allowed protected paths: <CI workflow, hook, lockfile or other protected paths the request itself names, or none>
 Limits: <paths not to touch, or none>
 ```
 

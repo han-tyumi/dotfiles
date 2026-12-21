@@ -213,18 +213,22 @@ def main [] {
   exit 2
 }
 
+# The repos Orca has a clone of that jobs may run in.
+def list-allowed-repos [context: record]: nothing -> list<string> {
+  let login = github-login $context
+  let rows = load-policy $context.policy
+  list-repos $context.orca | where {|clone|
+    not (policy-for $rows $clone.repo {login: $login, path: $clone.path, os: $nu.os-info.name}).excluded
+  } | get repo
+}
+
 # Lists the repos that jobs may run in, one on each line.
 def "main repos" [
   --orca: path = "orca", --gh: path = "gh", --state: path, --policy: path, --dry-run
 ] {
   run-command {||
     let context = open-context {orca: $orca, gh: $gh, state: $state, policy: $policy, dry_run: $dry_run}
-    let login = github-login $context
-    let rows = load-policy $context.policy
-    for clone in (list-repos $orca) {
-      let place = {login: $login, path: $clone.path, os: $nu.os-info.name}
-      if not (policy-for $rows $clone.repo $place).excluded { print $clone.repo }
-    }
+    list-allowed-repos $context | each { print $in } | ignore
   }
 }
 
@@ -272,6 +276,11 @@ def "main job" [
     let request = open --raw $request_file | into string
     if ($request | split chars | length) > 2000 {
       stop 8 {sent: false, refused: "too long"} "The request is over 2,000 characters."
+    }
+    let allowed = list-allowed-repos $context
+    if ($repo | lowercase) not-in $allowed {
+      let choices = if $allowed == [] { "none" } else { $allowed | str join ", " }
+      stop 4 {sent: false, refused: "not a listed repo"} $"Jobs may not run in ($repo). The repos they may run in: ($choices)."
     }
     let bot = (load-policy $context.policy).factory.bot
     let name = $"($context.state)/handoffs/(file-stamp)"

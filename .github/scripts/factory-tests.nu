@@ -2470,6 +2470,19 @@ def intake-cases []: nothing -> list<any> {
       assert equal ($new.printed.dir | path type) dir
       assert equal ($own.calls ++ $new.calls) []
     }}
+    {name: "job: a repo that is not listed is refused with the ones that are, and nothing is saved or sent", run: {||
+      for repo in ["octo-dev/missing" "widgets"] {
+        let run = run-factory [job "--repo" $repo "--request-file" "<dir>/request.md"] {files: $files}
+        assert-ended $run 4 {sent: false, refused: "not a listed repo"}
+        assert equal ($run.stderr | str trim) $"Jobs may not run in ($repo). The repos they may run in: ($REPO)."
+        assert equal $run.changes []
+        assert not ($run.folder | path join state handoffs | path exists)
+      }
+      let none = run-factory $job {files: $files, row: null}
+      assert-ended $none 4 {sent: false, refused: "not a listed repo"}
+      assert ($none.stderr =~ 'may run in: none\.')
+      assert-ended (run-factory [job "--repo" "Octo-Dev/Widgets" "--request-file" "<dir>/request.md"] {files: $files}) 0 {sent: true}
+    }}
     {name: "job: the request and the body are saved, and the body is sent", run: {||
       let run = run-factory $job {files: $files}
       let body_file = $run.printed.body_file
@@ -2479,7 +2492,7 @@ def intake-cases []: nothing -> list<any> {
       let request_file = $body_file | str replace --regex '\.md$' '-request.md'
       assert equal (open --raw $request_file) "Mend the parser.\n"
       assert equal (handoff-record (open --raw $body_file)) {repo: $REPO, source: "owner request", request_file: $request_file}
-      assert equal (calls-in $run.folder) [[
+      assert equal (calls-in $run.folder | where $it.1 == orchestration) [[
         orca orchestration send "--to" "bot:Munt Machine" "--chat" new "--type" handoff
         "--subject" "Job: octo-dev/widgets" "--body-file" $body_file "--json"
       ]]
