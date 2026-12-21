@@ -50,6 +50,9 @@ const CHECKS_WAIT = 10min
 # How far GitHub's clock and this machine's may be apart.
 const CLOCK_DIFFERENCE = 5min
 
+# How much of a reviewer's finding a merge ask shows, in characters.
+const FINDING_LENGTH = 200
+
 def slashed []: string -> string { str replace --all '\' '/' }
 
 def one-line []: string -> string { str trim | str replace --all --regex '\s*\n\s*' ' ' }
@@ -1145,6 +1148,15 @@ def next-line [file: string]: nothing -> any {
   try { (parse-report (open --raw $file | into string) []).next } catch { null }
 }
 
+# The line of a merge ask that gives the first `should` of the review behind it, or null when
+# there is none or its report cannot be read.
+def finding-line [state: record, verdict: record]: nothing -> any {
+  let file = report-file $state $verdict
+  if $verdict.should == 0 or $file == null { return null }
+  let words = try { first-should (open --raw $file | into string) } catch { null }
+  if $words != null { $"The reviewer's first `should`: ($words | shortened $FINDING_LENGTH)" }
+}
+
 # Raises an ask on a job's item, then writes the comment that names it. `ask` is {code,
 # question, options, fields, pr, before, after, report}: the comment's fields, the live pull
 # request or null, the paragraphs that stand before and after the job's own lines, and the
@@ -1292,6 +1304,7 @@ def "main land" [
         let waived = dod-check $job $pr $rows | get line
         let unchanged = unchanged-report $job $landing.sha
         let unchanged_file = report-file $job $unchanged
+        let verdict = $job.verdicts | where sha == $landing.sha | last
         raise-ask $context $job (ask-form $job merge {sha: $landing.sha} | merge {
           code: merge
           fields: {sha: $landing.sha}
@@ -1302,8 +1315,8 @@ def "main land" [
               $"The worker changed nothing for your last note.(if $unchanged_file != null { $' Its report: ($unchanged_file)' })"
             })
           ] | compact | str join "\n\n")
-          after: (crew-block $job $rows | str join "\n")
-          report: ($job.verdicts | where sha == $landing.sha | last)
+          after: ([(crew-block $job $rows | str join "\n") (finding-line $job $verdict)] | compact | str join "\n\n")
+          report: $verdict
         })
         show $context {decision: asked}
       }

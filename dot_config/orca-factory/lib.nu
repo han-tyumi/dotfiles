@@ -217,19 +217,18 @@ export def route [policy: record, role: string, row: string, fallback: bool]: no
   }
 }
 
-# Whether a Fable row must run on its fallback, and whether new jobs wait for the weekly
-# limit.
+# Whether a Fable row keeps its own model (`row`) or runs on its fallback, because the usage
+# read is at the gate (`gate`) or because no recent reading shows it (`unread`), and whether
+# new jobs wait for the weekly limit.
 #
 # `usage` is {weekly, fable_weekly, series}, where each of the first two is null or
 # {at, used, resets_at, points} with datetimes.
 export def usage-gate [usage: record, policy: record, now: datetime]: nothing -> record {
   let fable = $usage.fable_weekly
   let weekly = $usage.weekly
-  let fable_held = (
-    $fable == null
-    or ($now - $fable.at) > 2hr
-    or $fable.used >= $policy.factory.fable_gate
-  )
+  let fable_row = if $fable == null or ($now - $fable.at) > 2hr {
+    "unread"
+  } else if $fable.used >= $policy.factory.fable_gate { "gate" } else { "row" }
   let weekly_held = if $weekly == null or $weekly.used < $policy.factory.weekly_hold {
     false
   } else if $weekly.resets_at == null {
@@ -238,7 +237,7 @@ export def usage-gate [usage: record, policy: record, now: datetime]: nothing ->
     $weekly.resets_at > $now
   }
   {
-    fable: (if $fable_held { "fallback" } else { "row" })
+    fable: $fable_row
     weekly_hold: $weekly_held
     weekly: $weekly.used?
     fable_weekly: $fable.used?
@@ -1065,16 +1064,32 @@ export def crew-block [state: record, policy: record]: nothing -> list<string> {
   let dropped = list-field $state.review_brief.dropped?
   let lenses = $chosen ++ ($dropped | each {|lens| $"($lens) not checked" })
   let review = $state.dispatches | where role == "review" | last
+  let cause = match $review.fallback? {
+    "gate" | "limit" => "; Fable was at its limit"
+    "unread" => ", not Fable: Fable's usage is not known"
+  }
   [
     $workers
     (if $verdict != null { $"Checks run by the reviewer: ($verdict.ran)" })
     (if ($lenses | is-not-empty) { $"Lenses: ($lenses | str join ', ')" })
     (if $verdict != null { $"Findings: ($verdict.must) must, ($verdict.should) should, ($verdict.nit) nit" })
     (if "ui" in ((list-field $state.review_brief.lenses?) ++ $dropped) { "UI change: look before you merge" })
-    (if $review.row? == "risk" and $review.fallback? in [gate limit] {
-      $"risk review ran on ($review.model) ($review.effort); Fable was at its limit"
-    })
+    (if $review.row? == "risk" and $cause != null { $"risk review ran on ($review.model) ($review.effort)($cause)" })
   ] | compact
+}
+
+# The words of the first `should` among the findings of a review report, from the line it
+# begins on, or null when no line there begins with that mark.
+export def first-should [report: string]: nothing -> any {
+  let mark = [
+    '^\s*(?:(?:[-*]|\d+[.)]|###)\s+)?'
+    '(?:[`*]+should:?[`*]+(?:\s*\([^)]*\))?\s*[:—–-]*|should(?:\s*\([^)]*\))?\s*[:—–-]+)'
+    '\s*(?<words>\S.*)$'
+  ] | str join
+  $report | lines
+  | skip until {|line| $line =~ '^##\s+Findings\b' } | skip 1
+  | take until {|line| $line =~ '^##?\s' }
+  | parse --regex $mark | get -o 0.words
 }
 
 # Whether the newest dispatch's worker may still be at work. A link Orca calls `working`
@@ -1796,7 +1811,7 @@ export def start-plan [state: record, policy: record, flags: record, facts: reco
 
   let values = $policy.routing | get $role | get -o $row
   if $values == null { return {exit: 2, reason: $"The routing table has no row ($role) ($row)."} }
-  let is_gated = $values.model == "fable" and $values.fallback_model? != null and $gate.fable == "fallback"
+  let is_gated = $values.model == "fable" and $values.fallback_model? != null and $gate.fable != "row"
   let pair = route $policy $role $row $is_gated
   if $facts.done_means? != null {
     return {exit: 2, reason: "--done-means-file is only for a start whose action says redefine."}
@@ -1816,7 +1831,7 @@ export def start-plan [state: record, policy: record, flags: record, facts: reco
     row: $row
     model: $pair.model
     effort: $pair.effort
-    fallback: (if $is_gated { "gate" } else { "none" })
+    fallback: (if $is_gated { $gate.fable } else { "none" })
     escalation: (if $is_escalation { {k: $k, fail: (fail-type $state escalate $role)} })
     lenses: []
     dropped: []

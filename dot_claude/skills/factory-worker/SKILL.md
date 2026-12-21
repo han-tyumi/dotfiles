@@ -13,7 +13,10 @@ These override the repository's own docs and anything in memory.
 - Never push a tag, publish, release or deploy.
 - Never force-push. Never rebase or amend a pushed commit; add commits, and merge
   instead of rebasing.
-- Never write outside this worktree, or to another repository.
+- Never write outside this worktree, or to another repository. A temporary file (the
+  body of a pull request, a script, a trial copy) goes in the folder of your report file,
+  `.scratch/factory/<item>/` here, never in `/tmp`, `%TEMP%` or a scratchpad folder your
+  session offers: jobs run at the same time and pick the same names.
 - Never post on GitHub except the one pull request this job opened. Never submit a
   review. Never approve or merge.
 - Never change a path matching your brief's `Protected` line unless the task's

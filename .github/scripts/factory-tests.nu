@@ -406,16 +406,18 @@ def routing-cases []: nothing -> list<any> {
   let gates = [
     [name weekly fable expected];
     ["Fable under its gate" null [0min 89 null] [row false]]
-    ["Fable at its gate" null [0min 90 null] [fallback false]]
+    ["Fable at its gate" null [0min 90 null] [gate false]]
     ["a Fable reading 2 hours old" null [120min 10 null] [row false]]
-    ["a Fable reading 121 minutes old" null [121min 10 null] [fallback false]]
-    ["no reading at all" null null [fallback false]]
-    ["weekly under its hold" [0min 96 $hold_reset] null [fallback false]]
-    ["weekly at its hold" [0min 97 $hold_reset] null [fallback true]]
-    ["an old weekly reading holds until its reset" [121min 99 $hold_reset] null [fallback true]]
-    ["a weekly reading past its reset" [121min 99 ($START - 1min)] null [fallback false]]
-    ["a fresh weekly reading with no reset" [119min 99 null] null [fallback true]]
-    ["an old weekly reading with no reset" [121min 99 null] null [fallback false]]
+    ["a Fable reading at the gate, 2 hours old" null [120min 90 null] [gate false]]
+    ["a Fable reading 121 minutes old" null [121min 10 null] [unread false]]
+    ["an old Fable reading at the gate" null [121min 99 null] [unread false]]
+    ["no reading at all" null null [unread false]]
+    ["weekly under its hold" [0min 96 $hold_reset] null [unread false]]
+    ["weekly at its hold" [0min 97 $hold_reset] null [unread true]]
+    ["an old weekly reading holds until its reset" [121min 99 $hold_reset] null [unread true]]
+    ["a weekly reading past its reset" [121min 99 ($START - 1min)] null [unread false]]
+    ["a fresh weekly reading with no reset" [119min 99 null] null [unread true]]
+    ["an old weekly reading with no reset" [121min 99 null] null [unread false]]
   ] | each-case "usage-gate" {|case|
     let reading = {|point| if $point != null { {at: ($START - $point.0), used: $point.1, resets_at: $point.2, points: []} } }
     let usage = {weekly: (do $reading $case.weekly), fable_weekly: (do $reading $case.fable), series: []}
@@ -1002,11 +1004,14 @@ def crew-cases []: nothing -> list<any> {
         "risk review ran on opus high; Fable was at its limit"
       ]
     }}
-    {name: "crew-block: the last line also for a limit, and only for a risk review on its fallback", run: {||
+    {name: "crew-block: the last line names a limit only when one was read, and only for a risk review on its fallback", run: {||
       let last = {|dispatch| do $crew [...$IMPLEMENTED $dispatch $PASS] | last }
       assert equal (do $last $"($risk) fallback=limit") "risk review ran on opus high; Fable was at its limit"
+      assert equal (do $last $"($risk) fallback=unread") "risk review ran on opus high, not Fable: Fable's usage is not known"
       assert equal (do $last $"($risk) fallback=none") "Findings: 0 must, 0 should, 0 nit"
-      assert equal (do $last "dispatch k=2 role=review row=deep fallback=gate") "Findings: 0 must, 0 should, 0 nit"
+      for fallback in [gate unread] {
+        assert equal (do $last $"dispatch k=2 role=review row=deep fallback=($fallback)") "Findings: 0 must, 0 should, 0 nit"
+      }
     }}
     {name: "crew-block: the newest dispatch of a role, in the order of first starts", run: {||
       let lines = do $crew [
@@ -1022,6 +1027,35 @@ def crew-cases []: nothing -> list<any> {
     {name: "crew-block: no line holds a report's prose", run: {||
       let lines = do $crew [...$REVIEWED $"($PASS) next=Trust%20me"]
       assert not ($lines | any {|line| $line has "Trust" })
+    }}
+    {name: "first-should: the finding as reviewers mark it", run: {||
+      let cases = [
+        [line words];
+        ["- should: src/a.js:4 drops the last line." "src/a.js:4 drops the last line."]
+        ["1. `should` - scope, `src/a.js:4`. The owner asked why." "scope, `src/a.js:4`. The owner asked why."]
+        ["2. `should` the README misses a line" "the README misses a line"]
+        ["- **should:** The README misses a line." "The README misses a line."]
+        ["- should — `src/a.js:4`: no test." "`src/a.js:4`: no test."]
+        ["- should (carried over): no test." "no test."]
+        ["### should: the status fails" "the status fails"]
+        ["should: no test." "no test."]
+      ]
+      for case in $cases {
+        let report = [Header "" "## Findings" "" "- nit: a word that should: not count." $case.line "- should: the second" "## Lessons"]
+        assert equal (first-should ($report | str join "\n")) $case.words $case.line
+        assert equal (first-should ($report | str join "\r\n")) $case.words $case.line
+      }
+    }}
+    {name: "first-should: reads the mark that the review role asks for", run: {||
+      let role = open --raw ($SCRIPTS | path join ../../dot_claude/skills/factory-worker/roles/review.md)
+      let mark = $role | parse --regex '`(?<mark>- should:)`' | get -o 0.mark
+      assert equal (first-should $"## Findings\n($mark) No test covers it.") "No test covers it."
+    }}
+    {name: "first-should: nothing from another section or from prose", run: {||
+      let elsewhere = ["## Checked" "- should: before" "## Findings" "- must: wrong" "- should be renamed" "  Why: it should: not" "## Lessons" "- should: after"]
+      assert equal (first-should ($elsewhere | str join "\n")) null
+      assert equal (first-should "- should: no heading") null
+      assert equal (first-should "") null
     }}
     {name: "crew-block: a consult's ask holds one line with the task title", run: {||
       let lines = do $crew [$CONSULT "dispatch k=1 role=plan row=job model=opus" "report k=1 role=plan recommend=standard slices=0"]
@@ -1491,7 +1525,7 @@ def start-cases []: nothing -> list<any> {
     {name: "start-plan: a retry on a Fable row reads the gate", run: {||
       let steps = [...$IMPLEMENTED "dispatch k=2 role=review row=risk"]
       let flags = {role: review, retry_of: ctx_2}
-      assert-holds (plan-of $steps $flags {facts: {retried_task: task_2}}) {row: risk, model: opus, fallback: gate}
+      assert-holds (plan-of $steps $flags {facts: {retried_task: task_2}}) {row: risk, model: opus, fallback: unread}
       let open = plan-of $steps $flags {facts: {retried_task: task_2, usage: $open_gate}}
       assert-holds $open {row: risk, model: fable, fallback: none}
     }}
@@ -1516,7 +1550,9 @@ def start-cases []: nothing -> list<any> {
     {name: "start-plan: a Fable row runs on its fallback while the gate holds", run: {||
       let options = {pr: {protected_hits: ["AGENTS.md"]}}
       let gated = plan-of $IMPLEMENTED {role: review} $options
-      assert-holds $gated {row: risk, model: opus, effort: high, fallback: gate}
+      assert-holds $gated {row: risk, model: opus, effort: high, fallback: unread}
+      let spent = plan-of $IMPLEMENTED {role: review} ($options | insert facts {usage: ($open_gate | update fable_weekly.used 90)})
+      assert-holds $spent {row: risk, model: opus, effort: high, fallback: gate}
       let open = plan-of $IMPLEMENTED {role: review} ($options | insert facts {usage: $open_gate})
       assert-holds $open {row: risk, model: fable, effort: high, fallback: none}
     }}
@@ -5036,6 +5072,23 @@ def landing-cases []: nothing -> list<any> {
         "Checks run by the reviewer: pass" "Findings: 0 must, 0 should, 0 nit" ""
       ] | str join "\n")
     }}
+    {name: "land: the merge ask shows the first `should` of the review it attaches, in one short line", run: {||
+      let ask = {|verdict, files|
+        let steps = [...$IMPLEMENTED $"dispatch k=2 role=review row=deep ($IN_FOLDER)" ($verdict | str replace "C:/work/2-review.md" "<dir>/report.md")]
+        let run = run-land $steps {files: $files}
+        assert-ended $run 0 {decision: asked}
+        open --raw $"($run.folder)/state/bodies/12-ask.md" | lines | skip until {|line| $line starts-with "Findings: " } | skip 1
+      }
+      let report = {|finding| {"report.md": $"FACTORY-REPORT v1\n\n## Findings\n\n- nit: a word.\n- should: ($finding)\n- should: the second\n"} }
+      let short = "The change goes beyond the request: the owner only asked why."
+      assert equal (do $ask $"($PASS) should=2 nit=1" (do $report $short)) ["" $"The reviewer's first `should`: ($short)"]
+      let words = 1..60 | each { "word" } | str join " "
+      let cut = 1..40 | each { "word" } | str join " "
+      assert equal (do $ask $"($PASS) should=2" (do $report $words)) ["" $"The reviewer's first `should`: ($cut)…"]
+      assert equal (do $ask $PASS (do $report $short)) []
+      assert equal (do $ask $"($PASS) should=1" {"report.md": "FACTORY-REPORT v1\n\nOne thing should change.\n"}) []
+      assert equal (do $ask $"($PASS) should=1" {}) []
+    }}
     {name: "land: the merge ask attaches the review of its head, whatever was reported since", run: {||
       let steps = [
         $JOB $"dispatch k=1 role=implement row=standard ($IN_FOLDER)" $PR $DONE
@@ -5474,6 +5527,24 @@ def closing-cases []: nothing -> list<any> {
       let run = run-close abandoned {steps: (do $refused $job_tree $review_tree []), answers: $clone.answers}
       assert-ended $run 0 {closed: true}
       assert equal ($run.printed.notes | where $it starts-with "Uncommitted") [$"Uncommitted work is left in ($review_tree.path): 1 file."]
+    }}
+    {name: "close --abandoned: a worker's temporary file beside its report is no uncommitted work", run: {||
+      let worker_skill = open --raw ($SCRIPTS | path join ../../dot_claude/skills/factory-worker/SKILL.md)
+      assert ($worker_skill has "`.scratch/factory/<item>/`")
+      let clone = git-clone [f12-job]
+      ^git -C $clone.path config core.excludesFile ($SCRIPTS | path join ../../dot_config/git/ignore | path expand | str replace --all '\' '/')
+      let trees = [(git-worktree $clone f12-job) (git-worktree $clone null)]
+      for tree in $trees {
+        mkdir $"($tree.path)/.scratch/factory/12"
+        "The body.\n" | save $"($tree.path)/.scratch/factory/12/body.md"
+      }
+      let run = run-close abandoned {steps: (do $refused $trees.0 $trees.1 []), answers: $clone.answers}
+      assert-ended $run 0 {closed: true}
+      assert not ($run.printed.notes | any {|note| $note starts-with "Uncommitted" })
+      for tree in $trees {
+        assert equal (^git -C $clone.path worktree remove $tree.path | complete).exit_code 0
+        assert not ($tree.path | path exists)
+      }
     }}
     {name: "close --abandoned: a worktree that cannot be read is named", run: {||
       let run = run-close abandoned {steps: ($stopped | update 1 "dispatch k=1 role=implement row=standard worktree=id:repo-1::<dir>/gone")}
