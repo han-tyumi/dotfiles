@@ -53,7 +53,7 @@ for link in "${commands[@]}"; do
   ln -sfn "$PWD/private_dot_local/bin/executable_$name" "$link"
 done
 
-files=(dot_config/nix-darwin/nushell/config.nu "$scripts/commands/mod.nu" "$autoload"/*.nu)
+files=(dot_config/nix-darwin/nushell/config.nu "$scripts/commands/mod.nu" "$autoload"/*.nu dot_config/orca-factory/*.nu)
 while IFS= read -r cli; do
   files+=("$cli")
 done < <(grep -l '^#!/usr/bin/env nu' private_dot_local/bin/executable_*)

@@ -43,9 +43,12 @@ jobs:
 
   # A nu parse error only surfaces at shell start (see .github/scripts/nu-parse.sh),
   # so gate every branch on it — against the external at the revision
-  # .chezmoiexternals pins, with the nushell of the flake's own nixpkgs.
+  # .chezmoiexternals pins, with the nushell of the flake's own nixpkgs. The same
+  # nushell then runs the factory's tests; they stay out of nu-parse.sh, whose exit
+  # code the weekly pin workflow reads as "does not parse".
   nushell:
     runs-on: macos-latest
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
 
@@ -53,10 +56,11 @@ jobs:
         with:
           extra_nix_config: experimental-features = nix-command flakes
 
-      - name: Parse every nu source
+      - name: Parse every nu source and test the factory's scripts
         run: |
           nu=$(nix build --no-link --print-out-paths --inputs-from ./dot_config/nix-darwin nixpkgs#nushell)
           bash .github/scripts/nu-parse.sh "$nu/bin/nu"
+          "$nu/bin/nu" --no-config-file .github/scripts/factory-tests.nu
 
   # The Windows profile has no Nix fixture to eval; validate its templates,
   # manifests, and provisioner scripts instead — including a Windows PowerShell
@@ -64,6 +68,7 @@ jobs:
   # absent on the first apply, so the provisioners must parse under 5.1).
   windows:
     runs-on: windows-latest
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
 
@@ -91,7 +96,7 @@ jobs:
           # --dry-run then renders every managed template under os=windows,
           # respecting .chezmoiignore. It runs no scripts and changes nothing, but
           # errors on any template failure.
-          chezmoi init --source "$PWD" --promptString "layers=personal gpd-win-max-2" --promptString "overlays="
+          chezmoi init --source "$PWD" --promptString "layers=personal gpd-win-max-2 factory" --promptString "overlays="
           if ($LASTEXITCODE) { throw "chezmoi init failed" }
           $out = chezmoi --source "$PWD" apply --dry-run --force 2>&1
           if ($LASTEXITCODE) { $out; throw "template render failed" }
@@ -136,3 +141,85 @@ jobs:
               if ($errs) { $bad += $_.Name; $errs | ForEach-Object { Write-Host $_ } }
             }
           if ($bad.Count) { throw "Windows PowerShell 5.1 parse errors in: $($bad -join ', ')" }
+
+      # The nushell the Windows machines run; the nushell job covers the older one
+      # from nixpkgs.
+      - uses: hustcer/setup-nu@v3
+        with:
+          version: 0.117.0
+
+      # The policy template reads the layerList the init above wrote, and the bot's
+      # settings template reads the home path; render both from the checkout root and
+      # have nu parse what came out, with the settings files that keep the bot's chats
+      # small checked for the keys they exist to carry.
+      - name: Render and parse the factory's policy and bot settings
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory -Force -Path rendered-factory | Out-Null
+          $botSource = 'dot_orca/bots/munt-machine/dot_claude'
+
+          chezmoi --source "$PWD" execute-template --file dot_config/orca-factory/policy.toml.tmpl | Set-Content rendered-factory/policy.toml
+          if ($LASTEXITCODE) { throw "policy.toml render failed" }
+          nu --no-config-file -c 'open --raw rendered-factory/policy.toml | from toml | ignore'
+          if ($LASTEXITCODE) { throw "rendered policy.toml does not parse as TOML" }
+
+          chezmoi --source "$PWD" execute-template --file "$botSource/settings.json.tmpl" | Set-Content rendered-factory/settings.json
+          if ($LASTEXITCODE) { throw "settings.json render failed" }
+          Copy-Item "$botSource/settings.local.json" rendered-factory/settings.local.json
+          foreach ($name in 'settings', 'settings.local') {
+            nu --no-config-file -c "open --raw rendered-factory/$name.json | from json | ignore"
+            if ($LASTEXITCODE) { throw "$name.json does not parse as JSON" }
+          }
+
+          $expectedKeys = @{
+            'settings'       = 'permissions', 'disableClaudeAiConnectors', 'enableArtifact', 'disableBundledSkills', 'skillOverrides', 'claudeMdExcludes', 'includeGitInstructions', 'outputStyle'
+            'settings.local' = 'syncClaudeAiSkills', 'syncClaudeAiPlugins'
+          }
+          foreach ($name in $expectedKeys.Keys) {
+            $present = (Get-Content "rendered-factory/$name.json" -Raw | ConvertFrom-Json).PSObject.Properties.Name
+            $missing = $expectedKeys[$name] | Where-Object { $_ -notin $present }
+            if ($missing) { throw "$name.json lacks: $($missing -join ', ')" }
+          }
+          $deny = (Get-Content rendered-factory/settings.json -Raw | ConvertFrom-Json).permissions.deny
+          if (-not $deny) { throw "settings.json has no permissions.deny" }
+          $denied = 'Bash', 'Read', 'Write', 'Skill' | Where-Object { $_ -in $deny }
+          if ($denied) { throw "permissions.deny blocks the lead's own tools: $($denied -join ', ')" }
+
+      # Each file a chat loads has a size limit.
+      - name: Check the size limits of the factory's chat files
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $botSkills = 'dot_orca/bots/munt-machine/skills'
+          $workerSkill = 'dot_claude/skills/factory-worker'
+          $lineLimits = [ordered]@{
+            "$botSkills/intake/SKILL.md"   = 80
+            "$botSkills/dispatch/SKILL.md" = 120
+            "$botSkills/dispatch/tasks.md" = 30
+            "$botSkills/escalate/SKILL.md" = 90
+            "$workerSkill/SKILL.md"        = 90
+          }
+          foreach ($role in Get-ChildItem "$workerSkill/roles" -Filter *.md) {
+            $lineLimits["$workerSkill/roles/$($role.Name)"] = 60
+          }
+          $over = @()
+          foreach ($path in $lineLimits.Keys) {
+            $lines = @(Get-Content $path).Count
+            if ($lines -gt $lineLimits[$path]) { $over += "$path has $lines lines, over $($lineLimits[$path])" }
+          }
+          $soul = 'dot_orca/bots/munt-machine/SOUL.md'
+          $characters = ((Get-Content $soul -Raw) -replace "`r`n", "`n").Length
+          if ($characters -gt 2500) { $over += "$soul has $characters characters, over 2500" }
+          if ($over) { $over; throw "files over their size limit" }
+
+      - name: Test and parse the factory's scripts
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          nu --no-config-file .github/scripts/factory-tests.nu
+          if ($LASTEXITCODE) { throw "factory-tests.nu failed" }
+          foreach ($script in Get-ChildItem dot_config/orca-factory -Filter *.nu) {
+            nu --no-config-file -c "nu-check --debug '$($script.FullName)' | ignore"
+            if ($LASTEXITCODE) { throw "$($script.Name) does not parse" }
+          }
