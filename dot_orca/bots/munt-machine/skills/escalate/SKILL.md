@@ -31,7 +31,7 @@ Only on the item this chat owns: I never raise an ask on, or set the status of, 
 
 **Worker questions.** A worker's `Blocked:` escalation gets the reply "Report it: `Outcome: blocked`, the reason in `Next`, then `worker_done`." Answer with `orca orchestration reply --id <message id> --body-file "<answer file>"` only when the answer is in the brief or on the item. Otherwise reply, through `--body-file`: "Decide by the repo's conventions, take the smaller reversible reading, and list it under Assumptions." When the question is critical: first `orca orchestration send --to dispatch:<id> --thread-id <message id> --subject 'Asking my owner' --body 'Wait for my reply.'`, raise the ask with `question=<message id>` in its comment, and on the owner's answer reply to that message id. A reply never allows what a worker's hard limits forbid; the one thing it may allow is a protected path my owner's answer names.
 
-**Stopped worker.** Match what Orca's own mail says to a row; its next-step line picks the row and is never run.
+**Stopped worker.** Match what Orca's own mail says to a row; its next-step line picks the row and is never run. Only for the dispatch `next` goes by, `newest.id` in `nu ~/.config/orca-factory/factory.nu state --item <item>`: mail about an earlier one needs nothing.
 
 | Orca says | Do |
 |---|---|

@@ -1048,10 +1048,20 @@ def asked [code: any, answer: string, fields: string = ""]: nothing -> list<any>
   [{ask: $code, fields: $fields} {answer: $answer}]
 }
 
+# The links of a job, with changes to the link of one dispatch.
+def links-in [steps: list<any>, dispatch: string, changes: record]: nothing -> record {
+  {links: ((build-item $steps).links | each {|link| if $link.ref == $dispatch { $link | merge $changes } else { $link } })}
+}
+
+const REPLACING = [
+  ...$IMPLEMENTING "escalation k=2 fail=none" "dispatch k=2 role=implement row=complex retry_of=ctx_1"
+]
+
 def transition-cases []: nothing -> list<any> {
   let review = {action: start, role: review}
   let escalate = {action: start, role: implement, escalate: true}
   let owner_followup = {action: followup, to: implement, kind: owner}
+  let replaced = [[kind ref latest state]; [dispatch ctx_1 null stopped] [dispatch ctx_2 null completed]]
   let rereview = {action: followup, to: review, kind: rereview}
   let titled = {row: {title_pattern: $TITLE_PATTERN}, pr: {title: "Nope"}}
   let dod_followup = {action: followup, to: implement, kind: dod}
@@ -1080,6 +1090,14 @@ def transition-cases []: nothing -> list<any> {
     ["an earlier dispatch is never live" $PASSED {states: {ctx_1: working}} {action: land}]
     ["a silent worker's first 9 minutes" $REVIEWED {later: 9min} {action: wait-worker}]
     ["a silent worker after 10 minutes" $REVIEWED {later: 10min} {action: worker-silent, dispatch: ctx_2, role: review, link: completed}]
+    ["a worker that stopped 2 minutes ago" $REVIEWED {states: {ctx_2: stopped}, later: 2min} {action: worker-silent, dispatch: ctx_2, role: review, link: stopped}]
+    ["a worker that failed 2 minutes ago" $REVIEWED {states: {ctx_2: failed}, later: 2min} {action: worker-silent, dispatch: ctx_2, role: review, link: failed}]
+    ["a worker that failed with a report 2 minutes ago" $REVIEWED {extra: (links-in $REVIEWED ctx_2 {state: failed}), later: 2min} {action: wait-worker}]
+    ["a worker that stopped after its report was recorded" $IMPLEMENTED {states: {ctx_1: stopped}, later: 2min} $review]
+    ["a lost link's first 9 minutes" $IMPLEMENTING {extra: {links: []}, later: 9min} {action: wait-worker}]
+    ["an unknown worker's first 9 minutes" $REVIEWED {states: {ctx_2: unknown}, later: 9min} {action: wait-worker}]
+    ["a working worker whose turn ended 2 minutes ago" $REVIEWED {states: {ctx_2: working}, work: [], later: 2min} {action: wait-worker}]
+    ["a new worker beside the stopped one it replaces" $REPLACING {extra: {links: $replaced}, later: 2min} {action: wait-worker}]
     ["a stopped worker" $REVIEWED {states: {ctx_2: stopped}} {action: worker-silent, dispatch: ctx_2, role: review, link: stopped}]
     ["a silent follow-up" [...$FAULTED $FIXING] {} {action: worker-silent, dispatch: ctx_1, role: implement, link: completed}]
     ["a malformed report" [...$REVIEWED "malformed k=2 reason=sha"] {} {action: followup, to: review, kind: header}]
@@ -1306,7 +1324,10 @@ def start-cases []: nothing -> list<any> {
     ["a later start under the weekly hold" $IMPLEMENTED {role: review} {facts: {usage: {weekly: $held, fable_weekly: null, series: []}}} {exit: 0}]
     ["a review without a pull request" $IMPLEMENTING {role: review} {} {exit: 2, reason: "A review needs a recorded pull request."}]
     ["an unknown role" [$JOB] {role: paint, row: standard} {} {exit: 2, reason: "There is no role paint."}]
-    ["--escalate" $IMPLEMENTED {role: implement, escalate: true} {} {exit: 13, part: "factory.nu start --escalate"}]
+    ["--escalate for a reviewer" $FAULTED {role: review, escalate: true} {} {exit: 2, reason: "--escalate is for a job that had an implementer, and goes without --row."}]
+    ["--escalate with a row" $FAULTED {role: implement, row: complex, escalate: true} {} {exit: 2}]
+    ["--escalate before the first implementer" [$JOB] {role: implement, escalate: true} {} {exit: 2}]
+    ["--escalate when the dispatches are spent" [$JOB ...$spent] {role: implement, escalate: true} {} {exit: 3, cap: dispatches}]
     ["a retry of an older worker" $REVIEWED {role: implement, retry_of: ctx_1} {} {exit: 2, reason: "ctx_1 is not the job's newest worker in the role implement."}]
     ["a retry in another role" $REVIEWED {role: implement, retry_of: ctx_2} {} {exit: 2}]
     ["a retry of a job without a worker" [$JOB] {role: implement, retry_of: ctx_1} {} {exit: 2}]
@@ -2190,13 +2211,15 @@ def run-factory [arguments: list<string>, options: record = {}]: nothing -> reco
   "Mend the parser.\n" | save $"($folder)/task.md"
   for file in ($options.files? | default {} | transpose name text) {
     mkdir ($"($folder)/($file.name)" | path dirname)
-    $file.text | str replace --all "<dir>" $folder | save --force $"($folder)/($file.name)"
+    let is_text = ($file.text | describe) == "string"
+    (if $is_text { $file.text | str replace --all "<dir>" $folder } else { $file.text }) | save --raw --force $"($folder)/($file.name)"
   }
   let script = if ($options.from_copy? | default false) {
     cp ($FACTORY | path dirname | path join lib.nu) $folder
     let original = open --raw $FACTORY
     let text = $original | str replace "const START_WAIT = 10sec" "const START_WAIT = 0sec"
       | str replace "const SENT_REPORT_WAIT = 5sec" "const SENT_REPORT_WAIT = 0sec"
+      | str replace "const COMMENT_WAIT = 2sec" "const COMMENT_WAIT = 0sec"
     assert equal ($text | str length) (($original | str length) - 1) "the waits are not where the test looks for them"
     $text | save $"($folder)/factory.nu"
     $"($folder)/factory.nu"
@@ -2263,9 +2286,8 @@ def refusal-cases []: nothing -> list<any> {
   }
   [
     [arguments part];
-    [[followup "--item" "12" "--to" implement "--kind" fix] "followup --kind fix"]
-    [[followup "--kind" nudge "--to" review "--item" "12"] "followup --kind nudge"]
-    [[followup "--item" "12"] "followup"]
+    [[followup "--kind" owner "--item" "12" "--to" implement] "followup --kind owner"]
+    [[followup "--kind" dod "--item" "12" "--to" review] "followup --kind dod"]
     [[note "--item" "12" "--text-file" "<dir>/task.md"] "note"]
     [[wait "--item" "12"] "wait"]
     [[forward "--item" "12" "--request-file" "<dir>/task.md"] "forward"]
@@ -2284,7 +2306,6 @@ def refusal-cases []: nothing -> list<any> {
     [[admit "--handoff" "<dir>/adopt.md"] "admit --handoff"]
     [[admit "--handoff" "<dir>/previous.md"] "admit --handoff"]
     [[open "--handoff" "<dir>/issue.md" "--title" t "--done-means-file" "<dir>/task.md"] "open --handoff"]
-    [[start "--item" "12" "--role" implement "--task-file" "<dir>/task.md" "--escalate"] "start --escalate"]
     [[start "--item" "12" "--role" review "--task-file" "<dir>/task.md" "--fallback"] "start --fallback"]
     [[start "--item" "12" "--role" plan "--row" job "--task-file" "<dir>/task.md"] "start --role plan"]
     [[start "--item" "12" "--role" investigate "--row" any "--task-file" "<dir>/task.md"] "start --role investigate"]
@@ -2438,6 +2459,7 @@ def ownership-cases []: nothing -> list<any> {
     ["next" [next "--item" "12"]]
     ["record" [record "--item" "12" "--report" none]]
     ["start" [start "--item" "12" "--role" implement "--row" standard "--task-file" "<dir>/task.md"]]
+    ["followup" [followup "--item" "12" "--to" implement "--kind" conflict]]
     ["ask" [ask "--item" "12" "--code" with-you]]
     ["land" [land "--item" "12"]]
     ["close" [close "--item" "12" "--abandoned"]]
@@ -3099,6 +3121,7 @@ def next-cases []: nothing -> list<any> {
 const START_IMPLEMENT = [start "--item" "12" "--role" implement "--row" standard "--task-file" "<dir>/task.md"]
 const START_REVIEW = [start "--item" "12" "--role" review "--task-file" "<dir>/task.md"]
 
+const ESCALATE = [start "--item" "12" "--role" implement "--task-file" "<dir>/task.md" "--escalate"]
 const RETRY_IMPLEMENT = [start "--item" "12" "--role" implement "--retry-of" ctx_1]
 
 # The stand-in's answers for a retry: the Task of the dispatch that is retried, and a worker
@@ -3368,6 +3391,365 @@ def worker-cases []: nothing -> list<any> {
       let run = run-factory $START_IMPLEMENT {answers: {"orca repo list": (accepted {repos: []})}}
       assert-holds $run {exit_code: 1, stdout: "", changes: []}
       assert equal ($run.stderr | str trim) "Orca has no clone of octo-dev/widgets."
+    }}
+  ]
+}
+
+const REREVIEWING = [...$PASSED "followup n=1 kind=rereview to=review k=2"]
+const REJECTED = [...$REVIEWED "malformed k=2 reason=sha"]
+
+def followup [kind: string, to: string]: nothing -> list<string> {
+  [followup "--item" "12" "--to" $to "--kind" $kind]
+}
+
+# The text a follow-up of a run sent, below its header and without its last newline.
+def text-sent [run: record, number: int]: nothing -> string {
+  open --raw $"($run.folder)/state/bodies/12-f($number).md" | split row "\n---\n" | get 1
+}
+
+# The steps of a job once `record` has read the report of its worker in this role.
+def record-of [steps: list<any>, role: string, changes: record, options: record, place: any = null]: nothing -> list<any> {
+  let report = job-report $role $changes $place
+  let worker = (build-state $steps).dispatches | where role == $role | last | get dispatch
+  let run = run-factory $RECORD ($options | merge {
+    steps: $steps, files: {"report.md": $report}, extra: (links-with $steps {$worker: $report})
+  })
+  assert-ended $run 0 {recorded: true}
+  [...$steps ...(facts-written $run)]
+}
+
+def followup-cases []: nothing -> list<any> {
+  let failing = {checks: fail}
+  let send_again = ("Send it again. The file must begin with the FACTORY-REPORT header with every line your role file lists "
+    + "(a review: `Findings`, `Ran`, and a `Lenses` answer for each lens this header names); every sha is the full 40 "
+    + "characters; worker_done must carry `--report-path`.")
+  let texts = [
+    [name to options sent text];
+    ["fix" implement {steps: $FAULTED} "dispatch:ctx_1 --item 12" $"Findings: `($REVIEW_REPORT)`. PR: `($PR_URL)`. Fix every `must`, and a `should` where it is cheap; push, and report with the new head."]
+    ["checks" implement {steps: $PASSED, pr: $failing} "dispatch:ctx_1 --item 12" $"These checks failed on `($PR_URL)`: `test`. Fix, push, and report with the new head."]
+    ["conflict" implement {steps: $PASSED} "dispatch:ctx_1 --item 12" $"`($PR_URL)` conflicts with `main`. Merge `origin/main` into your branch, resolve, push, and report with the new head. Do not rebase."]
+    ["rereview" review {steps: $PASSED} "dispatch:ctx_2 --item 12" $"PR: `($PR_URL)`. Branch: `fix-parser`. The branch moved. Fetch, review the new head against your findings in `($REVIEW_REPORT)`, and report."]
+    ["header" review {steps: $REJECTED} "dispatch:ctx_2 --item 12" $"Your report was rejected: `sha`. `Head` and `Reviewed-sha` are the full 40 characters from `git rev-parse HEAD`. ($send_again)"]
+    ["nudge" review {steps: $REVIEWED, states: {ctx_2: working}} "dispatch:ctx_2" "You stopped without worker_done. Continue, then report."]
+  ] | each-case "followup: the text of each kind" {|case|
+    let run = run-factory (followup $case.name $case.to) $case.options
+    let k = if $case.to == "review" { 2 } else { 1 }
+    assert-ended $run 0 {n: 1, kind: $case.name, to: $case.to, k: $k, receipt: mail}
+    let body_file = $"($run.folder)/state/bodies/12-f1.md"
+    assert equal $run.changes.0 $"orca orchestration send --to ($case.sent) --subject ($case.name) 1 --body-file ($body_file) --json"
+    assert equal (text-sent $run 1) $case.text
+    let header = open --raw $body_file | split row "\n---\n" | first | lines
+    assert ($header.1 starts-with $"Role: ($case.to). ")
+    assert ($"Item: 12  Start: ($k)  Row: (if $k == 1 { 'standard' } else { 'deep' })  Kind: change" in $header)
+    assert ($"Report file: .scratch/factory/12/($k)-($case.to)-f1.md in your worktree" in $header)
+    assert (($"PR: ($PR_URL)  Branch: fix-parser" in $header) == ($case.to == "review"))
+    assert not ($run.stdout has "msg_1" or $run.stdout has "Keep going")
+  }
+  let again = asked budget "Allow one more round"
+  let checked = ["followup n=1 kind=checks to=implement k=1" $DONE "followup n=2 kind=checks to=implement k=1" $DONE]
+  let rereviewed = 1..4 | each {|n| [$"followup n=($n) kind=rereview to=review k=2" $PASS] } | flatten
+  let raisable = [
+    [kind to steps cap];
+    [fix implement [...$FAULTED $FIXING $DONE] fix]
+    [checks implement [...$PASSED ...$checked] checks]
+    [conflict implement [...$PASSED ...($checked | str replace checks conflict)] conflict]
+    [rereview review [...$PASSED ...$rereviewed] reviews]
+  ]
+  let fixed = [
+    [kind to steps cap];
+    [header review [...$REJECTED "followup n=1 kind=header to=review k=2" "malformed k=2 reason=sha"] header]
+    [nudge review [...$REVIEWED "followup n=1 kind=nudge to=review k=2"] nudge]
+  ]
+  let refused = [
+    [name arguments options exit_code printed];
+    ["an excluded repo" (followup fix implement) {steps: $FAULTED, row: null} 4 {refused: excluded, reason: "no row"}]
+    ["an unknown kind" (followup hello implement) {steps: $FAULTED} 2 {refused: "There is no kind hello."}]
+    ["no role" [followup "--item" "12" "--kind" fix] {steps: $FAULTED} 2 {refused: "--to is required."}]
+    ["a fix for the reviewer" (followup fix review) {steps: $FAULTED} 2 {refused: "The kind fix goes to the role implement."}]
+    ["a rereview by the implementer" (followup rereview implement) {steps: $FAULTED} 2 {refused: "The kind rereview goes to the role review."}]
+    ["a role without a worker" (followup nudge review) {steps: $IMPLEMENTED} 2 {refused: "The job has no worker in the role review."}]
+    ["a nudge to an earlier worker" (followup nudge implement) {steps: $REVIEWED} 2 {refused: "The kind nudge goes to the job's newest worker, in the role review."}]
+    ["a fix without a review" (followup fix implement) {steps: $REVIEWED} 2 {refused: "The kind fix needs a review's report."}]
+    ["a conflict without a pull request" (followup conflict implement) {steps: $IMPLEMENTING} 2 {refused: "The kind conflict needs a recorded pull request."}]
+    ["a header without a rejected report" (followup header review) {steps: $REVIEWED} 2 {refused: "The kind header needs a rejected report."}]
+    ["checks that fail no more" (followup checks implement) {steps: $PASSED} 6 {refused: $"No check fails on ($PR_URL) now."}]
+    ["a worker that the item lost" (followup conflict implement) {steps: $PASSED, extra: {links: [$PR_LINK]}} 6 {refused: "The worker ctx_1 has ended or is lost, so nothing is sent to it."}]
+  ] | each-case "followup refuses" {|case|
+    let run = run-factory $case.arguments $case.options
+    assert-ended $run $case.exit_code $case.printed
+    assert equal $run.changes []
+    assert not ($"($run.folder)/state" | path exists)
+  }
+  $texts ++ $refused ++ [
+    {name: "header-text: one sentence for each reason", run: {||
+      let place = {repo: $REPO, login: octo-dev}
+      let sentences = [
+        first-line header-line role-line sha row lenses findings ran verdict-must verdict-ran no-report pr
+      ] | each {|reason| header-text $reason [docs verify] $place }
+      assert equal ($sentences | uniq | length) 12
+      assert equal ($sentences | get 5) "`Lenses:` must answer each of `docs, verify` once, as `ok`, `findings` or `not-run`."
+      assert equal (header-text lenses [] $place) "`Lenses:` is `none`, since this header names no lens."
+      assert equal ($sentences | last) "The pull request must be the one this job opened: in `octo-dev/widgets`, by `octo-dev`, against the repo's default branch."
+      assert equal (header-text "Can't convert to string." [] $place) ($sentences | first)
+    }}
+    {name: "header-text: every reason that `record` writes has a sentence", run: {||
+      let sources = [$FACTORY ($FACTORY | path dirname | path join lib.nu)] | each { open --raw $in } | str join "\n"
+      let raised = $sources | parse --regex 'error make \{msg: "?(?<reason>[a-z-]+)"?\}' | get reason
+      let rejected = $sources | parse --regex 'do \$reject (?<reason>[a-z-]+)' | get reason
+      let reasons = $raised ++ $rejected | uniq
+      assert equal ($reasons | length) 12
+      let place = {repo: $REPO, login: octo-dev}
+      for reason in $reasons {
+        assert equal (report-reason $reason) $reason
+        assert (($reason == "first-line") == ((header-text $reason [] $place) == (header-text hello [] $place)))
+      }
+      assert equal (report-reason "Can't convert to string.") first-line
+    }}
+    {name: "record: a report that is not text is rejected, and its worker can be told", run: {||
+      let utf16 = 0x[ff fe] ++ (job-report implement | split chars | each { ($in | encode utf-8) ++ 0x[00] } | bytes collect)
+      let run = run-factory $RECORD {steps: $IMPLEMENTING, files: {"report.md": $utf16}}
+      assert-ended $run 0 {recorded: false}
+      assert equal (facts-written $run) ["malformed k=1 reason=first-line"]
+      assert ($run.stderr starts-with "The report cannot be read: ")
+    }}
+    {name: "followup: a rejection already recorded in other words is answered as a first line", run: {||
+      let steps = [...$IMPLEMENTING "malformed k=1 reason=Can%27t%20convert%0Ato%20string."]
+      assert equal (build-state $steps).malformed.reason [first-line]
+      let run = run-factory (followup header implement) {steps: $steps}
+      assert-ended $run 0 {kind: header}
+      assert ((text-sent $run 1) starts-with "Your report was rejected: `first-line`. The file must be plain UTF-8 text, ")
+    }}
+    {name: "followup: a header names the lenses of the brief that was answered", run: {||
+      let steps = [...$IMPLEMENTED "dispatch k=2 role=review row=deep lenses=docs,verify" "malformed k=2 reason=lenses"]
+      let run = run-factory (followup header review) {steps: $steps}
+      assert ((text-sent $run 1) has "must answer each of `docs, verify` once")
+      assert ((open --raw $"($run.folder)/state/bodies/12-f1.md") has "\nLenses: docs, verify\n")
+    }}
+    {name: "followup: goes to the link's latest id with --item", run: {||
+      let links = [[kind ref latest state]; [dispatch ctx_1 ctx_8 completed] [dispatch ctx_2 null completed]]
+      let run = run-factory (followup conflict implement) {steps: $PASSED, extra: {links: $links}}
+      assert ($run.changes.0 starts-with "orca orchestration send --to dispatch:ctx_8 --item 12 --subject conflict 1 ")
+    }}
+    {name: "followup: goes to the role's newest worker", run: {||
+      let steps = [...$IMPLEMENTING ...$ESCALATED $PR "report k=2 role=implement"]
+      let run = run-factory (followup conflict implement) {steps: $steps}
+      assert ($run.changes.0 has " --to dispatch:ctx_2 --item 12 ")
+      assert equal $run.printed.k 2
+    }}
+    {name: "followup: a retried worker is sent on under its own start, and its report is recorded", run: {||
+      let steps = [...$RETRIED $PR "report k=1 role=implement dispatch=ctx_2" "dispatch k=3 role=review row=deep" "report k=3 role=review verdict=changes must=1"]
+      let run = run-factory (followup fix implement) {steps: $steps}
+      assert-ended $run 0 {k: 2}
+      let header = open --raw $"($run.folder)/state/bodies/12-f1.md"
+      assert ($header has "\nItem: 12  Start: 2  Row: complex ")
+      assert ($header has "\nReport file: .scratch/factory/12/2-implement-f1.md in your worktree\n")
+      let recorded = record-of [...$steps ...(facts-written $run)] implement {} {} "Item: 12  Start: 2"
+      assert (($recorded | last) starts-with "report k=2 f=1 role=implement ")
+      assert (($recorded | last) has " dispatch=ctx_2 ")
+    }}
+    {name: "followup: a nudge is sent without --item", run: {||
+      for state in [working unknown] {
+        let run = run-factory (followup nudge implement) {steps: $IMPLEMENTING, states: {ctx_1: $state}}
+        assert ($run.changes.0 starts-with "orca orchestration send --to dispatch:ctx_1 --subject nudge 1 ")
+      }
+    }}
+    {name: "followup: a nudge to a worker that has finished is a follow-up for the item", run: {||
+      let run = run-factory (followup nudge implement) {steps: $IMPLEMENTING}
+      assert ($run.changes.0 starts-with "orca orchestration send --to dispatch:ctx_1 --item 12 --subject nudge 1 ")
+    }}
+    {name: "followup: each cap ends in exit 3 with its name before anything is sent", run: {||
+      for case in ($raisable ++ $fixed) {
+        let run = run-factory (followup $case.kind $case.to) {steps: $case.steps, pr: $failing}
+        assert-ended $run 3 {refused: budget, cap: $case.cap}
+        assert equal $run.changes []
+        assert not ($"($run.folder)/state" | path exists)
+      }
+    }}
+    {name: "followup: Allow one more round raises fix, checks, conflict and reviews", run: {||
+      for case in $raisable {
+        let steps = [...$case.steps ...($again | update 0.fields $"cap=($case.cap)")]
+        assert-ended (run-factory (followup $case.kind $case.to) {steps: $steps, pr: $failing}) 0 {kind: $case.kind}
+      }
+      for case in $fixed {
+        let steps = [...$case.steps ...($again | update 0.fields $"cap=($case.cap)")]
+        assert equal (run-factory (followup $case.kind $case.to) {steps: $steps}).exit_code 3
+      }
+    }}
+    {name: "followup: writes n, kind, to, k, receipt and fail", run: {||
+      let steps = [...$PASSED "followup n=1 kind=rereview to=review k=2" $PASS]
+      for word in [follow_up reopened] {
+        let answers = {"orca orchestration send": (accepted {delivery: $word, dispatchId: ctx_8})}
+        let run = run-factory (followup conflict implement) {steps: $steps, answers: $answers}
+        assert-ended $run 0 {n: 2, receipt: $word}
+        assert equal (facts-written $run) [$"followup n=2 kind=conflict to=implement k=1 receipt=($word) fail=none"]
+      }
+      let nudge = run-factory (followup nudge implement) {steps: $IMPLEMENTING, states: {ctx_1: working}}
+      assert equal (facts-written $nudge) ["followup n=1 kind=nudge to=implement k=1 receipt=mail fail=effort"]
+    }}
+    {name: "followup: a rereview carries lenses=none need_ran=no", run: {||
+      let run = run-factory (followup rereview review) {steps: $PASSED}
+      assert equal (facts-written $run) [
+        "followup n=1 kind=rereview to=review k=2 receipt=mail fail=none lenses=none dropped=none need_ran=no"
+      ]
+    }}
+    {name: "followup: a refused send writes no comment and is exit 1", run: {||
+      let answers = {"orca orchestration send": (declined consumer_fenced)}
+      let run = run-factory (followup fix implement) {steps: $FAULTED, answers: $answers}
+      assert-holds $run {exit_code: 1, stdout: ""}
+      assert equal ($run.stderr | str trim) "orca: consumer_fenced: Orca says consumer_fenced"
+      assert equal ($run.changes | length) 1
+    }}
+    {name: "followup: a comment that Orca refuses twice is written at the third try, and nothing is sent again", run: {||
+      let answers = {"orca bot item comment": [(declined busy) (declined busy) (accepted {})]}
+      let run = run-factory (followup fix implement) {steps: $FAULTED, answers: $answers, from_copy: true}
+      assert-ended $run 0 {n: 1}
+      assert equal ($run.changes | where $it starts-with "orca orchestration send" | length) 1
+      assert equal (facts-written $run | length) 3
+      let state = build-state [...$FAULTED ...(facts-written $run)]
+      assert equal [($state.followups | length) $state.caps.fix.used] [1 1]
+    }}
+    {name: "followup: one that was sent and not recorded says so", run: {||
+      let run = run-factory (followup fix implement) {
+        steps: $FAULTED, answers: {"orca bot item comment": (declined busy)}, from_copy: true
+      }
+      assert equal ($run.changes | where $it starts-with "orca orchestration send" | length) 1
+      assert equal (facts-written $run | length) 3
+      assert-holds $run {exit_code: 1, stdout: ""}
+      assert equal ($run.stderr | str trim) "The follow-up 1 was sent, but it could not be recorded: orca: busy: Orca says busy"
+    }}
+    {name: "followup: a worker that stopped or failed is replaced, and that is no escalation", run: {||
+      for case in [
+        [steps to kind pr hint];
+        [$FAULTED implement fix {} $"fix ($REVIEW_REPORT)"] [$PASSED implement checks $failing "checks test"]
+        [$PASSED review rereview {head: $NEW_SHA} $"rereview ($REVIEW_REPORT)"]
+      ] {
+        for state in [stopped failed] {
+          let worker = if $case.to == "review" { "ctx_2" } else { "ctx_1" }
+          let options = {steps: $case.steps, pr: $case.pr, extra: (links-in $case.steps $worker {state: $state})}
+          let next = run-factory $NEXT $options
+          assert-ended $next 0 {action: start, role: $case.to, hint: $case.hint}
+          assert not ("escalate" in $next.printed)
+          let sent = run-factory (followup $case.kind $case.to) $options
+          assert-ended $sent 6 {refused: $"The worker ($worker) has ended or is lost, so nothing is sent to it."}
+          assert equal $sent.changes []
+        }
+      }
+      let start = run-factory $START_IMPLEMENT {steps: $FAULTED, extra: (links-in $FAULTED ctx_1 {state: stopped})}
+      let facts = facts-written $start
+      assert equal ($facts | each { split row " " | first }) [dispatch]
+      let after = build-state [...$FAULTED ...$facts]
+      assert equal [$after.caps.escalation.used $after.escalated] [0 false]
+    }}
+    {name: "followup: a worker that stopped before it reported is retried, not sent on", run: {||
+      let options = {steps: $IMPLEMENTING, states: {ctx_1: stopped}, answers: (retry-answers task_1)}
+      assert-ended (run-factory $NEXT $options) 0 {action: worker-silent, dispatch: ctx_1, role: implement, link: stopped}
+      assert equal (run-factory (followup nudge implement) $options).exit_code 6
+      assert-ended (run-factory $RETRY_IMPLEMENT $options) 0 {k: 2}
+    }}
+    {name: "followup: no kind but checks needs GitHub", run: {||
+      let answers = {"gh ": (reply "" 1 "no network")}
+      for case in [
+        [kind to options];
+        [nudge implement {steps: $IMPLEMENTING, states: {ctx_1: working}}]
+        [header implement {steps: [...$IMPLEMENTING "malformed k=1 reason=pr"]}]
+        [fix implement {steps: $FAULTED}] [conflict implement {steps: $PASSED}] [rereview review {steps: $PASSED}]
+      ] {
+        let run = run-factory (followup $case.kind $case.to) ($case.options | insert answers $answers)
+        assert-ended $run 0 {kind: $case.kind}
+        assert not ($run.calls | any {|call| $call starts-with "gh " })
+        let branch = if $case.kind in [nudge header] { "" } else { "  Default branch: main" }
+        assert ((open --raw $"($run.folder)/state/bodies/12-f1.md") has $"\nRepo: ($REPO)($branch)  GitHub login: octo-dev\n")
+      }
+    }}
+    {name: "followup: an item that waits for its owner goes back in progress", run: {||
+      let status = {|run| $run.changes | where $it starts-with "orca bot item set" }
+      let waiting = run-factory (followup fix implement) {steps: $FAULTED, extra: {status: needs-you}}
+      assert equal (do $status $waiting) ["orca bot item set 12 --status in-progress --json"]
+      assert equal (do $status (run-factory (followup fix implement) {steps: $FAULTED})) []
+    }}
+    {name: "followup: only failed checks need the pull request as it is now", run: {||
+      let answers = {"gh pr view": (reply "{}" 1 "no network")}
+      assert equal (run-factory (followup fix implement) {steps: $FAULTED, answers: $answers}).exit_code 0
+      let checks = run-factory (followup checks implement) {steps: $PASSED, answers: $answers}
+      assert-holds $checks {exit_code: 1, stdout: "", changes: []}
+    }}
+    {name: "record: a follow-up's report is compared with the link's newest body", run: {||
+      let report = job-report review {Reviewed-sha: $NEW_SHA}
+      let stale = run-factory $RECORD {steps: $REREVIEWING, files: {"report.md": $report}}
+      assert equal (facts-written $stale) ["malformed k=2 reason=header-line"]
+      let links = links-with $REREVIEWING {ctx_2: $report} | update links {|sent|
+        $sent.links | each {|link| if $link.ref == "ctx_2" { $link | update latest ctx_8 } else { $link } }
+      }
+      let run = run-factory $RECORD {steps: $REREVIEWING, files: {"report.md": $report}, extra: $links}
+      assert-ended $run 0 {recorded: true}
+      let fact = facts-written $run | first
+      assert ($fact starts-with "report k=2 f=1 role=review ")
+      assert ($fact has " dispatch=ctx_2 ")
+    }}
+    {name: "record: a rereview gives the verdict at the new head", run: {||
+      let report = job-report review {Reviewed-sha: $NEW_SHA}
+      let sent = links-with $REREVIEWING {ctx_2: $report}
+      let recorded = run-factory $RECORD {steps: $REREVIEWING, files: {"report.md": $report}, extra: $sent}
+      let state = build-state [...$REREVIEWING ...(facts-written $recorded)]
+      assert equal ($state.verdicts | select verdict sha) [{verdict: pass, sha: $NEW_SHA}]
+    }}
+    {name: "next: a body replaced by a New messages reply is no verdict and asks", run: {||
+      let steps = [...$REREVIEWING $"($PASS) sha=($NEW_SHA)"]
+      let pr = {head: $NEW_SHA}
+      assert-ended (run-factory $NEXT {steps: $steps, pr: $pr}) 0 {action: land}
+      let links = links-with $steps {ctx_2: "Thanks, I have read the message."}
+      let run = run-factory $NEXT {steps: $steps, pr: $pr, extra: $links}
+      assert-ended $run 0 {action: ask, code: script-error}
+      assert equal $run.changes []
+    }}
+    {name: "next: changes, fix, new head, rereview, pass, land", run: {||
+      let moved = {pr: {head: $NEW_SHA}}
+      assert-ended (run-factory $NEXT {steps: $FAULTED}) 0 {action: followup, to: implement, kind: fix}
+      let fixing = [...$FAULTED ...(facts-written (run-factory (followup fix implement) {steps: $FAULTED}))]
+      assert-ended (run-factory $NEXT {steps: $fixing, states: {ctx_1: working}}) 0 {action: wait-worker}
+
+      let fixed = record-of $fixing implement {Head: $NEW_SHA} $moved
+      assert-ended (run-factory $NEXT ($moved | insert steps $fixed)) 0 {action: followup, to: review, kind: rereview}
+      let reviewing = [...$fixed ...(facts-written (run-factory (followup rereview review) ($moved | insert steps $fixed)))]
+      let passed = record-of $reviewing review {Reviewed-sha: $NEW_SHA} $moved
+      assert-ended (run-factory $NEXT ($moved | insert steps $passed)) 0 {action: land}
+    }}
+    {name: "next: changes twice, the escalation, then a deep review", run: {||
+      let docs = {pr: {paths: ["docs/a.md"]}}
+      let steps = $CHANGED_TWICE | str replace row=deep row=light
+      let action = run-factory $NEXT ($docs | insert steps $steps)
+      assert-ended $action 0 {action: start, role: implement, escalate: true, hint: $REVIEW_REPORT}
+      let start = run-factory $ESCALATE ($docs | insert steps $steps)
+      assert-ended $start 0 {k: 3}
+      let escalated = [...$steps ...(facts-written $start | str replace $"dispatch=($NEW_DISPATCH)" "dispatch=ctx_3")]
+
+      let moved = $docs | insert pr.head $NEW_SHA
+      let reported = record-of $escalated implement {Head: $NEW_SHA} $moved "Item: 12  Start: 3"
+      assert-ended (run-factory $NEXT ($moved | insert steps $reported)) 0 {action: start, role: review}
+      assert-holds (dispatch-written (run-factory $START_REVIEW ($moved | insert steps $reported))) {k: "4", role: review, row: deep}
+    }}
+    {name: "start: --escalate goes one row up and writes the escalation first", run: {||
+      for case in [
+        [steps fail]; [$BLOCKED_JOB model] [$CHANGED_TWICE model] [$PASSED none]
+      ] {
+        let run = run-factory $ESCALATE {steps: $case.steps}
+        let k = $case.steps | where $it starts-with "dispatch " | length | $in + 1
+        assert-ended $run 0 {k: $k, model: sonnet}
+        let facts = facts-written $run
+        assert equal $facts.0 $"escalation k=($k) fail=($case.fail)"
+        assert ($facts.1 starts-with $"dispatch k=($k) max=6 role=implement row=complex ")
+        assert ($run.changes.0 starts-with "orca orchestration worker-start --worktree id:tree-1 --item 12 --agent claude --model opus --effort high ")
+        assert ((open --raw $"($run.folder)/state/briefs/12-($k)-implement.md") has $"Item: 12  Start: ($k)  Row: complex  Kind: change")
+      }
+      let routine = [$JOB "dispatch k=1 role=implement row=routine" $BLOCKED]
+      assert-holds (dispatch-written (run-factory $ESCALATE {steps: $routine})) {row: standard}
+    }}
+    {name: "start: --escalate on complex is exit 2, a second one exit 3", run: {||
+      let top = run-factory $ESCALATE {steps: [$JOB "dispatch k=1 role=implement row=complex" $BLOCKED]}
+      assert-ended $top 2 {refused: "There is no row above complex."}
+      let second = run-factory $ESCALATE {steps: [...$BLOCKED_JOB ...$ESCALATED "report k=2 role=implement outcome=blocked"]}
+      assert-ended $second 3 {refused: budget, cap: escalation}
+      assert equal ($top.changes ++ $second.changes) []
     }}
   ]
 }
@@ -3686,6 +4068,7 @@ def closing-cases []: nothing -> list<any> {
   let stopped = [...$BLOCKED_JOB ...(asked blocked Stop)]
   let cancels = {|run| $run.changes | where $it starts-with "orca bot item cancel" }
   let detached = accepted {removed: true, branchDeleted: false, branchDeleteOutcome: detached}
+  let kept_pr = $"The pull request ($PR_URL) and its branch fix-parser were left as they are."
 
   # A job that its owner refused, with these worktrees of its implementer and its reviewer.
   let refused = {|job_tree, review_tree, verdict|
@@ -3811,7 +4194,7 @@ def closing-cases []: nothing -> list<any> {
       let run = run-close abandoned {
         steps: $steps, states: {ctx_1: unknown}, answers: {"orca repo list": (accepted {repos: []})}
       }
-      assert-ended $run 0 {closed: true, notes: []}
+      assert-ended $run 0 {closed: true, notes: [$"The worktree ($tree.path) was left, on the branch f12-job."]}
       assert equal $run.changes [
         "orca orchestration worker-stop --dispatch ctx_1 --json"
         "orca bot item cancel 12 --reason My owner answered: Stop --json"
@@ -3830,7 +4213,10 @@ def closing-cases []: nothing -> list<any> {
       let named = [
         $"Uncommitted work is left in ($job_tree.path): 1 file." $"Uncommitted work is left in ($review_tree.path): 2 files."
       ]
-      assert-ended $run 0 {closed: true, notes: $named}
+      let kept = [
+        $"The worktree ($job_tree.path) was left, on the branch f12-job." $"The worktree ($review_tree.path) was left." $kept_pr
+      ]
+      assert-ended $run 0 {closed: true, notes: [...$named ...$kept]}
       let text_file = $"($run.folder)/state/bodies/12-uncommitted.md"
       assert equal ($run.changes | skip 2) [
         $"orca bot item comment 12 --text-file ($text_file) --json"
@@ -3841,7 +4227,7 @@ def closing-cases []: nothing -> list<any> {
       assert ([$"($job_tree.path)/one.md" $"($review_tree.path)/two.md"] | all { path exists })
 
       let again = run-close abandoned {steps: $steps, answers: $clone.answers, extra: {status: canceled}}
-      assert-ended $again 0 {notes: $named}
+      assert-ended $again 0 {notes: [...$named ...$kept]}
       assert equal ($again.changes | skip 2) ["orca bot item comment 12 --text FACTORY closed how=abandoned --json"]
     }}
     {name: "close --abandoned: nothing is written on the item when the review branch cannot be looked for", run: {||
@@ -3850,13 +4236,33 @@ def closing-cases []: nothing -> list<any> {
       assert-holds $run {exit_code: 1, stdout: ""}
       assert not ($run.changes | any {|change| $change starts-with "orca bot item" })
     }}
-    {name: "close --abandoned: a clean worktree is not named", run: {||
+    {name: "close --abandoned: the worktrees, the branch each is on and the pull request are named", run: {||
+      let clone = git-clone [f12-job read-empty-list f12-review]
+      let job_tree = git-worktree $clone read-empty-list
+      let review_tree = git-worktree $clone null
+      ^git -C $clone.path update-ref refs/remotes/origin/read-empty-list $clone.head
+      ^git -C $clone.path config remote.origin.url $clone.path
+      ^git -C $clone.path config "remote.origin.fetch" "+refs/heads/*:refs/remotes/origin/*"
+      ^git -C $clone.path branch --quiet --set-upstream-to=origin/read-empty-list read-empty-list
+      let steps = do $refused $job_tree $review_tree [$"($CHANGES) sha=($clone.head)"]
+      let kept = [
+        $"The worktree ($job_tree.path) was left, on the branch read-empty-list." $"The worktree ($review_tree.path) was left." $kept_pr
+      ]
+      let run = run-close abandoned {steps: $steps, answers: $clone.answers}
+      assert-ended $run 0 {closed: true, notes: $kept}
+      assert not ($run.calls | any {|call| $call starts-with "gh " or $call has "worktree rm" })
+      assert equal (branches-of $clone) [f12-job main read-empty-list]
+      git-commit $job_tree.path
+      assert-ended (run-close abandoned {steps: $steps, answers: $clone.answers}) 0 {notes: $kept}
+    }}
+    {name: "close --abandoned: a clean worktree has no uncommitted work", run: {||
       let clone = git-clone [f12-job]
       let job_tree = git-worktree $clone f12-job
       let review_tree = git-worktree $clone null
       "One.\n" | save $"($review_tree.path)/one.md"
       let run = run-close abandoned {steps: (do $refused $job_tree $review_tree []), answers: $clone.answers}
-      assert-ended $run 0 {notes: [$"Uncommitted work is left in ($review_tree.path): 1 file."]}
+      assert-ended $run 0 {closed: true}
+      assert equal ($run.printed.notes | where $it starts-with "Uncommitted") [$"Uncommitted work is left in ($review_tree.path): 1 file."]
     }}
     {name: "close --abandoned: a worktree that cannot be read is named", run: {||
       let run = run-close abandoned {steps: ($stopped | update 1 "dispatch k=1 role=implement row=standard worktree=id:repo-1::<dir>/gone")}
@@ -3867,7 +4273,8 @@ def closing-cases []: nothing -> list<any> {
       let clone = git-clone [f12-job f12-review]
       let steps = do $refused (git-worktree $clone f12-job) (git-worktree $clone null) [$"($CHANGES) sha=($clone.head)"]
       let run = run-close abandoned {steps: $steps, answers: $clone.answers}
-      assert-ended $run 0 {closed: true, notes: []}
+      assert-ended $run 0 {closed: true}
+      assert not ($run.printed.notes | any {|note| $note has "f12-review" })
       assert equal (branches-of $clone) [f12-job main]
     }}
     {name: "close --abandoned: keeps a review branch that is checked out or has no verdict", run: {||
@@ -3877,13 +4284,11 @@ def closing-cases []: nothing -> list<any> {
       let verdict = [$"($CHANGES) sha=($clone.head)"]
       let checked_out = run-close abandoned {steps: (do $refused $job_tree $review_tree $verdict), answers: $clone.answers}
       assert-ended $checked_out 0 {closed: true}
-      assert equal ($checked_out.printed.notes | length) 1
-      assert ($checked_out.printed.notes.0 starts-with "The branch f12-review was not deleted: ")
+      assert equal ($checked_out.printed.notes | where $it starts-with "The branch f12-review was not deleted: " | length) 1
       ^git -C $review_tree.path checkout --quiet --detach
       let unreviewed = run-close abandoned {steps: (do $refused $job_tree $review_tree []), answers: $clone.answers}
-      assert-ended $unreviewed 0 {
-        closed: true, notes: ["The branch f12-review was kept: it is not shown to hold only reviewed commits."]
-      }
+      assert-ended $unreviewed 0 {closed: true}
+      assert ("The branch f12-review was kept: it is not shown to hold only reviewed commits." in $unreviewed.printed.notes)
       assert equal (branches-of $clone) [f12-job f12-review main]
     }}
     {name: "close --abandoned: each refusal, a closed pull request and an excluded repo are grounds", run: {||
@@ -3943,6 +4348,7 @@ def dry-run-cases []: nothing -> list<any> {
     ["next, on a draft" $NEXT {steps: $PASSED, pr: {draft: true}} ["pr ready"]]
     ["start" $START_IMPLEMENT {steps: $REVIEWED, states: {ctx_1: working}} ["orchestration worker-stop" "orchestration worker-start"]]
     ["start, a retry" $RETRY_IMPLEMENT {steps: $IMPLEMENTING, states: {ctx_1: stopped}, answers: (retry-answers task_1)} ["orchestration worker-start"]]
+    ["followup" (followup fix implement) {steps: $FAULTED} ["orchestration send" "bot item comment"]]
     ["ask" [ask "--item" "12" "--code" block] {steps: $PASSED} ["bot item set" "bot item comment"]]
     ["land, to ask" [land "--item" "12"] {steps: $PASSED, from_copy: true} ["bot item set" "bot item comment"]]
     ["land, to merge" [land "--item" "12"] {steps: $AGREED, from_copy: true} ["pr merge"]]
@@ -3971,7 +4377,7 @@ def main [] {
     (policy-cases) (routing-cases) (review-row-cases) (text-cases) (path-tag-cases) (report-cases) (state-cases)
     (forgery-cases) (fail-type-cases) (dod-cases) (crew-cases) (transition-cases) (answer-cases) (combined-cases) (start-cases)
     (brief-header-cases) (land-cases) (adapter-cases)
-    (stand-in-cases) (refusal-cases) (upkeep-cases) (ownership-cases) (intake-cases) (record-cases) (next-cases) (worker-cases)
+    (stand-in-cases) (refusal-cases) (upkeep-cases) (ownership-cases) (intake-cases) (record-cases) (next-cases) (worker-cases) (followup-cases)
     (ask-cases) (landing-cases) (closing-cases) (dry-run-cases)
   ] | flatten
   let failures = $cases | par-each --keep-order {|case|

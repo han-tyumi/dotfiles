@@ -49,6 +49,14 @@ const POLICY_CAPS = {
 # The link states of a worker that may still run.
 export const LIVE_LINK_STATES = [working unknown]
 
+# The link states of a worker that ended without finishing its work.
+const ENDED_LINK_STATES = [stopped failed]
+
+# Why a worker's report can be rejected.
+const REPORT_REASONS = [
+  first-line header-line role-line sha row lenses findings ran verdict-must verdict-ran no-report pr
+]
+
 # The comment fields that hold a number.
 const NUMBER_FIELDS = [k max n f number count assumptions must should nit slices]
 
@@ -456,6 +464,12 @@ export def is-review-confirmed [report: record, sent: any]: nothing -> bool {
   $verdict != "" and ($report.verdict? | default "" | str starts-with $verdict) and $sha != "" and $report.sha? == $sha
 }
 
+# The reason a report is rejected for. Any other failure to read one, such as text that is
+# not UTF-8, is a file that does not begin as a report does.
+export def report-reason [problem: string]: nothing -> string {
+  if $problem in $REPORT_REASONS { $problem } else { "first-line" }
+}
+
 # Reads the header of a worker's report. `expected` is the lens list of the brief the
 # report answers. An invalid header raises an error whose whole message is the reason:
 # first-line, header-line, role-line, sha, row, lenses, findings, ran, verdict-must or
@@ -737,7 +751,9 @@ export def parse-state [item: record]: nothing -> record {
   let comments = $read.comments
   let job = comments-of $comments job | get -o 0
   let kinds = comments-of $comments kind
-  let followups = comments-of $comments followup
+
+  # A comment that Orca reported as failed may be there all the same, beside its second try.
+  let followups = comments-of $comments followup | uniq-by n kind to k
 
   # An escalation is written right before the dispatch it is for. Without that dispatch after
   # it, its worker could not be recorded and was stopped, and the escalation is not spent.
@@ -856,7 +872,7 @@ export def parse-state [item: record]: nothing -> record {
     reports: $reports
     unconfirmed: ($judged | where standing == "unconfirmed" | get report)
     disputed: $disputed
-    malformed: (comments-of $comments malformed)
+    malformed: (comments-of $comments malformed | update reason {|entry| report-reason $entry.reason })
     notes: (comments-of $comments note)
     undelivered_notes: (comments-of $comments note | where order > $delivered)
     waits: $waits
@@ -881,7 +897,7 @@ export def parse-state [item: record]: nothing -> record {
 
 # Whether a job may spend one more of a cap. Only the caps the owner can raise count
 # the owner's extra rounds.
-def is-under-cap [state: record, policy: record, cap: string]: nothing -> bool {
+export def is-under-cap [state: record, policy: record, cap: string]: nothing -> bool {
   let spent = $state.caps | get $cap
   let limit = if $cap in $POLICY_CAPS {
     $policy.factory | get ($POLICY_CAPS | get $cap)
@@ -1007,6 +1023,17 @@ def is-live [state: record, now: datetime]: nothing -> bool {
   }
 }
 
+# Whether Orca does not hold a worker for this job any more.
+def is-lost [worker: record]: nothing -> bool {
+  $worker.foreign or $worker.link_state == "missing"
+}
+
+# Whether nothing more is to be sent to a worker. Mail to one that stopped or failed may open
+# no Task of its own, and a retry would then run the old Task without the message.
+def is-out-of-reach [worker: record]: nothing -> bool {
+  (is-lost $worker) or $worker.link_state in $ENDED_LINK_STATES
+}
+
 # What a follow-up of this kind carries, as a hint for the task of a worker that is
 # started in its place.
 def followup-hint [state: record, pr: any, kind: string]: nothing -> string {
@@ -1039,7 +1066,7 @@ def start-action [
 # A `followup` action, or a `start` when the worker it would go to cannot be reached.
 def followup-action [state: record, pr: any, to: string, kind: string]: nothing -> record {
   let target = $state.dispatches | where role == $to | last
-  if $target.foreign or $target.link_state == "missing" {
+  if (is-out-of-reach $target) {
     start-action $state $to --row $target.row --hint (followup-hint $state $pr $kind)
   } else {
     {action: followup, to: $to, kind: $kind}
@@ -1121,8 +1148,10 @@ def decide [state: record, pr: any, answered: bool, now: datetime]: nothing -> r
   let has_malformed = $state.malformed | any {|entry| $entry.order > $newest.brief_order }
   let has_later_note = $state.notes | any {|entry| $entry.order > $newest.brief_order }
   if not $has_report and not $has_malformed {
-    if ($now - $newest.brief_at) < 10min { return {action: wait-worker} }
-    if $newest.foreign or $newest.link_state == "missing" {
+    # A worker that ended with nothing to say sends no report, however new its brief is.
+    let is_over = $newest.link_state in $ENDED_LINK_STATES and (sent-by $state.links $newest.dispatch | is-empty)
+    if not $is_over and ($now - $newest.brief_at) < 10min { return {action: wait-worker} }
+    if (is-lost $newest) {
       let hint = if $newest.followup != null { followup-hint $state $pr $newest.followup }
       return (start-action $state $newest.role --row $newest.row --hint $hint)
     }
@@ -1365,7 +1394,7 @@ export def request-read [repo: string, number: int, login: string, labels: bool]
 # The header of a worker's brief, which only the script writes.
 #
 # `fields` is {role, item, k, row, kind, repo, default_branch, login, home, policy,
-# source, report_file, lenses}, with `pr_url` and `branch` for a reviewer and `repro`
+# source, report_file, lenses}, where a null `default_branch` leaves its field out, with `pr_url` and `branch` for a reviewer and `repro`
 # (a report's path) when its review runs a reproduction again.
 export def brief-header [fields: record]: nothing -> string {
   let policy = $fields.policy
@@ -1396,7 +1425,10 @@ export def brief-header [fields: record]: nothing -> string {
     "FACTORY-WORKER v1"
     $"Role: ($fields.role). Before anything else read ($skill)/SKILL.md and ($skill)/roles/($fields.role).md, and follow both."
     $"Item: ($fields.item)  Start: ($fields.k)  Row: ($fields.row)  Kind: ($fields.kind)"
-    $"Repo: ($fields.repo)  Default branch: ($fields.default_branch)  GitHub login: ($fields.login)"
+    ([
+      $"Repo: ($fields.repo)" (if $fields.default_branch != null { $"Default branch: ($fields.default_branch)" })
+      $"GitHub login: ($fields.login)"
+    ] | compact | str join "  ")
     $"Authority: ($authority)"
     $"Protected: ($policy.protected | str join ', ')"
     $"Report file: ($fields.report_file) in your worktree"
@@ -1418,6 +1450,120 @@ export def retry-refusal [state: record, role: string, dispatch: string]: nothin
   }
 }
 
+# The lenses that a worker's next report must answer.
+export def expected-lenses [state: record, worker: record]: nothing -> list<string> {
+  list-field (if $worker.role == "review" { $state.review_brief.lenses? } else { $worker.lenses? })
+}
+
+# What is wrong with a report that was rejected, in one sentence for the worker that wrote
+# it. `place` is {repo, login}.
+export def header-text [reason: string, lenses: list<string>, place: record]: nothing -> string {
+  match $reason {
+    "header-line" => "`Role`, `Outcome`, `Class`, `Risk`, `Assumptions` and `Next` must each be present with a value the format allows."
+    "role-line" => "Every header line your role file lists must be present; one may be `none` only when `Outcome` is `blocked` or `Class` is `RECLASSIFY`."
+    "sha" => "`Head` and `Reviewed-sha` are the full 40 characters from `git rev-parse HEAD`."
+    "row" => "`Recommend` and `RECLASSIFY` take only `trivial`, `routine`, `standard` or `complex`."
+    "lenses" if $lenses == [] => "`Lenses:` is `none`, since this header names no lens."
+    "lenses" => $"`Lenses:` must answer each of `($lenses | str join ', ')` once, as `ok`, `findings` or `not-run`."
+    "findings" => "`Findings:` is three counts, `<must>/<should>/<nit>`."
+    "ran" => "`Ran:` is `pass`, `fail` or `none`."
+    "verdict-must" => "`changes` needs at least one `must`, and `pass` allows none."
+    "verdict-ran" => "`pass` does not go with `Ran: fail`: a failing check is a `must`."
+    "no-report" => "`worker_done` must carry `--report-path` with the absolute path of a file that exists."
+    "pr" => $"The pull request must be the one this job opened: in `($place.repo)`, by `($place.login)`, against the repo's default branch."
+    _ => "The file must be plain UTF-8 text, and its first line exactly `FACTORY-REPORT v1`."
+  }
+}
+
+# What a follow-up to the newest worker of the role `to` needs, as data: `exit` 0 with the
+# arguments for `orca`, the body and the fields of its comment, or another `exit` with its
+# `cap` or `reason`.
+#
+# `policy` is what `policy-for` returns. `facts` is {home, bodies, pr}:
+# `bodies` is the folder for body files, and `pr` what `read-pr` returns, needed only by the
+# kind `checks`.
+export def followup-plan [state: record, policy: record, to: string, kind: string, facts: record]: nothing -> record {
+  let own_role = match $kind {
+    "fix" | "checks" | "conflict" => "implement"
+    "rereview" => "review"
+    _ => $to
+  }
+  if $to != $own_role { return {exit: 2, reason: $"The kind ($kind) goes to the role ($own_role)."} }
+  let worker = $state.dispatches | where role == $to | last
+  if $worker == null { return {exit: 2, reason: $"The job has no worker in the role ($to)."} }
+
+  # These two are counted for the job's newest worker.
+  if $kind in [header nudge] and $worker.k != $state.newest.k {
+    return {exit: 2, reason: $"The kind ($kind) goes to the job's newest worker, in the role ($state.newest.role)."}
+  }
+  let cap = if $kind == "rereview" { "reviews" } else { $kind }
+  if not (is-under-cap $state $policy $cap) { return {exit: 3, cap: $cap} }
+  if (is-out-of-reach $worker) { return {exit: 6, reason: $"The worker ($worker.dispatch) has ended or is lost, so nothing is sent to it."} }
+
+  let verdict = newest-verdict $state
+  let rejected = $state.malformed | where k == $worker.k | last
+  let lacking = if $kind not-in [header nudge] and $state.pr == null {
+    "a recorded pull request"
+  } else if $kind in [fix rereview] and $verdict == null {
+    "a review's report"
+  } else if $kind == "header" and $rejected == null {
+    "a rejected report"
+  }
+  if $lacking != null { return {exit: 2, reason: $"The kind ($kind) needs ($lacking)."} }
+  let failed_checks = $facts.pr?.failed_checks? | default []
+  if $kind == "checks" and $failed_checks == [] { return {exit: 6, reason: $"No check fails on ($state.pr.url) now."} }
+
+  let n = ($state.followups | length) + 1
+  let is_rereview = $kind == "rereview"
+  let lenses = if $is_rereview { [] } else { expected-lenses $state $worker }
+  let text = match $kind {
+    "fix" => $"Findings: `($verdict.path)`. PR: `($state.pr.url)`. Fix every `must`, and a `should` where it is cheap; push, and report with the new head."
+    "checks" => $"These checks failed on `($state.pr.url)`: `($failed_checks | str join ', ' | str replace --all --regex '\s+' ' ')`. Fix, push, and report with the new head."
+    "conflict" => $"`($state.pr.url)` conflicts with `($state.pr.base)`. Merge `origin/($state.pr.base)` into your branch, resolve, push, and report with the new head. Do not rebase."
+    "rereview" => $"PR: `($state.pr.url)`. Branch: `($state.pr.branch)`. The branch moved. Fetch, review the new head against your findings in `($verdict.path)`, and report."
+    "header" => ([
+      $"Your report was rejected: `($rejected.reason)`."
+      (header-text $rejected.reason $lenses ($state | select repo login))
+      "Send it again. The file must begin with the FACTORY-REPORT header with every line your role file lists (a review: `Findings`, `Ran`, and a `Lenses` answer for each lens this header names); every sha is the full 40 characters; worker_done must carry `--report-path`."
+    ] | str join " ")
+    "nudge" => "You stopped without worker_done. Continue, then report."
+  }
+  let header = brief-header {
+    role: $to
+    item: $state.item
+    k: $worker.k
+    row: $worker.row
+    kind: $state.kind
+    repo: $state.repo
+    default_branch: $state.pr?.base?
+    login: $state.login
+    home: $facts.home
+    policy: $policy
+    source: $state.source
+    report_file: $".scratch/factory/($state.item)/($worker.k)-($to)-f($n).md"
+    lenses: $lenses
+    pr_url: $state.pr?.url?
+    branch: $state.pr?.branch?
+  }
+
+  # A worker that has finished takes any mail as a follow-up, and only with the item's number
+  # does Orca move the item's link to it.
+  let is_plain_mail = $kind == "nudge" and $worker.link_state in $LIVE_LINK_STATES
+  let body_file = $"($facts.bodies)/($state.item)-f($n).md"
+  {
+    exit: 0
+    argv: [
+      orchestration send "--to" $"dispatch:($worker.id)"
+      ...(if $is_plain_mail { [] } else { ["--item" $"($state.item)"] })
+      "--subject" $"($kind) ($n)" "--body-file" $body_file "--json"
+    ]
+    body: $"($header)\n---\n($text)\n"
+    body_file: $body_file
+    comment: ({n: $n, kind: $kind, to: $to, k: $worker.k, receipt: null, fail: (fail-type $state $kind $to)}
+      | merge (if $is_rereview { {lenses: none, dropped: none, need_ran: no} } else { {} }))
+  }
+}
+
 # What a worker start needs, as data: `exit` 0 with the arguments for `orca`, the brief
 # and what the start records, or another `exit` with its `cap` or `reason`.
 #
@@ -1429,14 +1575,13 @@ export def retry-refusal [state: record, role: string, dispatch: string]: nothin
 # `retried_task` the id of the Task that `retry_of` ran, and `usage` the reading `usage-gate`
 # takes.
 #
-# A retry gives the newest worker's Task to another worker, in the same worktree and an
-# implementer's one row up. It has no `brief`, and its `escalation` holds the fields of the
-# comment to write.
+# An escalation starts an implementer one row above the last one. A retry gives the newest
+# worker's Task to another worker, in the same worktree and an implementer's one row up, and
+# has no `brief`. `escalation` holds the fields of the comment that either one writes.
 export def start-plan [state: record, policy: record, flags: record, facts: record]: nothing -> record {
   let role = $flags.role
   let unbuilt = [
     [part is_asked];
-    ["--escalate" ($flags.escalate? | default false)]
     ["--fallback" ($flags.fallback? | default false)]
     [$"--role ($role)" ($role in [plan investigate])]
   ] | where is_asked | get -o 0.part
@@ -1448,6 +1593,11 @@ export def start-plan [state: record, policy: record, flags: record, facts: reco
   }
   if $state.kind == "consult" { return {exit: 2, reason: "A consult starts only a planner or an investigator."} }
 
+  let is_escalation = $flags.escalate? | default false
+  if $is_escalation and ($role != "implement" or $state.implement_row == null or $flags.row? != null) {
+    return {exit: 2, reason: "--escalate is for a job that had an implementer, and goes without --row."}
+  }
+
   let is_retry = $flags.retry_of? != null
   let refusal = if $is_retry { retry-refusal $state $role $flags.retry_of }
   if $refusal != null { return {exit: 2, reason: $refusal} }
@@ -1457,10 +1607,14 @@ export def start-plan [state: record, policy: record, flags: record, facts: reco
   let gate = usage-gate $facts.usage $policy $facts.now
   if $gate.weekly_hold and $k == 1 { return {exit: 11, reason: "weekly limit"} }
 
-  if $is_retry and not (is-under-cap $state $policy escalation) { return {exit: 3, cap: escalation} }
+  if ($is_retry or $is_escalation) and not (is-under-cap $state $policy escalation) { return {exit: 3, cap: escalation} }
   let row = if $is_retry {
     let row_above = if $role == "implement" { row-up $policy $state.newest.row }
     $row_above | default $state.newest.row
+  } else if $is_escalation {
+    let row_above = row-up $policy $state.implement_row
+    if $row_above == null { return {exit: 2, reason: $"There is no row above ($state.implement_row)."} }
+    $row_above
   } else if $role == "review" {
     let risk = $state.reports | last | get -o risk | default "none"
     review-row $state.classified_row $state.escalated $risk $facts.pr.protected_hits $facts.pr.tags $state.kind
@@ -1492,7 +1646,7 @@ export def start-plan [state: record, policy: record, flags: record, facts: reco
     model: $pair.model
     effort: $pair.effort
     fallback: (if $is_gated { "gate" } else { "none" })
-    escalation: null
+    escalation: (if $is_escalation { {k: $k, fail: (fail-type $state escalate $role)} })
     lenses: []
     dropped: []
     need_ran: false

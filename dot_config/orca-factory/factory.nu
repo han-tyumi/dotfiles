@@ -14,8 +14,9 @@
 #   3   a cap is spent
 #   4   the policy excludes the repo
 #   5   the item holds no job
-#   6   refused: a worker did not become ready or did not stop, a merge or a close lacks its
-#       ground, or `gh` is signed in as another account than the job's
+#   6   refused: a worker did not become ready or did not stop, a follow-up has no worker to
+#       reach or nothing left to say, a merge or a close lacks its ground, or `gh` is signed
+#       in as another account than the job's
 #   7   Orca started no worker
 #   8   the request is too long to hand on
 #   9   the task holds a line that only the script may write
@@ -31,12 +32,17 @@ const OWN_POLICY = path self policy.toml
 
 const NO_USAGE = {weekly: null, fable_weekly: null, series: []}
 const RAISABLE_CAPS = [dispatches reviews waits fix checks conflict consult]
+const FOLLOWUPS = [fix checks conflict rereview header nudge]
+const UNBUILT_FOLLOWUPS = [owner dod]
 const UNBUILT_ASKS = [epic dod consult stalled orphaned unanswered health]
 
 # How long Orca gets before it is asked again: whether a worker began its turn, and what a
 # reviewer sent with its report.
 const START_WAIT = 10sec
 const SENT_REPORT_WAIT = 5sec
+
+# How long the script waits before it writes a comment again that Orca refused.
+const COMMENT_WAIT = 2sec
 
 # How far GitHub's clock and this machine's may be apart.
 const CLOCK_DIFFERENCE = 5min
@@ -150,6 +156,18 @@ def record-fact [context: record, item: int, kind: string, fields: record] {
   change-item $context [comment $"($item)" "--text" ([FACTORY $kind ...$pairs] | str join " ")] | ignore
 }
 
+# Writes the comment of a message that is out already and cannot be sent twice.
+def record-sent [context: record, item: int, kind: string, fields: record] {
+  for attempt in 1..3 {
+    if $attempt > 1 { sleep $COMMENT_WAIT }
+    try { return (record-fact $context $item $kind $fields) } catch {|problem|
+      if $attempt == 3 {
+        error make {msg: $"The follow-up ($fields.n) was sent, but it could not be recorded: ($problem.msg)"}
+      }
+    }
+  }
+}
+
 # The state of an item that the calling chat owns.
 def read-own-item [context: record, item: int]: nothing -> record {
   if ($context.chat | is-empty) { error make {msg: "ORCA_AGENT_SESSION_ID is not set."} }
@@ -172,6 +190,15 @@ def read-repo [context: record, repo: string, login: string]: nothing -> record 
   let clone = list-repos $context.orca | where repo == ($repo | lowercase) | get -o 0
   let place = {login: $login, path: $clone.path?, os: $nu.os-info.name}
   {clone: $clone, policy: (policy-for (load-policy $context.policy) $repo $place)}
+}
+
+# The same for a job that is to go on. A repo that the policy excludes ends the script.
+def read-open-repo [context: record, state: record]: nothing -> record {
+  let place = read-repo $context $state.repo $state.login
+  if $place.policy.excluded {
+    stop 4 {refused: excluded, reason: $place.policy.reason} $"The policy excludes ($state.repo): ($place.policy.reason)."
+  }
+  $place
 }
 
 def github-login [context: record]: nothing -> string {
@@ -208,7 +235,7 @@ def read-pr-state [context: record, url: string]: nothing -> string {
 }
 
 def main [] {
-  print --stderr "Usage: factory.nu <repos|policy|draft|job|admit|open|state|record|next|start|ask|land|close> [flags]"
+  print --stderr "Usage: factory.nu <repos|policy|draft|job|admit|open|state|record|next|start|followup|ask|land|close> [flags]"
   exit 2
 }
 
@@ -398,8 +425,7 @@ def read-report [state: record, file: string]: nothing -> record {
   let report = parse-report $text []
   let dispatch = $state.dispatches | where role == $report.role and k == $report.k | last
   if $report.item != $state.item or $dispatch == null { error make {msg: header-line} }
-  let brief = if $report.role == "review" { $state.review_brief } else { $dispatch }
-  parse-report $text (if $brief.lenses? in [null none] { [] } else { $brief.lenses | split row "," })
+  parse-report $text (expected-lenses $state $dispatch)
 }
 
 # What a worker sent to Orca with its report, or null. Without it the item is read again up
@@ -462,7 +488,11 @@ def "main record" [
       show $context {recorded: false}
     }
     let read = try { {report: (read-report $job $report)} } catch {|problem| {reason: $problem.msg} }
-    if $read.reason? != null { return (do $reject $read.reason) }
+    if $read.reason? != null {
+      let reason = report-reason $read.reason
+      if $reason != $read.reason { print --stderr $"The report cannot be read: ($read.reason | one-line)" }
+      return (do $reject $reason)
+    }
 
     let given = $read.report
     let file = $report | path expand | slashed
@@ -611,6 +641,17 @@ def is-worker-up [context: record, dispatch: string]: nothing -> bool {
   false
 }
 
+# Ends the script unless a plan says that the step may go on.
+def require-plan [plan: record] {
+  match $plan.exit {
+    0 => {}
+    3 => { stop 3 {refused: budget, cap: $plan.cap} $"The cap ($plan.cap) is spent." }
+    11 => { stop 11 {refused: $plan.reason} "The weekly limit holds new jobs." }
+    13 => { refuse-unbuilt $plan.part }
+    _ => { stop $plan.exit {refused: $plan.reason} $plan.reason }
+  }
+}
+
 # Starts a worker for a job, or with --retry-of gives a stopped or failed worker's Task to
 # another one.
 def "main start" [
@@ -629,17 +670,14 @@ def "main start" [
     misuse "--retry-of goes with none of --task-file, --row and --escalate."
   }
   refuse-unbuilt-flags start {
-    escalate: $escalate, fallback: $fallback
+    fallback: $fallback
     "role plan": ($role == "plan"), "role investigate": ($role == "investigate")
   }
   require-flags ({item: $item, role: $role} | merge (if $retry_of == null { {task-file: $task_file} } else { {} }))
   run-command {||
     let context = open-context {orca: $orca, gh: $gh, state: $state, policy: $policy, dry_run: $dry_run}
     let job = read-own-job $context $item
-    let place = read-repo $context $job.repo $job.login
-    if $place.policy.excluded {
-      stop 4 {refused: excluded, reason: $place.policy.reason} $"The policy excludes ($job.repo): ($place.policy.reason)."
-    }
+    let place = read-open-repo $context $job
     if $place.clone == null { error make {msg: $"Orca has no clone of ($job.repo)."} }
 
     # A follow-up has a Task of its own, which no comment on the item names.
@@ -664,13 +702,7 @@ def "main start" [
       usage: $NO_USAGE
       now: (date now)
     }
-    match $plan.exit {
-      0 => {}
-      3 => { stop 3 {refused: budget, cap: $plan.cap} $"The cap ($plan.cap) is spent." }
-      11 => { stop 11 {refused: $plan.reason} "The weekly limit holds new jobs." }
-      13 => { refuse-unbuilt $plan.part }
-      _ => { stop $plan.exit {refused: $plan.reason} $plan.reason }
-    }
+    require-plan $plan
 
     let stopped = if $retry_of == null { stop-workers $context $job } else { [] }
     if $plan.brief != null { save-text $context $plan.brief_file $plan.brief }
@@ -731,6 +763,39 @@ def "main start" [
     if not $is_up { stop 6 $shown $"The worker ($dispatch) is not ready: ($state_word)." }
     if $job.status != "in-progress" { change-item $context [set $"($item)" "--status" in-progress] | ignore }
     show $context $shown
+  }
+}
+
+# Sends a job's worker on with a message of the script's.
+def "main followup" [
+  --item: int
+  --to: string
+  --kind: string
+  --orca: path = "orca", --gh: path = "gh", --state: path, --policy: path, --dry-run
+] {
+  if $kind in $UNBUILT_FOLLOWUPS { refuse-unbuilt $"factory.nu followup --kind ($kind)" }
+  require-flags {item: $item, to: $to, kind: $kind}
+  if $kind not-in $FOLLOWUPS { misuse $"There is no kind ($kind)." }
+  run-command {||
+    let context = open-context {orca: $orca, gh: $gh, state: $state, policy: $policy, dry_run: $dry_run}
+    let job = read-own-job $context $item
+    let place = read-open-repo $context $job
+    let plan = followup-plan $job $place.policy $to $kind {
+      home: ("~" | path expand | slashed)
+      bodies: $"($context.state)/bodies"
+      pr: (if $kind == "checks" and $job.pr != null { read-pr $gh $job.pr.url $place.policy })
+    }
+    require-plan $plan
+
+    save-text $context $plan.body_file $plan.body
+    let mail = change-orca $context $plan.argv
+    if not $mail.ok { error make {msg: (orca-words $mail)} }
+
+    # Orca says how a finished worker was reached. One that never reported gets plain mail.
+    let fact = $plan.comment | update receipt ($mail.result.delivery? | default mail)
+    record-sent $context $item followup $fact
+    if $job.status != "in-progress" { change-item $context [set $"($item)" "--status" in-progress] | ignore }
+    show $context ($fact | select n kind to k receipt)
   }
 }
 
@@ -975,18 +1040,24 @@ def remove-worktrees [context: record, state: record]: nothing -> list<string> {
   } | compact
 }
 
-# Which of the worktrees the job made hold uncommitted work, or cannot be read.
-def uncommitted-work [state: record]: nothing -> list<string> {
-  $state.dispatches | where created == yes | uniq-by worktree | each {|dispatch|
+# What is left in the worktrees the job made, in words: `kept`, each worktree with the
+# branch it is on, and `uncommitted`, those that hold uncommitted work or cannot be read.
+def read-worktrees [state: record]: nothing -> record {
+  let worktrees = $state.dispatches | where created == yes | uniq-by worktree | each {|dispatch|
     let path = $dispatch.worktree | split row "::" | last | slashed
-    let status = run-ext git ["-C" $path status "--porcelain"]
-    let count = $status.stdout | lines | length
-    if $status.exit_code != 0 {
-      $"($path) could not be read."
-    } else if $count > 0 {
-      $"Uncommitted work is left in ($path): (if $count == 1 { '1 file' } else { $'($count) files' })."
+    let status = run-ext git ["-C" $path status "--porcelain" "--branch"]
+    if $status.exit_code != 0 { return {kept: null, uncommitted: $"($path) could not be read."} }
+    let lines = $status.stdout | lines
+    let count = ($lines | length) - 1
+    let branch = $lines | first | parse --regex '^## (?<name>\S+?)(\.\.\.\S+( \[.*\])?)?$' | get -o 0.name
+    {
+      kept: $"The worktree ($path) was left(if $branch != null { $', on the branch ($branch)' })."
+      uncommitted: (if $count > 0 {
+        $"Uncommitted work is left in ($path): (if $count == 1 { '1 file' } else { $'($count) files' })."
+      })
     }
-  } | compact
+  }
+  {kept: ($worktrees.kept? | compact), uncommitted: ($worktrees.uncommitted? | compact)}
 }
 
 # Why a job may be closed as abandoned, or null.
@@ -1049,23 +1120,22 @@ def "main close" [
       let unreleased = end-workers $context $job
       let has_reviewer = $job.dispatches | any {|dispatch| $dispatch.role == "review" and $dispatch.created == "yes" }
       let kept_branch = if $has_reviewer { delete-review-branch $context $job }
-      let uncommitted = uncommitted-work $job
+      let worktrees = read-worktrees $job
+      let uncommitted = $worktrees.uncommitted
       if not $job.closed and ($uncommitted | is-not-empty) {
         let text_file = $"($context.state)/bodies/($item)-uncommitted.md"
         save-text $context $text_file $"($uncommitted | str join "\n")\n"
         change-item $context [comment $"($item)" "--text-file" $text_file] | ignore
       }
       if not $job.closed { cancel-item $context $item $ground }
-      $unreleased ++ $uncommitted ++ ([$kept_branch] | compact)
+      let kept_pr = if $job.pr != null {
+        $"The pull request ($job.pr.url) and its branch ($job.pr.branch) were left as they are."
+      }
+      $unreleased ++ $uncommitted ++ $worktrees.kept ++ ([$kept_branch $kept_pr] | compact)
     }
     record-fact $context $item closed {how: (if $merged { "merged" } else { "abandoned" })}
     show $context {closed: true, notes: $notes}
   }
-}
-
-def --wrapped "main followup" [...arguments: string] {
-  let kind = $arguments | skip until {|argument| $argument == "--kind" } | get -o 1
-  refuse-unbuilt (["factory.nu followup" (if $kind != null { $"--kind ($kind)" })] | compact | str join " ")
 }
 
 def --wrapped "main note" [...arguments: string] { refuse-unbuilt "factory.nu note" }
