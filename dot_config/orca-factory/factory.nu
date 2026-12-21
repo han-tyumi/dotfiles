@@ -15,9 +15,9 @@
 #   4   the policy excludes the repo
 #   5   the item holds no job
 #   6   refused: a worker did not become ready or did not stop, a follow-up has no worker to
-#       reach or nothing left to say, a merge or a close lacks its ground, `gh` is signed in
-#       as another account than the job's, the owner was not shown a repo's open jobs, or the
-#       owner's added words have no open job to go to
+#       reach or nothing left to say, no missed line is left to ask about, a merge or a close
+#       lacks its ground, `gh` is signed in as another account than the job's, the owner was
+#       not shown a repo's open jobs, or the owner's added words have no open job to go to
 #   7   Orca started no worker
 #   8   the request is too long to hand on
 #   9   the task holds a line that only the script may write
@@ -33,9 +33,8 @@ const OWN_POLICY = path self policy.toml
 
 const NO_USAGE = {weekly: null, fable_weekly: null, series: []}
 const RAISABLE_CAPS = [dispatches reviews waits fix checks conflict consult]
-const FOLLOWUPS = [fix checks conflict owner rereview header nudge]
-const UNBUILT_FOLLOWUPS = [dod]
-const UNBUILT_ASKS = [epic dod consult stalled orphaned unanswered health]
+const FOLLOWUPS = [fix checks conflict dod owner rereview header nudge]
+const UNBUILT_ASKS = [epic consult stalled orphaned unanswered health]
 
 # How long Orca gets before it is asked again: whether a worker began its turn, and what a
 # reviewer sent with its report.
@@ -345,7 +344,8 @@ def send-handoff [context: record, bot: string, place: list<string>, subject: st
   show $context {sent: true, body_file: $body_file, message_id: $receipt.messageId}
 }
 
-# Hands a typed request to a new chat of the bot, or with --resend a saved one once more.
+# Hands a typed request or an issue to a new chat of the bot, or with --resend a saved one
+# once more.
 def "main job" [
   --repo: string
   --request-file: path
@@ -356,11 +356,14 @@ def "main job" [
   --adopt: string
   --orca: path = "orca", --gh: path = "gh", --state: path, --policy: path, --dry-run
 ] {
-  refuse-unbuilt-flags job {issue: ($issue != null), adopt: ($adopt != null)}
-  if $resend != null and [$repo $request_file $previous $beside] != [null null null null] {
-    misuse "--resend goes with none of --repo, --request-file, --previous and --beside."
+  refuse-unbuilt-flags job {adopt: ($adopt != null)}
+  if $resend != null and [$repo $request_file $previous $beside $issue] != [null null null null null] {
+    misuse "--resend goes with none of --repo, --request-file, --issue, --previous and --beside."
   }
-  if $resend == null { require-flags {repo: $repo, request-file: $request_file} }
+  if $issue != null and $request_file != null { misuse "--issue goes without --request-file." }
+  if $resend == null { require-flags ({repo: $repo} | merge (if $issue == null { {request-file: $request_file} } else { {} })) }
+  let place = issue-place $issue
+  if $issue != null and $place.repo? != ($repo | lowercase) { misuse $"This is no plain link to an issue in ($repo), like https://github.com/($repo)/issues/1." }
   let known_jobs = $beside | default "" | split row "," | str trim | compact --empty
   if ($known_jobs | any {|number| $number !~ '^\d+$' }) { misuse "--beside takes item numbers, comma-separated." }
   run-command {||
@@ -369,24 +372,24 @@ def "main job" [
       let body_file = $resend | path expand | slashed
       require-saved $context $body_file "The file to send again"
       let job = read-handoff $context job $body_file
-      if not ($job.request_file | path exists) { error make {msg: $"The request ($job.request_file) is gone."} }
+      if $job.request_file != null and not ($job.request_file | path exists) { error make {msg: $"The request ($job.request_file) is gone."} }
       require-listed-repo $context $job.repo
       let bot = (load-policy $context.policy).factory.bot
       return (send-handoff $context $bot ["--chat" new] $"Job: ($job.repo)" $body_file)
     }
 
-    let request = open --raw $request_file | into string
-    require-short $request
+    let request = if $issue == null { open --raw $request_file | into string }
+    if $request != null { require-short $request }
     require-listed-repo $context $repo
     let bot = (load-policy $context.policy).factory.bot
-    if not (is-new-job $request) { require-known-jobs $context $repo $bot ($known_jobs | into int) }
+    if $request != null and not (is-new-job $request) { require-known-jobs $context $repo $bot ($known_jobs | into int) }
     if $previous != null { require-previous-job $context $repo $previous }
 
     let name = $"($context.state)/handoffs/(file-stamp)"
     let body_file = $"($name).md"
-    save-text $context $"($name)-request.md" $request
+    if $request != null { save-text $context $"($name)-request.md" $request }
     save-text $context $body_file (handoff-body {
-      repo: $repo, request_file: $"($name)-request.md", previous: $previous
+      repo: $repo, issue: $place.url?, request_file: $"($name)-request.md", previous: $previous
     })
     send-handoff $context $bot ["--chat" new] $"Job: ($repo)" $body_file
   }
@@ -431,12 +434,37 @@ def read-handoff [context: record, command: string, file: path]: nothing -> reco
   let job = try { handoff-record (open --raw $file | into string) } catch {|problem|
     error make {msg: ($problem.msg | str replace "factory.nu admit" $"factory.nu ($command)")}
   }
+  if $job.request_file == null { return $job }
   let request_file = $job.request_file | path expand | slashed
   require-saved $context $request_file "The handoff's request file"
   $job | update request_file $request_file
 }
 
-# Says whether a handoff's job may run, and prints its request.
+# Whether an account wrote an issue. Nothing else of the issue is read.
+def is-by [context: record, issue: record, login: string]: nothing -> bool {
+  let view = gh-output $context.gh [issue view $"($issue.number)" "-R" $issue.repo "--json" author] | from json
+  $view.author.login? == $login
+}
+
+# Why an issue may not become a job, or null. The bot's open items are asked for only when the
+# account that runs the factory wrote the issue, and the issue's text is not read.
+def issue-refusal [context: record, issue: record, login: string, bot: string]: nothing -> any {
+  if not (is-by $context $issue $login) { return $"the issue is not by ($login)" }
+  let item = list-linking-items $context.orca $bot $issue.url | get -o 0
+  if $item != null { $"duplicate of item ($item)" }
+}
+
+# An issue's title, body and kind, and with `owner` for `counted` the comments its owner wrote.
+def read-issue [context: record, issue: record, login: string, policy: record, counted: string]: nothing -> record {
+  let arguments = if $counted == "owner" { request-read $issue.repo $issue.number $login true } else {
+    [issue view $"($issue.number)" "-R" $issue.repo "--json" "title,labels,body"]
+  }
+  let view = gh-output $context.gh $arguments | from json
+  $view | insert kind (job-kind $view.title ($view.labels | each { get name }) null $policy.auto_admit)
+}
+
+# Says whether a handoff's job may run, and prints its request. An issue is one only when the
+# account that runs the factory wrote it, and no open item links it.
 def "main admit" [
   --handoff: path
   --usage: path
@@ -446,22 +474,31 @@ def "main admit" [
   run-command {||
     let context = open-context {orca: $orca, gh: $gh, state: $state, policy: $policy, dry_run: $dry_run}
     let job = read-handoff $context admit $handoff
-    let rows = (read-repo $context $job.repo (github-login $context)).policy
-    if $rows.excluded { return (show $context {decision: refused, reason: $rows.reason}) }
+    let login = github-login $context
+    let rows = (read-repo $context $job.repo $login).policy
+    let refuse = {|reason| show $context {decision: refused, reason: $reason} }
+    if $rows.excluded { return (do $refuse $rows.reason) }
     let gate = usage-gate $NO_USAGE $rows (date now)
-    if $gate.weekly_hold {
-      return (show $context {decision: refused, reason: $"weekly limit at ($gate.weekly)%"})
+    if $gate.weekly_hold { return (do $refuse $"weekly limit at ($gate.weekly)%") }
+
+    let place = issue-place $job.source
+    let request = if $place == null {
+      {request: (open --raw $job.request_file | into string | first-characters 1500)}
+    } else {
+      let refusal = issue-refusal $context $place $login $rows.factory.bot
+      if $refusal != null { return (do $refuse $refusal) }
+      let issue = read-issue $context $place $login $rows $rows.request_comments
+      let counted = if $issue.comments? != null { cut-comments $issue.comments 1500 } else { {} }
+      $issue | select title body kind | update body { default "" | first-characters 1500 }
+      | merge (if $counted.comments_cut? == false { $counted | reject comments_cut } else { $counted })
     }
-    show $context {
-      decision: ok
-      repo: $job.repo
-      request: (open --raw $job.request_file | into string | first-characters 1500)
+    show $context ({decision: ok, repo: $job.repo} | merge $request | merge {
       roster: {plan: ($rows.roster.plan? | default plan), investigate: ($rows.roster.investigate? | default investigate)}
-    }
+    })
   }
 }
 
-# Makes the job's item from its handoff.
+# Makes the job's item from its handoff. An issue is refused as `admit` refuses it.
 def "main open" [
   --handoff: path
   --title: string
@@ -474,18 +511,28 @@ def "main open" [
   run-command {||
     let context = open-context {orca: $orca, gh: $gh, state: $state, policy: $policy, dry_run: $dry_run}
     let job = read-handoff $context open $handoff
+    let place = issue-place $job.source
+    if $place != null and $kind != null { misuse "--kind is for a typed request: an issue's title and labels give its kind." }
     let login = github-login $context
+    let rows = if $place != null { (read-repo $context $job.repo $login).policy }
+    let refusal = if $place != null { issue-refusal $context $place $login $rows.factory.bot }
+    if $refusal != null { return (show $context {decision: refused, reason: $refusal}) }
+    let issue = if $place != null { read-issue $context $place $login $rows none }
+    let job_kind = $issue.kind? | default (job-kind "" [] $kind [])
+    let row = if $issue != null { upkeep-row $job_kind ($issue.body | default "") $rows }
+
+    # The item names the issue and holds none of its text.
+    let source = if $place != null { ["--link" $place.url] } else { ["--description-file" $job.request_file] }
     let added = change-item $context [
-      add "--title" $title "--done-means-file" $done_means_file "--status" planned
-      "--description-file" $job.request_file
+      add "--title" $title "--done-means-file" $done_means_file "--status" planned ...$source
     ]
     let item = if $dry_run { 0 } else {
       $added | require-fields "item add" [item] | get item | require-fields "an item" [number] | get number
     }
     try {
-      record-fact $context $item job {
-        repo: $job.repo, issue: none, login: $login, previous: $job.previous, kind: (job-kind "" [] $kind)
-      }
+      record-fact $context $item job ({
+        repo: $job.repo, issue: ($place.url? | default none), login: $login, previous: $job.previous, kind: $job_kind
+      } | merge (if $row != null { {row: $row} } else { {} }))
     } catch {|problem|
       let cancel = change-orca $context [
         bot item cancel $"($item)" "--reason" "The job could not be recorded." "--json"
@@ -887,7 +934,6 @@ def "main followup" [
   --kind: string
   --orca: path = "orca", --gh: path = "gh", --state: path, --policy: path, --dry-run
 ] {
-  if $kind in $UNBUILT_FOLLOWUPS { refuse-unbuilt $"factory.nu followup --kind ($kind)" }
   require-flags {item: $item, to: $to, kind: $kind}
   if $kind not-in $FOLLOWUPS { misuse $"There is no kind ($kind)." }
   run-command {||
@@ -897,7 +943,7 @@ def "main followup" [
     let plan = followup-plan $job $place.policy $to $kind {
       home: ("~" | path expand | slashed)
       bodies: $"($context.state)/bodies"
-      pr: (if $kind == "checks" and $job.pr != null { read-pr $gh $job.pr.url $place.policy })
+      pr: (if $kind in [checks dod] and $job.pr != null { read-pr $gh $job.pr.url $place.policy })
       notes: (if $kind == "owner" { read-notes $job.undelivered_notes })
     }
     require-plan $plan
@@ -1035,7 +1081,7 @@ def "main wait" [
 }
 
 # The question and the options of a standard ask, the recommended option first. `details` is
-# {bot, cap, files, next, sha}: what only some questions name.
+# {bot, cap, files, next, sha, lines}: what only some questions name.
 def ask-form [state: record, code: string, details: record]: nothing -> record {
   let item = $state.item
   let pr = $"PR #($state.pr.number?)"
@@ -1053,6 +1099,10 @@ def ask-form [state: record, code: string, details: record]: nothing -> record {
     "changes" => {question: $"($pr) still has review findings after the fix rounds.", options: ["I will look" Stop]}
     "checks" => {question: $"CI still fails on ($pr).", options: ["I will look" Stop]}
     "conflict" => {question: $"($pr) keeps conflicting with ($state.pr.base?).", options: ["I will look" Stop]}
+    "dod" => {
+      question: (waiver-question $state.pr.number $details.sha $details.lines)
+      options: ["I will look" "Land anyway" Stop]
+    }
     "scope" => {
       question: $"($pr) touches ($details.files) files for a small job. Review it anyway?"
       options: ["Review it" Stop]
@@ -1135,28 +1185,38 @@ def "main ask" [
     let context = open-context {orca: $orca, gh: $gh, state: $state, policy: $policy, dry_run: $dry_run}
     let job = read-own-item $context $item
     if $job.closed { misuse $"Item ($item) is closed." }
-    if $job.pr == null and $code in [merge-refused block changes checks conflict scope] {
+    if $job.pr == null and $code in [merge-refused block changes checks conflict dod scope] {
       misuse $"The ask ($code) needs a recorded pull request."
     }
     let report = $job.reports | last
     if $report == null and $code == "blocked" { misuse "The ask blocked needs a report." }
 
-    # Only the scope question needs the live pull request. Every other ask goes out without
-    # it when GitHub cannot be read.
-    let pr = try {
-      if $job.pr != null { read-pr $gh $job.pr.url (read-repo $context $job.repo $job.login).policy }
+    # Only two questions need the live pull request. Every other ask goes out without it when
+    # GitHub cannot be read.
+    let live = try {
+      if $job.pr != null {
+        let rows = (read-repo $context $job.repo $job.login).policy
+        {policy: $rows, pr: (read-pr $gh $job.pr.url $rows)}
+      }
     } catch {|problem|
-      if $code == "scope" { error make {msg: $problem.msg} }
+      if $code in [dod scope] { error make {msg: $problem.msg} }
+    }
+    let pr = $live.pr?
+    let missed = if $code == "dod" { lines-to-waive $job $pr $live.policy } else { [] }
+    if $code == "dod" and $missed == [] {
+      let words = $"No missed line is left to ask about: ($job.pr.url) is closed, moved after its review or meets its definition of done."
+      stop 6 {refused: $words} $words
     }
     let next = if $code == "blocked" {
       next-line $report.path | default "see its report." | shortened 80
     }
     let fields = match $code {
       "budget" => {cap: $cap}
+      "dod" => {sha: $pr.head, line: ($missed | str join ",")}
       "blocked" | "changes" => {fail: (fail-type $job $code $report.role)}
       _ => ({})
     }
-    let details = {bot: (load-policy $context.policy).factory.bot, cap: $cap, files: $pr.changed_files?, next: $next}
+    let details = {bot: (load-policy $context.policy).factory.bot, cap: $cap, files: $pr.changed_files?, next: $next, sha: $pr.head?, lines: $missed}
     let doubts = if $code == "script-error" { doubted-records $job } else { [] }
     raise-ask $context $job (ask-form $job $code $details | merge {
       code: $code
@@ -1226,11 +1286,18 @@ def "main land" [
       "merge" => { show $context (merge-pr $context $job $rows $pr $landing.sha) }
       "raise" => {
         let waived = dod-check $job $pr $rows | get line
+        let unchanged = unchanged-report $job $landing.sha
+        let unchanged_file = report-file $job $unchanged
         raise-ask $context $job (ask-form $job merge {sha: $landing.sha} | merge {
           code: merge
           fields: {sha: $landing.sha}
           pr: $pr
-          before: (if ($waived | is-not-empty) { $"Definition of done waived: ($waived | str join ', ')." })
+          before: ([
+            (if ($waived | is-not-empty) { $"Definition of done waived: ($waived | str join ', ')." })
+            (if $unchanged != null {
+              $"The worker changed nothing for your last note.(if $unchanged_file != null { $' Its report: ($unchanged_file)' })"
+            })
+          ] | compact | str join "\n\n")
           after: (crew-block $job $rows | str join "\n")
           report: ($job.verdicts | where sha == $landing.sha | last)
         })

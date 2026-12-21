@@ -36,6 +36,9 @@ const REPO_ONLY_KEYS = [check_command changelog title_pattern lens_extra]
 # The owner's answers that refuse a merge the owner agreed to before.
 const REFUSALS = ["Do not merge" "Leave it open" "Stop" "Cancel"]
 
+# The options with which the owner lets a job go on.
+const GO_AHEADS = [Merge Resume Retry "Try again" "Allow one more round" "Review it" "Land anyway"]
+
 # Caps that no policy key sets.
 const FIXED_CAPS = {fix: 1, checks: 2, conflict: 2, escalation: 1, dod: 2, header: 1, nudge: 1}
 
@@ -314,16 +317,34 @@ export def fail-type [state: record, kind: string, to: string]: nothing -> strin
 }
 
 # A job's kind from an issue's title and label names, or from the flag of a typed
-# request (null when none was given).
-export def job-kind [title: string, labels: list<string>, flag: any]: nothing -> string {
+# request (null when none was given). A title gives an upkeep kind only when it is one of
+# `admitted`, the repo's `auto_admit`: such a job is not classified.
+export def job-kind [title: string, labels: list<string>, flag: any, admitted: list<string>]: nothing -> string {
   let marked = $title | parse --regex '^\[factory:(?<kind>[a-z-]+)\] ' | get -o 0.kind
-  if $marked in $UPKEEP_KINDS {
+  if $marked in $UPKEEP_KINDS and $marked in $admitted {
     $marked
   } else if "bug" in $labels {
     "bug"
   } else {
     $flag | default "change"
   }
+}
+
+# The first implement row of an upkeep job, which its kind sets, or null for any other kind. A
+# pins issue says by a line of its body that it raises a major version.
+export def upkeep-row [kind: string, body: string, policy: record]: nothing -> any {
+  if $kind not-in $UPKEEP_KINDS { return null }
+  if $kind == "pins" and "Major: yes" in ($body | lines) { return "routine" }
+  $policy.kinds | get $kind | get row
+}
+
+# The issue a link names, as {url, repo, number} with the repo in lower case, or null when it
+# is no plain link to an issue on GitHub.
+export def issue-place [link: any]: nothing -> any {
+  let place = $link | default "" | parse --regex '\Ahttps://github\.com/(?<repo>[\w.-]+/[\w.-]+)/issues/(?<number>[1-9]\d*)/?\z' | get -o 0
+  if $place == null { return null }
+  let repo = $place.repo | lowercase
+  {url: $"https://github.com/($repo)/issues/($place.number)", repo: $repo, number: ($place.number | into int)}
 }
 
 # Tells whether a path matches a glob: `**/` is any number of folders, `**` any text and
@@ -993,6 +1014,16 @@ def missed-lines [state: record, pr: record, policy: record]: nothing -> list<an
   dod-check $state $pr $policy | where line not-in $waived
 }
 
+# The lines that an ask offers the owner to waive: every one that `dod-check` finds, those
+# waived before too, since only the newest waiver counts. There is none to offer unless the
+# newest review passed the live head of an open pull request and a line is still missed.
+export def lines-to-waive [state: record, pr: record, policy: record]: nothing -> list<string> {
+  let verdict = newest-verdict $state
+  let is_passed = $verdict.verdict? == "pass" and $verdict.sha == $pr.head and $pr.state == "OPEN"
+  if not $is_passed or (missed-lines $state $pr $policy | is-empty) { return [] }
+  dod-check $state $pr $policy | get line
+}
+
 def roster-name [policy: record, key: string]: nothing -> string {
   $policy.roster | get -o $key | default $key
 }
@@ -1123,7 +1154,7 @@ export def is-answered-job [state: record]: nothing -> bool {
 }
 
 # What the owner's answer to the newest ask calls for, or null when the job goes on from
-# where it stands.
+# where it stands. Words that are no option of an ask are given to the lead, never dropped.
 def answer-action [state: record, pr: any]: nothing -> any {
   let ask = $state.asks | last
   let label = $ask.answer.text
@@ -1143,12 +1174,7 @@ def answer-action [state: record, pr: any]: nothing -> any {
       let hint = if $newest.followup != null { followup-hint $state $pr $newest.followup }
       start-action $state $newest.role --row $newest.row --hint $hint
     }
-    _ => (match $ask.code {
-      null => $answered
-      "with-you" | "consult" | "blocked" => ($answered | insert code $ask.code)
-      "merge" => null
-      _ => (ask-action $ask.code $ask.cap)
-    })
+    _ => ($answered | merge (if $ask.code != null { {code: $ask.code} } else { {} }))
   }
 }
 
@@ -1362,6 +1388,16 @@ export def merge-question [number: int, sha: string]: nothing -> string {
   $"Merge PR #($number) at ($sha | str substring 0..6)?"
 }
 
+# The implementer's report on the owner's last words when it left the pull request at `sha`,
+# where a merge ask had been raised before those words were sent, or null.
+export def unchanged-report [state: record, sha: string]: nothing -> any {
+  let sent = $state.followups | where kind == "owner" and to == "implement" | last
+  let asked_before = $state.asks | any {|ask| $ask.code == "merge" and $ask.sha == $sha and $ask.order < ($sent.order? | default (-1)) }
+  if not $asked_before { return null }
+  let report = $state.reports | where role == "implement" and order > $sent.order | last
+  if $report.outcome? == "done" and $report.head? == $sha { $report }
+}
+
 # What `land` may do with a job's pull request: `refuse` (with a `reason`), `merge`,
 # `raise` (the merge ask), `asked` or `declined`, with the reviewed `sha`.
 #
@@ -1369,10 +1405,14 @@ export def merge-question [number: int, sha: string]: nothing -> string {
 # file is the one chezmoi would write.
 #
 # A refusal by the owner holds until a merge ask at this head is raised after it. Nothing
-# merges while another ask is open, or on a `Merge` that a newer start, follow-up or note
-# has left behind, or while a record is disputed or words of the owner wait for a worker. An ask is a merge ask only when its
-# question is the one that names the pull request and the head. Without an ask, Orca must
-# hold `Risk: none` from the newest implementer and the newest reviewer.
+# merges while another ask is open, while a record is disputed or words of the owner wait for
+# a worker, or on a `Merge` that a newer start, follow-up, note or ask about a missed line has
+# left behind. An ask is a merge ask only when its question is the one that names the pull
+# request and the head.
+#
+# Without a `Merge`, Orca must hold `Risk: none` from the newest implementer and the newest
+# reviewer, and neither the newest ask nor the one at this head may have been answered in the
+# owner's own words.
 export def land-decision [state: record, pr: record, context: record]: nothing -> record {
   let verdict = newest-verdict $state
   let sha = $verdict.sha?
@@ -1407,6 +1447,7 @@ export def land-decision [state: record, pr: record, context: record]: nothing -
   let asked_at = $ask.order? | default (-1)
   if ($state.refusals | any {|refusal| $refusal.order > $asked_at }) { return {decision: declined, sha: $sha} }
 
+  let last_asked = $state.asks | where code != null | last
   let is_other_ask_open = $state.question != null and $state.question != $ask.id?
   let risks = [implement review] | each {|role|
     let worker = $state.dispatches | where role == $role | last
@@ -1420,11 +1461,13 @@ export def land-decision [state: record, pr: record, context: record]: nothing -
     and ($risks | all {|risk| $risk == "none" })
     and ($state.undelivered_notes | is-empty)
     and $context.verified
+    and $ask.answer?.text? in [null Merge]
+    and $last_asked.answer?.text? in [null ...$GO_AHEADS]
   ) {
     return {decision: merge, sha: $sha}
   }
 
-  let sent_since = $state.dispatches ++ $state.followups ++ $state.notes
+  let sent_since = $state.dispatches ++ $state.followups ++ $state.notes ++ ($state.asks | where code == "dod")
     | where {|comment| $comment.order > ($ask.answer?.order? | default $asked_at) }
   let is_outdated = $sent_since ++ $state.undelivered_notes | is-not-empty
   let decision = if $ask == null or $is_other_ask_open {
@@ -1451,6 +1494,19 @@ export def request-read [repo: string, number: int, login: string, labels: bool]
   ]
 }
 
+# Texts in their order, without the oldest ones that would make them longer than `limit`
+# characters in all, as {comments, comments_cut}.
+export def cut-comments [bodies: list<string>, limit: int]: nothing -> record {
+  mut kept = []
+  mut length = 0
+  for body in ($bodies | reverse) {
+    $length += $body | split chars | length
+    if $length > $limit { break }
+    $kept = $kept | prepend $body
+  }
+  {comments: $kept, comments_cut: (($kept | length) < ($bodies | length))}
+}
+
 # The header of a worker's brief, which only the script writes.
 #
 # `fields` is {role, item, k, row, kind, repo, default_branch, login, home, policy,
@@ -1460,7 +1516,7 @@ export def brief-header [fields: record]: nothing -> string {
   let policy = $fields.policy
   let skill = $"($fields.home)/.claude/skills/factory-worker"
   let authority = if $fields.role == "implement" {
-    $"your owner authorizes pushing the branch you create for this job to origin, opening one draft pull request in `($fields.repo)`, and updating that pull request \(its commits, title and description\). Nothing else leaves this machine."
+    $"your owner authorizes pushing the branch this worktree is on to origin, opening one draft pull request in `($fields.repo)`, and updating that pull request \(its commits, title and description\). Nothing else leaves this machine."
   } else {
     "read-only. You push nothing and post nothing."
   }
@@ -1540,8 +1596,8 @@ export def header-text [reason: string, lenses: list<string>, place: record]: no
 # `cap` or `reason`.
 #
 # `policy` is what `policy-for` returns. `facts` is {home, bodies, pr, notes}: `bodies` is the
-# folder for body files, `pr` what `read-pr` returns, needed only by the kind `checks`, and
-# `notes` the text of each undelivered note, needed only by the kind `owner`.
+# folder for body files, `pr` what `read-pr` returns, needed only by the kinds `checks` and
+# `dod`, and `notes` the text of each undelivered note, needed only by the kind `owner`.
 export def followup-plan [state: record, policy: record, to: string, kind: string, facts: record]: nothing -> record {
   let own_role = match $kind {
     "fix" | "checks" | "conflict" => "implement"
@@ -1578,6 +1634,14 @@ export def followup-plan [state: record, policy: record, to: string, kind: strin
   let failed_checks = $facts.pr?.failed_checks? | default []
   if $kind == "checks" and $failed_checks == [] { return {exit: 6, reason: $"No check fails on ($state.pr.url) now."} }
   if $kind == "owner" and $facts.notes == [] { return {exit: 6, reason: "No words of the owner wait for a worker."} }
+  let missed = if $kind == "dod" { missed-lines $state $facts.pr $policy | get -o 0 }
+  if $kind == "dod" and $missed.to? != $to {
+    return {exit: 6, reason: (if $missed == null {
+      $"($state.pr.url) misses no line of its definition of done now."
+    } else {
+      $"The line ($missed.line) of the definition of done is for the role ($missed.to)."
+    })}
+  }
 
   let n = ($state.followups | length) + 1
   let is_rereview = $kind == "rereview"
@@ -1585,6 +1649,12 @@ export def followup-plan [state: record, policy: record, to: string, kind: strin
   let text = match $kind {
     "fix" => $"Findings: `($verdict.path)`. PR: `($state.pr.url)`. Fix every `must`, and a `should` where it is cheap; push, and report with the new head."
     "checks" => $"These checks failed on `($state.pr.url)`: `($failed_checks | str join ', ' | str replace --all --regex '\s+' ' ')`. Change only what makes them fail, push, and report with the new head. If a check's log cannot be read, or its cause is not in the repo, change nothing and report `Outcome: blocked`, with the reason in `Next`."
+    "dod" => (match $missed.line {
+      "changelog" => $"This change needs an entry in `($policy.changelog)`. Add it, push, and report with the new head."
+      "title" => $"The pull request title must match `($policy.title_pattern)`. Change it with `gh pr edit`, and report."
+      "ran" => $"PR: `($state.pr.url)`. Run the check command at the head, and report again with `Ran:`."
+      "must" => $"PR: `($state.pr.url)`. Your `pass` carries a `must`. Review the head again and report."
+    })
     "conflict" => $"`($state.pr.url)` conflicts with `($state.pr.base)`. Merge `origin/($state.pr.base)` into your branch, resolve, push, and report with the new head. Do not rebase."
     "owner" => ([
       $"Your owner added:\n($facts.notes | str trim | str join "\n\n")"
@@ -1621,6 +1691,12 @@ export def followup-plan [state: record, policy: record, to: string, kind: strin
   # does Orca move the item's link to it.
   let is_plain_mail = $kind == "nudge" and $worker.link_state in $LIVE_LINK_STATES
   let body_file = $"($facts.bodies)/($state.item)-f($n).md"
+
+  # A review of a missed line still owes all that its brief asked for.
+  let brief = $state.review_brief
+  let asked_for = if $is_rereview { {lenses: none, dropped: none, need_ran: no} } else if $kind == "dod" and $to == "review" {
+    {lenses: ($brief.lenses? | default none), dropped: ($brief.dropped? | default none), need_ran: ($brief.need_ran? | default no)}
+  } else { {} }
   {
     exit: 0
     argv: [
@@ -1631,7 +1707,7 @@ export def followup-plan [state: record, policy: record, to: string, kind: strin
     body: $"($header)\n---\n($text)\n"
     body_file: $body_file
     comment: ({n: $n, kind: $kind, to: $to, k: $worker.k, receipt: null, fail: (fail-type $state $kind $to)}
-      | merge (if $is_rereview { {lenses: none, dropped: none, need_ran: no} } else { {} }))
+      | merge $asked_for)
   }
 }
 
@@ -1794,38 +1870,40 @@ export def forward-body [item: int, words: string]: nothing -> string {
   $"FACTORY-FOLLOWUP v1 item ($item): not a new job. Words my owner added.\n\n($words)"
 }
 
-# The body of a job's opening mail. `fields` is {repo, request_file, previous}, where
-# `previous` is the item of the finished job that this one follows up, or null.
+# The body of a job's opening mail. `fields` is {repo, issue, request_file, previous}: the
+# link of the issue that asks for the job, or else the file of the owner's request, and the
+# item of the finished job that this one follows up, or null.
 export def handoff-body [fields: record]: nothing -> string {
-  for input in [issue adopt] {
-    if ($fields | get -o $input) != null { error make {msg: $"Not built yet: factory.nu job --($input)."} }
-  }
+  if $fields.adopt? != null { error make {msg: "Not built yet: factory.nu job --adopt."} }
   [
     "FACTORY-JOB v1"
     $"Repo: ($fields.repo)"
-    $"Source: ($OWNER_REQUEST)"
-    $"Request-file: ($fields.request_file)"
+    $"Source: ($fields.issue? | default $OWNER_REQUEST)"
+    (if $fields.issue? == null { $"Request-file: ($fields.request_file)" })
     (if $fields.previous? != null { $"Previous: item ($fields.previous)" })
     "Do not hand this off again. Reply only if this job will not run.\n"
   ] | compact | str join "\n"
 }
 
-# Reads a body `handoff-body` wrote, as {repo, source, request_file, previous}.
+# Reads a body `handoff-body` wrote, as {repo, source, request_file, previous}. `source` is
+# the link of an issue of the repo, with a null `request_file`, or `owner request`.
 export def handoff-record [body: string]: nothing -> record {
   let lines = $body | str trim | lines
   if ($lines | get -o 0) != "FACTORY-JOB v1" { error make {msg: "The body does not begin with FACTORY-JOB v1."} }
   let source = header-value $lines "Source"
-  if (header-value $lines "Adopt") != null or $source != $OWNER_REQUEST {
-    error make {msg: "Not built yet: factory.nu admit --handoff."}
-  }
+  if (header-value $lines "Adopt") != null { error make {msg: "Not built yet: factory.nu admit --handoff."} }
   let repo = header-value $lines "Repo"
-  let request_file = header-value $lines "Request-file"
-  if $repo == null or $request_file == null { error make {msg: "The body names no repo or no request file."} }
+  let issue = issue-place $source
+  let request_file = if $source == $OWNER_REQUEST { header-value $lines "Request-file" }
+  if $repo == null or ($issue == null and $request_file == null) {
+    error make {msg: "The body names no repo, or neither an issue nor a request file."}
+  }
+  if $issue != null and $issue.repo != ($repo | lowercase) { error make {msg: "The body names an issue of another repo."} }
   let previous = header-value $lines "Previous"
   let previous_item = if $previous != null { $previous | parse --regex '^item (?<number>\d+)$' | get -o 0.number }
   if $previous != null and $previous_item == null { error make {msg: "The body names no item as the previous one."} }
   {
-    repo: ($repo | lowercase), source: $source, request_file: $request_file
+    repo: ($repo | lowercase), source: ($issue.url? | default $source), request_file: $request_file
     previous: (if $previous_item != null { $previous_item | into int })
   }
 }
@@ -2012,6 +2090,11 @@ export def list-job-items [orca: string, bot: string]: nothing -> list<any> {
 
 export def item-numbers [result: any]: nothing -> list<int> {
   $result | require-fields "item list" [items] | get items | require-each-fields "a listed item" [number] | each { get number }
+}
+
+# The bot's open items that link an address.
+export def list-linking-items [orca: string, bot: string, url: string]: nothing -> list<int> {
+  item-numbers (orca-json $orca [bot item list "--bot" $bot "--link" $url])
 }
 
 # The ids of a bot's chats that can take mail.
