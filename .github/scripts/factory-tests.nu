@@ -71,6 +71,7 @@ def complete-comment [text: string]: nothing -> string {
     "dispatch" => {
       model: sonnet, effort: high, dispatch: $"ctx_($k)", task: $"task_($k)", worktree: $"id:tree-($k)"
       created: yes, state: ready, lenses: none, dropped: none, need_ran: no, fallback: none, stopped: none
+      retry_of: none
     }
     "report" => ({
       f: 0, outcome: done, class: ok, risk: none, assumptions: (if $given.role? == "implement" { 1 } else { 0 })
@@ -740,9 +741,18 @@ def state-cases []: nothing -> list<any> {
       assert equal (build-state [$JOB ...$steps]).caps.consult.used 0
     }}
     {name: "parse-state: the caps escalation and dod", run: {||
-      let state = build-state [...$PASSED "escalation k=3 fail=model" "followup n=1 kind=dod to=implement k=1"]
+      let state = build-state [...$PASSED "escalation k=3 fail=model" "dispatch k=3 role=implement row=complex" "followup n=1 kind=dod to=implement k=1"]
       assert equal $state.caps.escalation.used 1
       assert equal $state.caps.dod.used 1
+    }}
+    {name: "parse-state: an escalation whose dispatch was not recorded is not spent", run: {||
+      let unrecorded = [$JOB "dispatch k=1 role=implement row=standard" "escalation k=2 fail=none"]
+      let next_starts = [
+        [] [{ask: script-error} "dispatch k=2 role=implement row=standard"] ["escalation k=2 fail=none" "dispatch k=2 role=implement row=complex"]
+      ]
+      let states = $next_starts | each {|steps| build-state [...$unrecorded ...$steps] }
+      assert equal $states.caps.escalation.used [0 0 1]
+      assert equal $states.escalated [false false true]
     }}
     {name: "parse-state: header and nudge are counted for the newest dispatch", run: {||
       let state = build-state [
@@ -815,10 +825,23 @@ def state-cases []: nothing -> list<any> {
       let undelivered = {|steps| (build-state [$JOB "dispatch k=1 role=implement row=standard" "note n=1 path=a.md" ...$steps]).undelivered_notes | length }
       assert equal (do $undelivered []) 1
       assert equal (do $undelivered ["dispatch k=2 role=review row=deep"]) 1
-      assert equal (do $undelivered ["dispatch k=2 role=implement row=complex task=task_1"]) 1
       assert equal (do $undelivered ["dispatch k=2 role=implement row=standard"]) 0
       assert equal (do $undelivered ["followup n=1 kind=owner to=implement k=1"]) 0
       assert equal (do $undelivered ["followup n=1 kind=fix to=implement k=1"]) 1
+    }}
+    {name: "parse-state: a retry delivers no note, also one of a follow-up's task", run: {||
+      let noted = [$JOB "dispatch k=1 role=implement row=standard" "note n=1 path=a.md"]
+      for task in [task_1 task_8] {
+        let retried = [...$noted $"dispatch k=2 role=implement row=complex task=($task) retry_of=ctx_1"]
+        assert equal (build-state $retried).undelivered_notes.path [a.md]
+        assert equal (build-state [...$retried "dispatch k=3 role=implement row=complex"]).undelivered_notes []
+      }
+    }}
+    {name: "parse-state: a dispatch without retry_of reads as none", run: {||
+      let bare = {actor: bot, chat: $JOB_CHAT, text: "FACTORY dispatch k=1 role=implement row=standard dispatch=ctx_1 task=task_1"}
+      let state = build-state [$JOB "note n=1 path=a.md" $bare]
+      assert equal $state.dispatches.retry_of [none]
+      assert equal $state.undelivered_notes []
     }}
     {name: "parse-state: an ask and its code are paired by order", run: {||
       let state = build-state [$JOB {ask: merge, fields: $"sha=($SHA)"} {answer: "Not yet"} {ask: null}]
@@ -1247,13 +1270,13 @@ def combined-cases []: nothing -> list<any> {
 
 const FACTS = {
   repo_id: repo-1, default_branch: main, login: octo-dev, home: "C:/Users/dev", briefs: "C:/state/briefs"
-  pr: null, task: "Mend the parser.\n", request: "Please mend it.\n", notes: [], done_means: null
+  pr: null, task: "Mend the parser.\n", request: "Please mend it.\n", notes: [], done_means: null, retried_task: null
   usage: {weekly: null, fable_weekly: null, series: []}
 }
 
 def plan-of [steps: list<any>, flags: record, options: record = {}]: nothing -> record {
   let row = $options.row? | default {}
-  let state = build-state $steps --row $row
+  let state = build-state $steps --row $row --states ($options.states? | default {})
   let facts = $FACTS | merge {now: $START, pr: (if $state.pr != null { build-pr ($options.pr? | default {}) })}
     | merge ($options.facts? | default {})
   start-plan $state (repo-policy $row) $flags $facts
@@ -1284,7 +1307,13 @@ def start-cases []: nothing -> list<any> {
     ["a review without a pull request" $IMPLEMENTING {role: review} {} {exit: 2, reason: "A review needs a recorded pull request."}]
     ["an unknown role" [$JOB] {role: paint, row: standard} {} {exit: 2, reason: "There is no role paint."}]
     ["--escalate" $IMPLEMENTED {role: implement, escalate: true} {} {exit: 13, part: "factory.nu start --escalate"}]
-    ["--retry-of" $IMPLEMENTED {role: implement, retry_of: ctx_1} {} {exit: 13, part: "factory.nu start --retry-of"}]
+    ["a retry of an older worker" $REVIEWED {role: implement, retry_of: ctx_1} {} {exit: 2, reason: "ctx_1 is not the job's newest worker in the role implement."}]
+    ["a retry in another role" $REVIEWED {role: implement, retry_of: ctx_2} {} {exit: 2}]
+    ["a retry of a job without a worker" [$JOB] {role: implement, retry_of: ctx_1} {} {exit: 2}]
+    ["a retry with a done-means" $IMPLEMENTING {role: implement, retry_of: ctx_1} {facts: {done_means: "It works."}} {exit: 2}]
+    ["a retry of a live worker" $IMPLEMENTING {role: implement, retry_of: ctx_1} {states: {ctx_1: working}} {exit: 2}]
+    ["a retry when the dispatches are spent" [$JOB ...$spent] {role: implement, retry_of: ctx_6} {} {exit: 3, cap: dispatches}]
+    ["a retry after an escalation" [...$IMPLEMENTING ...$ESCALATED] {role: implement, retry_of: ctx_2} {} {exit: 3, cap: escalation}]
     ["--fallback" $IMPLEMENTED {role: review, fallback: true} {} {exit: 13, part: "factory.nu start --fallback"}]
     ["the role plan" [$JOB] {role: plan, row: job} {} {exit: 13, part: "factory.nu start --role plan"}]
     ["the role investigate" [$JOB] {role: investigate, row: any} {} {exit: 13, part: "factory.nu start --role investigate"}]
@@ -1309,6 +1338,28 @@ def start-cases []: nothing -> list<any> {
       let plan = plan-of $FAULTED {role: implement, row: complex}
       assert equal ($plan.argv | skip 2 | first 4) ["--worktree" "id:tree-1" "--item" "12"]
       assert equal $plan.k 3
+    }}
+    {name: "start-plan: a retry runs the Task again and has no brief", run: {||
+      let plan = plan-of $IMPLEMENTING {role: implement, retry_of: ctx_1} {facts: {task: null, retried_task: task_1}}
+      assert equal $plan.argv [
+        orchestration worker-start "--task" task_1 "--retry-of" ctx_1 "--item" "12"
+        "--agent" claude "--model" opus "--effort" high "--keep-open" "--json" "--full"
+      ]
+      assert-holds $plan {
+        exit: 0, k: 2, row: complex, escalation: {k: 2, fail: none}, brief: null, brief_file: null
+      }
+    }}
+    {name: "start-plan: a retry with no row above keeps the row", run: {||
+      let steps = [$JOB "dispatch k=1 role=implement row=complex"]
+      let plan = plan-of $steps {role: implement, retry_of: ctx_1} {facts: {retried_task: task_1}}
+      assert-holds $plan {exit: 0, row: complex, escalation: {k: 2, fail: none}}
+    }}
+    {name: "start-plan: a retry on a Fable row reads the gate", run: {||
+      let steps = [...$IMPLEMENTED "dispatch k=2 role=review row=risk"]
+      let flags = {role: review, retry_of: ctx_2}
+      assert-holds (plan-of $steps $flags {facts: {retried_task: task_2}}) {row: risk, model: opus, fallback: gate}
+      let open = plan-of $steps $flags {facts: {retried_task: task_2, usage: $open_gate}}
+      assert-holds $open {row: risk, model: fable, fallback: none}
     }}
     {name: "start-plan: a first review", run: {||
       let plan = plan-of $IMPLEMENTED {role: review}
@@ -1863,6 +1914,13 @@ def adapter-cases []: nothing -> list<any> {
       assert-holds $links.0 {kind: dispatch, ref: ctx_9a987235f139, latest: ctx_8c9a40539a86, state: completed}
       assert-holds $links.2 {ref: ctx_f67bd40e6fd6, latest: null, state: failed}
     }}
+    {name: "item-record: a settled link holds what its worker sent, also after it moved", run: {||
+      for name in ["item-show.links.json" "item-show.reassigned.json"] {
+        let links = (item-record [(fixture $name | get result)]).links
+        assert ($links | any {|link| $link.latest != null })
+        assert ($links | all {|link| $link.report | is-not-empty })
+      }
+    }}
     {name: "item-record: a missing field or an unknown status", run: {||
       let page = do $merge_item
       assert-changed links {|| item-record [($page | reject item.links)] }
@@ -2227,7 +2285,6 @@ def refusal-cases []: nothing -> list<any> {
     [[admit "--handoff" "<dir>/previous.md"] "admit --handoff"]
     [[open "--handoff" "<dir>/issue.md" "--title" t "--done-means-file" "<dir>/task.md"] "open --handoff"]
     [[start "--item" "12" "--role" implement "--task-file" "<dir>/task.md" "--escalate"] "start --escalate"]
-    [[start "--item" "12" "--role" implement "--retry-of" ctx_1] "start --retry-of"]
     [[start "--item" "12" "--role" review "--task-file" "<dir>/task.md" "--fallback"] "start --fallback"]
     [[start "--item" "12" "--role" plan "--row" job "--task-file" "<dir>/task.md"] "start --role plan"]
     [[start "--item" "12" "--role" investigate "--row" any "--task-file" "<dir>/task.md"] "start --role investigate"]
@@ -2614,6 +2671,18 @@ def job-report [role: string, changes: record = {}, place: any = null]: nothing 
   build-report $role $changes | str replace "Item: 12  Start: 3" ($place | default $own_place)
 }
 
+# A job whose stopped implementer was retried, and its links once the retry has reported.
+const RETRIED = [
+  ...$IMPLEMENTING "escalation k=2 fail=none" "dispatch k=2 role=implement row=complex model=opus task=task_1 retry_of=ctx_1"
+]
+
+def retried-links []: nothing -> list<any> {
+  [
+    {kind: dispatch, ref: ctx_1, latest: null, state: stopped}
+    {kind: dispatch, ref: ctx_2, latest: null, state: completed, report: (job-report implement)}
+  ]
+}
+
 def record-cases []: nothing -> list<any> {
   let rejected = [
     [name steps text reason];
@@ -2712,6 +2781,38 @@ def record-cases []: nothing -> list<any> {
   }
   let reads_of = {|run| $run.calls | where $it == "orca bot item show 12 --json" | length }
   $rejected ++ $foreign ++ $contradicted ++ $agreeing ++ $implement_contradicted ++ $implement_agreeing ++ [
+    {name: "record: a retry's report with the retried Start is recorded under the retry's dispatch", run: {||
+      let links = retried-links
+      let run = run-factory $RECORD {steps: $RETRIED, files: {"report.md": (job-report implement)}, extra: {links: $links}}
+      assert-ended $run 0 {recorded: true}
+      let written = facts-written $run | where $it starts-with "report "
+      assert equal ($written | length) 1
+      assert ($written.0 starts-with "report k=1 f=0 role=implement ")
+      assert ($written.0 has " dispatch=ctx_2 model=opus effort=high ")
+      let state = build-state [...$RETRIED $written.0] --extra {links: $links}
+      assert equal ($state.reports | select k dispatch) [[k dispatch]; [1 ctx_2]]
+      assert equal $state.unconfirmed []
+    }}
+    {name: "record: a retried reviewer's verdict is held against the retry's own link", run: {||
+      let steps = [...$REVIEWED "escalation k=3 fail=none" "dispatch k=3 role=review row=deep task=task_2 retry_of=ctx_2"]
+      let record_when = {|retried_body, own_body|
+        let links = [
+          {kind: dispatch, ref: ctx_1, latest: null, state: completed, report: (job-report implement)}
+          {kind: dispatch, ref: ctx_2, latest: null, state: failed, report: $retried_body}
+          {kind: dispatch, ref: ctx_3, latest: null, state: completed, report: $own_body}
+          $PR_LINK
+        ]
+        run-factory $RECORD {steps: $steps, files: {"report.md": (job-report review)}, extra: {links: $links}}
+      }
+      let passed = job-report review
+      let blocked = job-report review {Verdict: block}
+      let accepted_run = do $record_when $blocked $passed
+      assert-ended $accepted_run 0 {recorded: true}
+      assert ((facts-written $accepted_run | last) =~ '^report k=2 .* dispatch=ctx_3 .* verdict=pass ')
+      let rejected_run = do $record_when $passed $blocked
+      assert-ended $rejected_run 0 {recorded: false}
+      assert equal (facts-written $rejected_run) ["malformed k=3 reason=header-line"]
+    }}
     {name: "record rejects a review whose reviewer sent nothing after three more looks", run: {||
       for nothing in [null ""] {
         let run = do $review_of [$nothing]
@@ -2896,6 +2997,13 @@ const NEXT = [next "--item" "12"]
 
 def next-cases []: nothing -> list<any> {
   [
+    {name: "next: a retried implementer's report is recorded, then a review starts", run: {||
+      let options = {extra: {links: (retried-links)}, files: {"report.md": (job-report implement)}}
+      let recorded = run-factory $RECORD ($options | insert steps $RETRIED)
+      assert-ended $recorded 0 {recorded: true}
+      let steps = [...$RETRIED ...(facts-written $recorded)]
+      assert-ended (run-factory $NEXT ($options | insert steps $steps)) 0 {action: start, role: review, pr: $PR_URL}
+    }}
     {name: "next: a new job is classified, with its request in a file", run: {||
       let run = run-factory $NEXT
       let request_file = $"($run.folder)/state/draft/item-12/request.md"
@@ -2991,6 +3099,19 @@ def next-cases []: nothing -> list<any> {
 const START_IMPLEMENT = [start "--item" "12" "--role" implement "--row" standard "--task-file" "<dir>/task.md"]
 const START_REVIEW = [start "--item" "12" "--role" review "--task-file" "<dir>/task.md"]
 
+const RETRY_IMPLEMENT = [start "--item" "12" "--role" implement "--retry-of" ctx_1]
+
+# The stand-in's answers for a retry: the Task of the dispatch that is retried, and a worker
+# in the worktree it left.
+def retry-answers [task: string]: nothing -> record {
+  let receipt = fixture "worker-start.not-ready.json" | update result.state ready
+    | update result.taskId $task | update result.effects.0.action reused
+  {
+    "orca orchestration worker-show": (accepted {taskId: $task, state: stopped})
+    "orca orchestration worker-start": (reply ($receipt | to json))
+  }
+}
+
 # The `FACTORY dispatch` comment of a run as a record.
 def dispatch-written [run: record]: nothing -> record {
   facts-written $run | where $it starts-with "dispatch " | first | split row " " | skip 1 | parse "{key}={value}"
@@ -3054,7 +3175,7 @@ def worker-cases []: nothing -> list<any> {
         ([
           "orca bot item comment 12 --text FACTORY dispatch k=1 max=6 role=implement row=standard model=sonnet effort=medium"
           $"dispatch=($NEW_DISPATCH) task=task_1b0a3529250a worktree=($JOB_TREE) created=yes state=ready lenses=none"
-          "dropped=none need_ran=no fallback=none stopped=none --json"
+          "dropped=none need_ran=no fallback=none stopped=none retry_of=none --json"
         ] | str join " ")
         "orca bot item set 12 --status in-progress --json"
       ]
@@ -3121,6 +3242,105 @@ def worker-cases []: nothing -> list<any> {
       assert-ended $again 0 {k: 1}
       assert equal $again.changes.0 $stop
       assert-holds (dispatch-written $again) {stopped: $NEW_DISPATCH}
+    }}
+    {name: "start: a retry passes the retried task and dispatch, and no worktree, brief or title", run: {||
+      let stopped = {steps: $IMPLEMENTING, states: {ctx_1: stopped}, answers: (retry-answers task_1)}
+      let run = run-factory $RETRY_IMPLEMENT $stopped
+      assert-ended $run 0 {dispatch: $NEW_DISPATCH, task: task_1, worktree: $JOB_TREE, k: 2, state: ready}
+      assert equal ($run.changes | first) ([
+        "orca orchestration worker-start --task task_1 --retry-of ctx_1 --item 12"
+        "--agent claude --model opus --effort high --keep-open --json --full"
+      ] | str join " ")
+      assert ("orca orchestration worker-show --dispatch ctx_1 --json" in $run.calls)
+      assert-holds (dispatch-written $run) {k: "2", task: task_1, created: no, stopped: none, retry_of: ctx_1}
+      assert not ($"($run.folder)/state" | path exists)
+    }}
+    {name: "start: a retry stops no worker first", run: {||
+      let run = run-factory [start "--item" "12" "--role" review "--retry-of" ctx_2] {
+        steps: $REVIEWED, states: {ctx_1: working, ctx_2: stopped}, answers: (retry-answers task_2)
+      }
+      assert-ended $run 0 {k: 3}
+      assert not ($run.calls | any {|call| $call has "worker-stop" })
+    }}
+    {name: "start: a worker that may still run is not retried", run: {||
+      for state in [working unknown] {
+        let run = run-factory $RETRY_IMPLEMENT {steps: $IMPLEMENTING, states: {ctx_1: $state}, answers: (retry-answers task_1)}
+        assert-ended $run 2 {refused: $"ctx_1 may still be at work: Orca calls it ($state)."}
+        assert equal $run.changes []
+      }
+    }}
+    {name: "start: a retry of an unknown dispatch is exit 2 before Orca is asked for its Task", run: {||
+      let run = run-factory [start "--item" "12" "--role" implement "--retry-of" ctx_9] {
+        steps: $IMPLEMENTING, answers: {"orca orchestration worker-show": (declined dispatch_not_found)}
+      }
+      assert-ended $run 2 {refused: "ctx_9 is not the job's newest worker in the role implement."}
+      assert not ($run.calls | any {|call| $call has "worker-show" })
+    }}
+    {name: "start: a retry does not read the repo's default branch", run: {||
+      let answers = retry-answers task_1 | insert "gh api graphql" (reply "" 1 "no network")
+      let run = run-factory $RETRY_IMPLEMENT {steps: $IMPLEMENTING, states: {ctx_1: stopped}, answers: $answers}
+      assert-ended $run 0 {k: 2}
+      assert not ($run.calls | any {|call| $call has "graphql" })
+    }}
+    {name: "start: a stopped implementer is retried one row up, the escalation written before the dispatch", run: {||
+      for rows in [[from to]; [trivial standard] [routine standard] [standard complex]] {
+        let steps = [$JOB $"dispatch k=1 role=implement row=($rows.from)"]
+        let run = run-factory $RETRY_IMPLEMENT {steps: $steps, states: {ctx_1: stopped}, answers: (retry-answers task_1)}
+        assert equal $run.exit_code 0
+        let facts = facts-written $run
+        assert equal ($facts | length) 2
+        assert equal $facts.0 "escalation k=2 fail=none"
+        assert ($facts.1 starts-with $"dispatch k=2 max=6 role=implement row=($rows.to) ")
+      }
+    }}
+    {name: "start: a stopped reviewer is retried on its own row", run: {||
+      let steps = [...$IMPLEMENTED "dispatch k=2 role=review row=light"]
+      let run = run-factory [start "--item" "12" "--role" review "--retry-of" ctx_2] {
+        steps: $steps, states: {ctx_2: stopped}, answers: (retry-answers task_2)
+      }
+      assert-ended $run 0 {k: 3}
+      assert ($run.changes.0 starts-with "orca orchestration worker-start --task task_2 --retry-of ctx_2 --item 12 ")
+      assert-holds (dispatch-written $run) {k: "3", role: review, row: light, retry_of: ctx_2}
+      assert equal (facts-written $run | first) "escalation k=3 fail=none"
+    }}
+    {name: "start: a retry of a follow-up takes the follow-up's task", run: {||
+      let links = [[kind ref latest state]; [dispatch ctx_1 ctx_8 stopped] [dispatch ctx_2 null completed]]
+      let run = run-factory [start "--item" "12" "--role" implement "--retry-of" ctx_8] {
+        steps: [...$FAULTED $FIXING], extra: {links: $links}, answers: (retry-answers task_8)
+      }
+      assert-ended $run 0 {k: 3, task: task_8}
+      assert ("orca orchestration worker-show --dispatch ctx_8 --json" in $run.calls)
+      assert ($run.changes.0 starts-with "orca orchestration worker-start --task task_8 --retry-of ctx_8 ")
+      assert-holds (dispatch-written $run) {task: task_8, retry_of: ctx_8}
+    }}
+    {name: "start: a second retry is exit 3 with cap escalation", run: {||
+      let run = run-factory [start "--item" "12" "--role" implement "--retry-of" ctx_2] {
+        steps: [...$IMPLEMENTING ...$ESCALATED], states: {ctx_2: stopped}, answers: (retry-answers task_1)
+      }
+      assert-ended $run 3 {refused: budget, cap: escalation}
+      assert equal $run.changes []
+    }}
+    {name: "start: --retry-of with --task-file, --row or --escalate is exit 2", run: {||
+      for flags in [["--task-file" "<dir>/task.md"] ["--row" complex] ["--escalate"]] {
+        let run = run-factory [...$RETRY_IMPLEMENT ...$flags] {steps: $IMPLEMENTING, states: {ctx_1: stopped}}
+        assert-ended $run 2 {refused: "--retry-of goes with none of --task-file, --row and --escalate."}
+        assert equal $run.calls []
+      }
+    }}
+    {name: "start: worker-show without a task id is exit 10", run: {||
+      let answers = retry-answers task_1 | update "orca orchestration worker-show" (accepted {state: stopped})
+      let run = run-factory $RETRY_IMPLEMENT {steps: $IMPLEMENTING, states: {ctx_1: stopped}, answers: $answers}
+      assert-holds $run {exit_code: 10, stdout: "", changes: []}
+      assert equal ($run.stderr | str trim) "Orca output changed: a worker has no taskId."
+    }}
+    {name: "start: a retry whose comment fails stops the new worker", run: {||
+      for comments in [[(declined busy)] [(accepted {}) (declined busy)]] {
+        let answers = retry-answers task_1 | insert "orca bot item comment" $comments
+        let run = run-factory $RETRY_IMPLEMENT {steps: $IMPLEMENTING, states: {ctx_1: stopped}, answers: $answers}
+        assert-holds $run {exit_code: 1, stdout: ""}
+        assert equal (facts-written $run | length) ($comments | length)
+        assert equal ($run.changes | last) $"orca orchestration worker-stop --dispatch ($NEW_DISPATCH) --json"
+      }
     }}
     {name: "start: a command that Orca suggests is never passed on", run: {||
       let receipt = fixture "worker-start.not-ready.json"
@@ -3446,6 +3666,14 @@ def git-clone [branches: list<string>]: nothing -> record {
   }
 }
 
+# A worktree of a clone, on a branch or, for null, on a detached head: its `path` and the
+# `field` that names it in a dispatch comment.
+def git-worktree [clone: record, branch: any]: nothing -> record {
+  let path = mktemp --tmpdir-path $env.CASE_FOLDERS --directory | str replace --all '\' '/'
+  ^git -C $clone.path worktree add --quiet $path ...(if $branch == null { ["--detach"] } else { [$branch] })
+  {path: $path, field: $"worktree=id:($REPO_ID)::($path)"}
+}
+
 def branches-of [clone: record]: nothing -> list<string> {
   ^git -C $clone.path branch "--format=%(refname:short)" | lines
 }
@@ -3457,6 +3685,15 @@ def run-close [how: string, options: record]: nothing -> record {
 def closing-cases []: nothing -> list<any> {
   let stopped = [...$BLOCKED_JOB ...(asked blocked Stop)]
   let cancels = {|run| $run.changes | where $it starts-with "orca bot item cancel" }
+  let detached = accepted {removed: true, branchDeleted: false, branchDeleteOutcome: detached}
+
+  # A job that its owner refused, with these worktrees of its implementer and its reviewer.
+  let refused = {|job_tree, review_tree, verdict|
+    [
+      $JOB $"dispatch k=1 role=implement row=standard ($job_tree.field)" $PR $DONE
+      $"dispatch k=2 role=review row=deep ($review_tree.field)" ...$verdict ...(asked block Stop)
+    ]
+  }
   [
     {name: "close --merged: the workers, the worktrees and the item", run: {||
       let clone = git-clone [f12-job f12-review]
@@ -3497,6 +3734,17 @@ def closing-cases []: nothing -> list<any> {
         assert equal (branches-of $clone) [f12-review main]
       }
     }}
+    {name: "close --merged: Orca's word is not printed when the review branch is gone", run: {||
+      let clone = git-clone []
+      let answers = $MERGED | merge $clone.answers | insert "orca worktree rm --worktree id:tree-2" $detached
+      assert-ended (run-close merged {steps: $PASSED, answers: $answers}) 0 {closed: true, notes: []}
+    }}
+    {name: "close --merged: one note is printed when the review branch is kept", run: {||
+      let answers = $MERGED | merge (git-clone [f12-review]).answers | insert "orca worktree rm --worktree id:tree-2" $detached
+      assert-ended (run-close merged {steps: $REVIEWED, answers: $answers}) 0 {
+        closed: true, notes: ["The branch f12-review was kept: it is not shown to hold only reviewed commits."]
+      }
+    }}
     {name: "close: a worker is ended by the dispatch its link moved to", run: {||
       let links = [[kind ref latest state report]; [dispatch ctx_1 ctx_8 working null] [dispatch ctx_2 ctx_9 completed null]]
       let run = run-close merged {steps: $PASSED, extra: {links: $links}, answers: ($MERGED | merge (git-clone []).answers)}
@@ -3506,11 +3754,13 @@ def closing-cases []: nothing -> list<any> {
       ]
     }}
     {name: "close: a second run after the item was closed leaves the item as it is", run: {||
+      let clone = git-clone []
+      let clean_job = $BLOCKED_JOB | str replace "row=standard" $"row=standard worktree=id:($REPO_ID)::($clone.path)"
       for close in [
         [how steps status];
-        [merged $PASSED done] [abandoned $stopped canceled]
+        [merged $PASSED done] [abandoned [...$clean_job ...(asked blocked Stop)] canceled]
       ] {
-        let answers = $MERGED | merge (git-clone []).answers
+        let answers = $MERGED | merge $clone.answers
         let halfway = run-close $close.how {steps: $close.steps, answers: ($answers | insert "orca bot item comment" (declined busy))}
         assert-holds $halfway {exit_code: 1, stdout: ""}
         let again = run-close $close.how {steps: $close.steps, extra: {status: $close.status}, answers: $answers}
@@ -3556,13 +3806,85 @@ def closing-cases []: nothing -> list<any> {
       assert equal (facts-written $run) []
     }}
     {name: "close --abandoned: the owner's refusal ends the workers and keeps their worktrees", run: {||
-      let run = run-close abandoned {steps: $stopped, states: {ctx_1: unknown}}
+      let tree = git-worktree (git-clone [f12-job]) f12-job
+      let steps = $BLOCKED_JOB | str replace "row=standard" $"row=standard ($tree.field)" | append (asked blocked Stop)
+      let run = run-close abandoned {
+        steps: $steps, states: {ctx_1: unknown}, answers: {"orca repo list": (accepted {repos: []})}
+      }
       assert-ended $run 0 {closed: true, notes: []}
       assert equal $run.changes [
         "orca orchestration worker-stop --dispatch ctx_1 --json"
         "orca bot item cancel 12 --reason My owner answered: Stop --json"
         "orca bot item comment 12 --text FACTORY closed how=abandoned --json"
       ]
+    }}
+    {name: "close --abandoned: uncommitted work is named in the notes and on the item, and nothing is removed", run: {||
+      let clone = git-clone [f12-job]
+      let job_tree = git-worktree $clone f12-job
+      let review_tree = git-worktree $clone null
+      "One.\n" | save $"($job_tree.path)/one.md"
+      "One.\n" | save $"($review_tree.path)/one.md"
+      "Two.\n" | save $"($review_tree.path)/two.md"
+      let steps = do $refused $job_tree $review_tree []
+      let run = run-close abandoned {steps: $steps, answers: $clone.answers}
+      let named = [
+        $"Uncommitted work is left in ($job_tree.path): 1 file." $"Uncommitted work is left in ($review_tree.path): 2 files."
+      ]
+      assert-ended $run 0 {closed: true, notes: $named}
+      let text_file = $"($run.folder)/state/bodies/12-uncommitted.md"
+      assert equal ($run.changes | skip 2) [
+        $"orca bot item comment 12 --text-file ($text_file) --json"
+        "orca bot item cancel 12 --reason My owner answered: Stop --json"
+        "orca bot item comment 12 --text FACTORY closed how=abandoned --json"
+      ]
+      assert equal (open --raw $text_file | lines) $named
+      assert ([$"($job_tree.path)/one.md" $"($review_tree.path)/two.md"] | all { path exists })
+
+      let again = run-close abandoned {steps: $steps, answers: $clone.answers, extra: {status: canceled}}
+      assert-ended $again 0 {notes: $named}
+      assert equal ($again.changes | skip 2) ["orca bot item comment 12 --text FACTORY closed how=abandoned --json"]
+    }}
+    {name: "close --abandoned: nothing is written on the item when the review branch cannot be looked for", run: {||
+      let steps = do $refused {field: "worktree=id:repo-1::<dir>/gone"} {field: "worktree=id:repo-1::<dir>/gone-too"} []
+      let run = run-close abandoned {steps: $steps, answers: {"orca repo list": (declined busy)}}
+      assert-holds $run {exit_code: 1, stdout: ""}
+      assert not ($run.changes | any {|change| $change starts-with "orca bot item" })
+    }}
+    {name: "close --abandoned: a clean worktree is not named", run: {||
+      let clone = git-clone [f12-job]
+      let job_tree = git-worktree $clone f12-job
+      let review_tree = git-worktree $clone null
+      "One.\n" | save $"($review_tree.path)/one.md"
+      let run = run-close abandoned {steps: (do $refused $job_tree $review_tree []), answers: $clone.answers}
+      assert-ended $run 0 {notes: [$"Uncommitted work is left in ($review_tree.path): 1 file."]}
+    }}
+    {name: "close --abandoned: a worktree that cannot be read is named", run: {||
+      let run = run-close abandoned {steps: ($stopped | update 1 "dispatch k=1 role=implement row=standard worktree=id:repo-1::<dir>/gone")}
+      assert-ended $run 0 {notes: [$"($run.folder)/gone could not be read."]}
+      assert equal (open --raw $"($run.folder)/state/bodies/12-uncommitted.md") $"($run.folder)/gone could not be read.\n"
+    }}
+    {name: "close --abandoned: deletes a review branch that holds only reviewed commits", run: {||
+      let clone = git-clone [f12-job f12-review]
+      let steps = do $refused (git-worktree $clone f12-job) (git-worktree $clone null) [$"($CHANGES) sha=($clone.head)"]
+      let run = run-close abandoned {steps: $steps, answers: $clone.answers}
+      assert-ended $run 0 {closed: true, notes: []}
+      assert equal (branches-of $clone) [f12-job main]
+    }}
+    {name: "close --abandoned: keeps a review branch that is checked out or has no verdict", run: {||
+      let clone = git-clone [f12-job f12-review]
+      let job_tree = git-worktree $clone f12-job
+      let review_tree = git-worktree $clone f12-review
+      let verdict = [$"($CHANGES) sha=($clone.head)"]
+      let checked_out = run-close abandoned {steps: (do $refused $job_tree $review_tree $verdict), answers: $clone.answers}
+      assert-ended $checked_out 0 {closed: true}
+      assert equal ($checked_out.printed.notes | length) 1
+      assert ($checked_out.printed.notes.0 starts-with "The branch f12-review was not deleted: ")
+      ^git -C $review_tree.path checkout --quiet --detach
+      let unreviewed = run-close abandoned {steps: (do $refused $job_tree $review_tree []), answers: $clone.answers}
+      assert-ended $unreviewed 0 {
+        closed: true, notes: ["The branch f12-review was kept: it is not shown to hold only reviewed commits."]
+      }
+      assert equal (branches-of $clone) [f12-job f12-review main]
     }}
     {name: "close --abandoned: each refusal, a closed pull request and an excluded repo are grounds", run: {||
       for answer in ["Do not merge" "Leave it open" Cancel] {
@@ -3620,10 +3942,12 @@ def dry-run-cases []: nothing -> list<any> {
     ["next, on a new job" $NEXT {} []]
     ["next, on a draft" $NEXT {steps: $PASSED, pr: {draft: true}} ["pr ready"]]
     ["start" $START_IMPLEMENT {steps: $REVIEWED, states: {ctx_1: working}} ["orchestration worker-stop" "orchestration worker-start"]]
+    ["start, a retry" $RETRY_IMPLEMENT {steps: $IMPLEMENTING, states: {ctx_1: stopped}, answers: (retry-answers task_1)} ["orchestration worker-start"]]
     ["ask" [ask "--item" "12" "--code" block] {steps: $PASSED} ["bot item set" "bot item comment"]]
     ["land, to ask" [land "--item" "12"] {steps: $PASSED, from_copy: true} ["bot item set" "bot item comment"]]
     ["land, to merge" [land "--item" "12"] {steps: $AGREED, from_copy: true} ["pr merge"]]
     ["close" [close "--item" "12" "--merged"] {steps: $IMPLEMENTED, answers: $MERGED, from_copy: true} ["orchestration worker-release" "worktree rm" "bot item done" "bot item comment"]]
+    ["close, beside a worktree that cannot be read" [close "--item" "12" "--abandoned"] {steps: [...$BLOCKED_JOB ...(asked blocked Stop)], from_copy: true} ["orchestration worker-release" "bot item comment" "bot item cancel" "bot item comment"]]
   ] | each-case "--dry-run" {|case|
     let run = run-factory [...$case.arguments "--dry-run"] $case.options
     assert-ended $run 0 {dry_run: true}

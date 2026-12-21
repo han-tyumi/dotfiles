@@ -38,7 +38,10 @@
           "host": null,
           "startedAt": 1797723724000,
           "settledAt": 1797723729163,
-          "report": null,
+          "report": {
+            "subject": "Wording settled",
+            "body": "The wording is settled."
+          },
           "reason": null,
           "pr": null
         },
@@ -52,7 +55,10 @@
           "host": null,
           "startedAt": 1797723608000,
           "settledAt": 1797723628705,
-          "report": null,
+          "report": {
+            "subject": "Heading picked",
+            "body": "FACTORY-REPORT v1\nRole: implement  Item: 26  Start: 2\nOutcome: done"
+          },
           "reason": null,
           "pr": null
         }

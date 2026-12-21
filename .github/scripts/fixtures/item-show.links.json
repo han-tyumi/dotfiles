@@ -38,7 +38,10 @@
           "host": null,
           "startedAt": 1797720819000,
           "settledAt": 1797720826283,
-          "report": null,
+          "report": {
+            "subject": "Heading changed",
+            "body": "The heading is changed."
+          },
           "reason": null,
           "pr": null
         },
@@ -52,7 +55,10 @@
           "host": null,
           "startedAt": 1797720755000,
           "settledAt": 1797720760622,
-          "report": null,
+          "report": {
+            "subject": "Check failed",
+            "body": "the check failed"
+          },
           "reason": "the check failed",
           "pr": null
         },
@@ -66,7 +72,10 @@
           "host": null,
           "startedAt": 1797720822000,
           "settledAt": 1797720826790,
-          "report": null,
+          "report": {
+            "subject": "Check failed",
+            "body": "the check failed"
+          },
           "reason": "the check failed",
           "pr": null
         },
@@ -80,7 +89,10 @@
           "host": null,
           "startedAt": 1797720900000,
           "settledAt": 1797720932921,
-          "report": null,
+          "report": {
+            "subject": "Message read",
+            "body": "I read the message. Nothing is left."
+          },
           "reason": null,
           "pr": null
         }

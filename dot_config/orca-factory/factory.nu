@@ -30,7 +30,6 @@ use lib.nu *
 const OWN_POLICY = path self policy.toml
 
 const NO_USAGE = {weekly: null, fable_weekly: null, series: []}
-const LIVE_LINK_STATES = [working unknown]
 const RAISABLE_CAPS = [dispatches reviews waits fix checks conflict consult]
 const UNBUILT_ASKS = [epic dod consult stalled orphaned unanswered health]
 
@@ -612,7 +611,8 @@ def is-worker-up [context: record, dispatch: string]: nothing -> bool {
   false
 }
 
-# Starts a worker for a job.
+# Starts a worker for a job, or with --retry-of gives a stopped or failed worker's Task to
+# another one.
 def "main start" [
   --item: int
   --role: string
@@ -625,11 +625,14 @@ def "main start" [
   --usage: path
   --orca: path = "orca", --gh: path = "gh", --state: path, --policy: path, --dry-run
 ] {
+  if $retry_of != null and ($task_file != null or $row != null or $escalate) {
+    misuse "--retry-of goes with none of --task-file, --row and --escalate."
+  }
   refuse-unbuilt-flags start {
-    escalate: $escalate, retry-of: ($retry_of != null), fallback: $fallback
+    escalate: $escalate, fallback: $fallback
     "role plan": ($role == "plan"), "role investigate": ($role == "investigate")
   }
-  require-flags {item: $item, role: $role, task-file: $task_file}
+  require-flags ({item: $item, role: $role} | merge (if $retry_of == null { {task-file: $task_file} } else { {} }))
   run-command {||
     let context = open-context {orca: $orca, gh: $gh, state: $state, policy: $policy, dry_run: $dry_run}
     let job = read-own-job $context $item
@@ -639,18 +642,25 @@ def "main start" [
     }
     if $place.clone == null { error make {msg: $"Orca has no clone of ($job.repo)."} }
 
+    # A follow-up has a Task of its own, which no comment on the item names.
+    let retried_task = if $retry_of != null {
+      let refusal = retry-refusal $job $role $retry_of
+      if $refusal != null { misuse $refusal }
+      orca-json $orca [orchestration worker-show "--dispatch" $retry_of] | require-fields "a worker" [taskId] | get taskId
+    }
     let flags = {role: $role, row: $row, escalate: $escalate, retry_of: $retry_of, fallback: $fallback}
     let plan = start-plan $job $place.policy $flags {
       repo_id: $place.clone.id
-      default_branch: (read-heads $gh $job.repo).default_branch
+      default_branch: (if $retry_of == null { (read-heads $gh $job.repo).default_branch })
       login: $job.login
       home: ("~" | path expand | slashed)
       briefs: $"($context.state)/briefs"
       pr: (read-live-pr $context $job $place.policy)
-      task: (open --raw $task_file | into string)
+      task: (if $task_file != null { open --raw $task_file | into string })
       request: $job.description
       notes: ($job.notes.path? | where {|file| $file | path exists } | each {|file| open --raw $file | into string })
       done_means: (if $done_means_file != null { open --raw $done_means_file | into string })
+      retried_task: $retried_task
       usage: $NO_USAGE
       now: (date now)
     }
@@ -662,8 +672,8 @@ def "main start" [
       _ => { stop $plan.exit {refused: $plan.reason} $plan.reason }
     }
 
-    let stopped = stop-workers $context $job
-    save-text $context $plan.brief_file $plan.brief
+    let stopped = if $retry_of == null { stop-workers $context $job } else { [] }
+    if $plan.brief != null { save-text $context $plan.brief_file $plan.brief }
     let start = change-orca $context $plan.argv
     if $dry_run { return (show $context ($plan | select k model effort)) }
 
@@ -684,6 +694,7 @@ def "main start" [
       state: $state_word
     }
     try {
+      if $plan.escalation != null { record-fact $context $item escalation $plan.escalation }
       record-fact $context $item dispatch {
         k: $plan.k
         max: $place.policy.factory.max_dispatches
@@ -701,6 +712,7 @@ def "main start" [
         need_ran: no
         fallback: $plan.fallback
         stopped: ($stopped | default --empty [none] | str join ",")
+        retry_of: $retry_of
       }
     } catch {|problem|
       # A worker that the item does not name is one that no later step would see.
@@ -952,12 +964,29 @@ def delete-review-branch [context: record, state: record]: nothing -> any {
 def remove-worktrees [context: record, state: record]: nothing -> list<string> {
   $state.dispatches | where created == yes | uniq-by worktree | each {|dispatch|
     let removal = change-orca $context [worktree rm "--worktree" $dispatch.worktree "--delete-branch" "--json"]
-    if not $removal.ok { return [$"The worktree ($dispatch.worktree) was not removed: (orca-words $removal)"] }
-    let kept = if not $context.dry_run and $removal.result.branchDeleted? != true {
+    if not $removal.ok {
+      $"The worktree ($dispatch.worktree) was not removed: (orca-words $removal)"
+    } else if $dispatch.role == "review" {
+      # Orca says that it keeps this branch also when it is gone a moment later.
+      delete-review-branch $context $state
+    } else if not $context.dry_run and $removal.result.branchDeleted? != true {
       $"The branch of ($dispatch.worktree) was kept: ($removal.result.branchDeleteOutcome? | default unknown)"
     }
-    [$kept (if $dispatch.role == "review" { delete-review-branch $context $state })]
-  } | flatten | compact
+  } | compact
+}
+
+# Which of the worktrees the job made hold uncommitted work, or cannot be read.
+def uncommitted-work [state: record]: nothing -> list<string> {
+  $state.dispatches | where created == yes | uniq-by worktree | each {|dispatch|
+    let path = $dispatch.worktree | split row "::" | last | slashed
+    let status = run-ext git ["-C" $path status "--porcelain"]
+    let count = $status.stdout | lines | length
+    if $status.exit_code != 0 {
+      $"($path) could not be read."
+    } else if $count > 0 {
+      $"Uncommitted work is left in ($path): (if $count == 1 { '1 file' } else { $'($count) files' })."
+    }
+  } | compact
 }
 
 # Why a job may be closed as abandoned, or null.
@@ -987,8 +1016,8 @@ def cancel-item [context: record, item: int, reason: string] {
   if not $forced.ok { stop 6 {refused: $forced.error.code} (orca-words $forced) }
 }
 
-# Ends a job: its workers, its worktrees when it merged, and its item, unless an earlier
-# run closed that already.
+# Ends a job: its workers, its reviewer's branch, its worktrees when it merged, and its item,
+# unless an earlier run closed that already.
 def "main close" [
   --item: int
   --merged
@@ -1017,9 +1046,17 @@ def "main close" [
       if $ground == null {
         stop 6 {refused: "nothing says the job is abandoned"} "Nothing says the job is abandoned."
       }
-      let notes = end-workers $context $job
+      let unreleased = end-workers $context $job
+      let has_reviewer = $job.dispatches | any {|dispatch| $dispatch.role == "review" and $dispatch.created == "yes" }
+      let kept_branch = if $has_reviewer { delete-review-branch $context $job }
+      let uncommitted = uncommitted-work $job
+      if not $job.closed and ($uncommitted | is-not-empty) {
+        let text_file = $"($context.state)/bodies/($item)-uncommitted.md"
+        save-text $context $text_file $"($uncommitted | str join "\n")\n"
+        change-item $context [comment $"($item)" "--text-file" $text_file] | ignore
+      }
       if not $job.closed { cancel-item $context $item $ground }
-      $notes
+      $unreleased ++ $uncommitted ++ ([$kept_branch] | compact)
     }
     record-fact $context $item closed {how: (if $merged { "merged" } else { "abandoned" })}
     show $context {closed: true, notes: $notes}

@@ -46,6 +46,9 @@ const POLICY_CAPS = {
   consult: max_consult_rounds
 }
 
+# The link states of a worker that may still run.
+export const LIVE_LINK_STATES = [working unknown]
+
 # The comment fields that hold a number.
 const NUMBER_FIELDS = [k max n f number count assumptions must should nit slices]
 
@@ -712,7 +715,8 @@ def report-standing [
 # Everything the factory knows about a job is a comment on its item. The result carries
 # those comments by kind, each list in order, and what follows from them:
 #
-# - `dispatches`: each with `id` (the id to give Orca), `link_state` and `foreign`.
+# - `dispatches`: each with `id` (the id to give Orca), `link_state`, `foreign` and `retry_of`,
+#   the dispatch whose brief its worker was given again, or `none`.
 # - `newest`: the dispatch the newest dispatch or follow-up comment is about, with that
 #   comment's `brief_order`, `brief_at` and `followup` (its kind, or null).
 # - `reports`: the report comments that count, and `unconfirmed`, those that do not. Any
@@ -734,7 +738,12 @@ export def parse-state [item: record]: nothing -> record {
   let job = comments-of $comments job | get -o 0
   let kinds = comments-of $comments kind
   let followups = comments-of $comments followup
-  let escalations = comments-of $comments escalation
+
+  # An escalation is written right before the dispatch it is for. Without that dispatch after
+  # it, its worker could not be recorded and was stopped, and the escalation is not spent.
+  let escalations = comments-of ($comments | window 2 | where {|pair|
+    $pair.1.comment == "dispatch" and $pair.1.fields.k? == $pair.0.fields.k?
+  } | each { first }) escalation
   let waits = comments-of $comments wait
   let kind = $kinds | last | get -o kind | default ($job.kind?) | default "change"
 
@@ -745,6 +754,7 @@ export def parse-state [item: record]: nothing -> record {
       id: ($link.latest? | default $link.ref? | default $dispatch.dispatch)
       link_state: ($link.state? | default "missing")
       foreign: ($orphaning | any {|adopted| $adopted.order > $dispatch.order })
+      retry_of: ($dispatch.retry_of? | default none)
     }
   }
   let implements = $dispatches | where role == "implement"
@@ -787,9 +797,9 @@ export def parse-state [item: record]: nothing -> record {
     $row_before = $dispatch.row
   }
 
-  let delivered = $dispatches | enumerate | where {|entry|
-    $entry.item.role != "review" and $entry.item.task not-in ($dispatches | first $entry.index | get task)
-  } | get item.order | append ($followups | where kind == "owner" | get order) | append (-1) | math max
+  # A retry runs an old brief again, which holds no note written since.
+  let delivered = $dispatches | where role != "review" and retry_of == "none" | get order
+    | append ($followups | where kind == "owner" | get order) | append (-1) | math max
 
   let acting = $comments | where comment in [dispatch followup wait ask closed] | get order
   let asks = $read.asks | each {|ask|
@@ -1399,21 +1409,34 @@ export def brief-header [fields: record]: nothing -> string {
   ] | compact | str join "\n"
 }
 
+# Why the worker of `dispatch` cannot be retried in this role, or null.
+export def retry-refusal [state: record, role: string, dispatch: string]: nothing -> any {
+  if [$state.newest?.id? $state.newest?.role?] != [$dispatch $role] {
+    $"($dispatch) is not the job's newest worker in the role ($role)."
+  } else if $state.newest.link_state in $LIVE_LINK_STATES {
+    $"($dispatch) may still be at work: Orca calls it ($state.newest.link_state)."
+  }
+}
+
 # What a worker start needs, as data: `exit` 0 with the arguments for `orca`, the brief
 # and what the start records, or another `exit` with its `cap` or `reason`.
 #
 # `policy` is what `policy-for` returns. `flags` is {role, row, escalate, retry_of,
 # fallback}. `facts` is {repo_id, default_branch, login, home, briefs, pr, task, request,
-# notes, done_means, usage, now}: `briefs` is the folder for brief files, `pr` what
-# `read-pr` returns or null, `task` the task file's text, `request` the owner's request,
-# `notes` the text of each note, `done_means` the text of a new done-means or null, and
-# `usage` the reading `usage-gate` takes.
+# notes, done_means, retried_task, usage, now}: `briefs` is the folder for brief files, `pr`
+# what `read-pr` returns or null, `task` the task file's text, `request` the owner's request,
+# `notes` the text of each note, `done_means` the text of a new done-means or null,
+# `retried_task` the id of the Task that `retry_of` ran, and `usage` the reading `usage-gate`
+# takes.
+#
+# A retry gives the newest worker's Task to another worker, in the same worktree and an
+# implementer's one row up. It has no `brief`, and its `escalation` holds the fields of the
+# comment to write.
 export def start-plan [state: record, policy: record, flags: record, facts: record]: nothing -> record {
   let role = $flags.role
   let unbuilt = [
     [part is_asked];
     ["--escalate" ($flags.escalate? | default false)]
-    ["--retry-of" ($flags.retry_of? != null)]
     ["--fallback" ($flags.fallback? | default false)]
     [$"--role ($role)" ($role in [plan investigate])]
   ] | where is_asked | get -o 0.part
@@ -1425,12 +1448,20 @@ export def start-plan [state: record, policy: record, flags: record, facts: reco
   }
   if $state.kind == "consult" { return {exit: 2, reason: "A consult starts only a planner or an investigator."} }
 
+  let is_retry = $flags.retry_of? != null
+  let refusal = if $is_retry { retry-refusal $state $role $flags.retry_of }
+  if $refusal != null { return {exit: 2, reason: $refusal} }
+
   let k = ($state.dispatches | length) + 1
   if not (is-under-cap $state $policy dispatches) { return {exit: 3, cap: dispatches} }
   let gate = usage-gate $facts.usage $policy $facts.now
   if $gate.weekly_hold and $k == 1 { return {exit: 11, reason: "weekly limit"} }
 
-  let row = if $role == "review" {
+  if $is_retry and not (is-under-cap $state $policy escalation) { return {exit: 3, cap: escalation} }
+  let row = if $is_retry {
+    let row_above = if $role == "implement" { row-up $policy $state.newest.row }
+    $row_above | default $state.newest.row
+  } else if $role == "review" {
     let risk = $state.reports | last | get -o risk | default "none"
     review-row $state.classified_row $state.escalated $risk $facts.pr.protected_hits $facts.pr.tags $state.kind
   } else {
@@ -1442,6 +1473,38 @@ export def start-plan [state: record, policy: record, flags: record, facts: reco
   if $values == null { return {exit: 2, reason: $"The routing table has no row ($role) ($row)."} }
   let is_gated = $values.model == "fable" and $values.fallback_model? != null and $gate.fable == "fallback"
   let pair = route $policy $role $row $is_gated
+  if $facts.done_means? != null {
+    return {exit: 2, reason: "--done-means-file is only for a start whose action says redefine."}
+  }
+
+  let worker_arguments = [
+    "--item" $"($state.item)"
+    "--agent" $pair.agent "--model" $pair.model "--effort" $pair.effort "--keep-open" "--json" "--full"
+  ]
+  let plan = {
+    exit: 0
+    cap: null
+    k: $k
+    argv: []
+    brief: null
+    brief_file: null
+    row: $row
+    model: $pair.model
+    effort: $pair.effort
+    fallback: (if $is_gated { "gate" } else { "none" })
+    escalation: null
+    lenses: []
+    dropped: []
+    need_ran: false
+  }
+  if $is_retry {
+    return ($plan | merge {
+      argv: [
+        orchestration worker-start "--task" $facts.retried_task "--retry-of" $flags.retry_of ...$worker_arguments
+      ]
+      escalation: {k: $k, fail: (fail-type $state retry $role)}
+    })
+  }
 
   let is_review = $role == "review"
   let own_worktree = $state.dispatches
@@ -1460,9 +1523,6 @@ export def start-plan [state: record, policy: record, flags: record, facts: reco
 
   let rejection = try { check-task $facts.task; null } catch {|problem| $problem.msg }
   if $rejection != null { return {exit: 9, reason: $rejection} }
-  if $facts.done_means? != null {
-    return {exit: 2, reason: "--done-means-file is only for a start whose action says redefine."}
-  }
 
   let header = brief-header {
     role: $role
@@ -1492,25 +1552,13 @@ export def start-plan [state: record, policy: record, flags: record, facts: reco
   ] | compact | str join "\n\n"
 
   let brief_file = $"($facts.briefs)/($state.item)-($k)-($role).md"
-  {
-    exit: 0
-    cap: null
-    k: $k
+  $plan | merge {
     argv: [
-      orchestration worker-start ...$worktree "--item" $"($state.item)"
-      "--agent" $pair.agent "--model" $pair.model "--effort" $pair.effort "--keep-open" "--json" "--full"
+      orchestration worker-start ...$worktree ...$worker_arguments
       "--task-title" (task-title $policy $role $state.item) "--spec-file" $brief_file
     ]
     brief: $"($brief)\n"
     brief_file: $brief_file
-    row: $row
-    model: $pair.model
-    effort: $pair.effort
-    fallback: (if $is_gated { "gate" } else { "none" })
-    escalation: null
-    lenses: []
-    dropped: []
-    need_ran: false
   }
 }
 
