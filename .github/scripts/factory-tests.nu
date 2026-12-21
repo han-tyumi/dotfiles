@@ -3181,7 +3181,7 @@ def record-cases []: nothing -> list<any> {
       assert-ended $again 0 {recorded: true}
       assert equal $again.changes []
       let review = run-factory $RECORD {
-        steps: [...$REVIEWED $"($PASS | str replace "C:/work/2-review.md" "<dir>/report.md") should=1 nit=2"]
+        steps: [...$REVIEWED $"($PASS | str replace 'C:/work/2-review.md' '<dir>/report.md') should=1 nit=2"]
         files: {"report.md": (job-report review)}
       }
       assert-ended $review 0 {recorded: true}
@@ -3900,7 +3900,7 @@ def look-first-cases []: nothing -> list<any> {
     ["another row for the fix" investigate {Recommend: trivial}]
     ["another outcome of the search" investigate {Outcome: blocked}]
   ] | each-case "record rejects a planner's or an investigator's file when its worker sent" {|case|
-    let steps = [$JOB $"dispatch k=1 role=($case.role) row=(if $case.role == "plan" { "job" } else { "any" })"]
+    let steps = [$JOB $"dispatch k=1 role=($case.role) row=(if $case.role == 'plan' { 'job' } else { 'any' })"]
     let run = run-factory $RECORD {
       steps: $steps, files: {"report.md": (job-report $case.role)}, extra: (links-with $steps {ctx_1: (job-report $case.role $case.changes)})
     }
@@ -4643,7 +4643,7 @@ def second-job-cases []: nothing -> list<any> {
       assert-ended $run 0 {sent: true, message_id: msg_1}
       let body_file = $run.printed.body_file
       assert ($body_file =~ '/state/handoffs/followup-12-\d{8}-\d{6}-[0-9a-f]{4}\.md$')
-      assert equal (open --raw $body_file) $"FACTORY-FOLLOWUP v1 item 12: not a new job. Words my owner added.\n\n($ADDED | get "words.md")"
+      assert equal (open --raw $body_file) $"FACTORY-FOLLOWUP v1 item 12: not a new job. Words my owner added.\n\n($ADDED | get 'words.md')"
       assert equal $run.changes [
         $"orca orchestration send --to bot:Munt Machine --item 12 --type handoff --subject Follow-up --body-file ($body_file) --json"
       ]
@@ -4733,7 +4733,7 @@ def owner-words-cases []: nothing -> list<any> {
 
   let noted = {|steps| [...$steps "note n=1 path=<dir>/words.md" "note n=2 path=<dir>/more.md"] }
   let files = $ADDED | insert "more.md" "And the docs.\n"
-  let both = $"Your owner added:\n($ADDED | get "words.md" | str trim)\n\nAnd the docs."
+  let both = $"Your owner added:\n($ADDED | get 'words.md' | str trim)\n\nAnd the docs."
   let push = "Do it, push, and report with the new head."
   $paths ++ [
     {name: "note: copies the file and writes the comment", run: {||
@@ -4745,7 +4745,7 @@ def owner-words-cases []: nothing -> list<any> {
     }}
     {name: "note: the same words are one note until a worker has them", run: {||
       let steps = [...$PASSED "note n=1 path=<dir>/saved.md"]
-      let files = $ADDED | insert "saved.md" $"\n($ADDED | get "words.md")"
+      let files = $ADDED | insert "saved.md" $"\n($ADDED | get 'words.md')"
       let again = run-factory $NOTE_WORDS {steps: $steps, files: $files}
       assert-ended $again 0 {n: 1, path: $"($again.folder)/saved.md"}
       assert equal $again.changes []
@@ -5074,7 +5074,7 @@ def landing-cases []: nothing -> list<any> {
     }}
     {name: "land: the merge ask shows the first `should` of the review it attaches, in one short line", run: {||
       let ask = {|verdict, files|
-        let steps = [...$IMPLEMENTED $"dispatch k=2 role=review row=deep ($IN_FOLDER)" ($verdict | str replace "C:/work/2-review.md" "<dir>/report.md")]
+        let steps = [...$IMPLEMENTED $"dispatch k=2 role=review row=deep ($IN_FOLDER)" ...($verdict | append [] | str replace "C:/work/2-review.md" "<dir>/report.md")]
         let run = run-land $steps {files: $files}
         assert-ended $run 0 {decision: asked}
         open --raw $"($run.folder)/state/bodies/12-ask.md" | lines | skip until {|line| $line starts-with "Findings: " } | skip 1
@@ -5085,6 +5085,8 @@ def landing-cases []: nothing -> list<any> {
       let words = 1..60 | each { "word" } | str join " "
       let cut = 1..40 | each { "word" } | str join " "
       assert equal (do $ask $"($PASS) should=2" (do $report $words)) ["" $"The reviewer's first `should`: ($cut)…"]
+      let retitled = $"($PASS) should=1" | append ["followup n=1 kind=dod to=implement k=1" $DONE]
+      assert equal (do $ask $retitled (do $report $short)) ["" $"The reviewer's first `should`, from before the title was corrected: ($short)"]
       assert equal (do $ask $PASS (do $report $short)) []
       assert equal (do $ask $"($PASS) should=1" {"report.md": "FACTORY-REPORT v1\n\nOne thing should change.\n"}) []
       assert equal (do $ask $"($PASS) should=1" {}) []

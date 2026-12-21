@@ -1059,7 +1059,7 @@ export def crew-block [state: record, policy: record]: nothing -> list<string> {
   let answers = list-field $verdict.lenses? | parse "{lens}:{answer}"
   let chosen = list-field $state.review_brief.lenses? | each {|lens|
     let answer = $answers | where lens == $lens | get -o 0.answer | default "not-run"
-    $"($lens) (if $answer == "not-run" { "not checked" } else { $answer })"
+    $"($lens) (if $answer == 'not-run' { 'not checked' } else { $answer })"
   }
   let dropped = list-field $state.review_brief.dropped?
   let lenses = $chosen ++ ($dropped | each {|lens| $"($lens) not checked" })
@@ -1695,7 +1695,7 @@ export def followup-plan [state: record, policy: record, to: string, kind: strin
     })
     "conflict" => $"`($state.pr.url)` conflicts with `($state.pr.base)`. Merge `origin/($state.pr.base)` into your branch, resolve, push, and report with the new head. Do not rebase."
     "owner" => ([
-      $"Your owner added:\n($facts.notes | str trim | str join "\n\n")"
+      (["Your owner added:" ($facts.notes | str trim | str join "\n\n")] | str join "\n")
       (if $to == "implement" and $verdict.verdict? == "changes" { $"Open findings: `($verdict.path)`." })
       (if $to == "implement" { "Do it, push, and report with the new head." } else { "Answer in a new report file, and report." })
     ] | compact | str join "\n\n")
@@ -1888,7 +1888,7 @@ export def start-plan [state: record, policy: record, flags: record, facts: reco
     (if $state.source == $OWNER_REQUEST and ($facts.request? | is-not-empty) {
       $"Owner request:\n($facts.request | str trim)"
     })
-    (if ($facts.notes | is-not-empty) { $"Your owner added:\n($facts.notes | str trim | str join "\n\n")" })
+    (if ($facts.notes | is-not-empty) { ["Your owner added:" ($facts.notes | str trim | str join "\n\n")] | str join "\n" })
     (if $finishing != null { $"Finishing work\n($finishing)" })
   ] | compact | str join "\n\n"
 
@@ -2016,7 +2016,7 @@ export def orca-json [orca: string, arguments: list<string>]: nothing -> any {
 # The rendered policy file as a record.
 export def load-policy [path: path]: nothing -> record {
   try { open --raw $path | from toml } catch {|problem|
-    error make {msg: $"The policy file ($path | str replace --all "\\" "/") cannot be read: ($problem.msg)"}
+    error make {msg: $"The policy file ($path | str replace --all '\' '/') cannot be read: ($problem.msg)"}
   }
 }
 

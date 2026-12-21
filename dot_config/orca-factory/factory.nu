@@ -1149,12 +1149,16 @@ def next-line [file: string]: nothing -> any {
 }
 
 # The line of a merge ask that gives the first `should` of the review behind it, or null when
-# there is none or its report cannot be read.
+# there is none or its report cannot be read. A title that was put right moves no head, so the
+# review can still complain of the old one.
 def finding-line [state: record, verdict: record]: nothing -> any {
   let file = report-file $state $verdict
   if $verdict.should == 0 or $file == null { return null }
   let words = try { first-should (open --raw $file | into string) } catch { null }
-  if $words != null { $"The reviewer's first `should`: ($words | shortened $FINDING_LENGTH)" }
+  if $words == null { return null }
+  let is_retitled = $state.followups | any {|sent| $sent.kind == "dod" and $sent.to == "implement" and $sent.order > $verdict.order }
+  let age = if $is_retitled { ", from before the title was corrected" }
+  $"The reviewer's first `should`($age): ($words | shortened $FINDING_LENGTH)"
 }
 
 # Raises an ask on a job's item, then writes the comment that names it. `ask` is {code,
@@ -1490,7 +1494,7 @@ def "main close" [
       let uncommitted = $worktrees.uncommitted
       if not $job.closed and ($uncommitted | is-not-empty) {
         let text_file = $"($context.state)/bodies/($item)-uncommitted.md"
-        save-text $context $text_file $"($uncommitted | str join "\n")\n"
+        save-text $context $text_file ($uncommitted | each { $"($in)\n" } | str join)
         change-item $context [comment $"($item)" "--text-file" $text_file] | ignore
       }
       if not $job.closed { cancel-item $context $item $ground }
