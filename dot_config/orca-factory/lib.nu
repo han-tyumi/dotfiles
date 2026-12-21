@@ -599,6 +599,26 @@ def is-blocked [report: any]: nothing -> bool {
   $report.outcome? == "blocked" and $report.class? !~ '^RECLASSIFY'
 }
 
+# The risk that a review goes by: the newest report's. A blocked worker that names none has
+# not judged the change, so then it is that of the newest report that was not blocked.
+def reported-risk [state: record]: nothing -> string {
+  let newest = $state.reports | last
+  let judged = $state.reports | where {|report| not (is-blocked $report) } | last
+  let report = if (is-blocked $newest) and ($newest.risk? | default none) == "none" { $judged } else { $newest }
+  $report.risk? | default none
+}
+
+# Whether the owner answered `Resume` to an ask about this blocked report: one that was
+# raised after it, and that no newer ask had replaced by then.
+def is-resumed [state: record, report: record]: nothing -> bool {
+  $state.asks | any {|ask|
+    (
+      $ask.code in [with-you blocked] and $ask.order > $report.order
+      and $ask.answer?.text? == "Resume" and not $ask.answer.late
+    )
+  }
+}
+
 # Reads an item's events in order into its comments, asks and sweep comments.
 #
 # A `FACTORY` comment or an ask counts only when the bot's chat that owned the item at that
@@ -754,13 +774,13 @@ export def parse-state [item: record]: nothing -> record {
 
   # A comment that Orca reported as failed may be there all the same, beside its second try.
   let followups = comments-of $comments followup | uniq-by n kind to k
+  let waits = comments-of $comments wait | each {|wait| {n: null, by: null} | merge $wait } | uniq-by n by
 
   # An escalation is written right before the dispatch it is for. Without that dispatch after
   # it, its worker could not be recorded and was stopped, and the escalation is not spent.
   let escalations = comments-of ($comments | window 2 | where {|pair|
     $pair.1.comment == "dispatch" and $pair.1.fields.k? == $pair.0.fields.k?
   } | each { first }) escalation
-  let waits = comments-of $comments wait
   let kind = $kinds | last | get -o kind | default ($job.kind?) | default "change"
 
   let orphaning = comments-of $comments adopted | where run == "none"
@@ -849,6 +869,7 @@ export def parse-state [item: record]: nothing -> record {
 
   {
     item: $item.number
+    bot_id: $item.bot_id
     status: $item.status
     closed: ($item.status in [done canceled])
     title: $item.title
@@ -1108,6 +1129,13 @@ def answer-action [state: record, pr: any]: nothing -> any {
   }
 }
 
+# Whether a reminder is still to wake the chat for the checks of this head.
+def is-waiting [state: record, head: string, now: datetime]: nothing -> bool {
+  let wait = $state.waits | last
+  if $state.status != "waiting" or $wait.sha? != $head { return false }
+  try { ($wait.by | into datetime) > $now } catch { false }
+}
+
 # The first matching row of the transition table, for a job that is not closed.
 def decide [state: record, pr: any, answered: bool, now: datetime]: nothing -> record {
   let policy = $state.policy
@@ -1172,7 +1200,13 @@ def decide [state: record, pr: any, answered: bool, now: datetime]: nothing -> r
     return (start-action $state $newest.role --row $newest.row)
   }
 
-  if (is-blocked $report) {
+  # An implementer that was blocked on something outside its pull request leaves the pull
+  # request to be judged as it is now.
+  let is_resumed = (is-blocked $report) and (is-resumed $state $report)
+  if $is_resumed and ($report.role != "implement" or $state.pr == null) {
+    return (start-action $state $newest.role --row $newest.row --hint $"blocked ($report.path)")
+  }
+  if (is-blocked $report) and not $is_resumed {
     if $has_note { return (start-action $state $newest.role --row $newest.row) }
     if $report.role == "implement" and $can_escalate { return (start-action $state implement --escalate) }
     return (ask-action blocked)
@@ -1213,7 +1247,7 @@ def decide [state: record, pr: any, answered: bool, now: datetime]: nothing -> r
   if $verdict == null or $pr == null { return (ask-action script-error) }
 
   if $verdict.sha != $pr.head {
-    let wanted = review-row $state.classified_row $state.escalated $report.risk $pr.protected_hits $pr.tags $state.kind
+    let wanted = review-row $state.classified_row $state.escalated (reported-risk $state) $pr.protected_hits $pr.tags $state.kind
     let given = $state.dispatches | where role == "review" | last | get row
     if (row-rank $wanted) > (row-rank $given) { return (start-action $state review) }
     if (is-under-cap $state $policy reviews) { return (followup-action $state $pr review rereview) }
@@ -1240,6 +1274,7 @@ def decide [state: record, pr: any, answered: bool, now: datetime]: nothing -> r
     return (ask-action checks)
   }
   if $pr.checks == "pending" or $pr.mergeable == "UNKNOWN" {
+    if (is-waiting $state $pr.head $now) { return {action: wait-checks} }
     if (is-under-cap $state $policy waits) { return {action: wait} }
     return (ask-action budget waits)
   }
@@ -1616,8 +1651,7 @@ export def start-plan [state: record, policy: record, flags: record, facts: reco
     if $row_above == null { return {exit: 2, reason: $"There is no row above ($state.implement_row)."} }
     $row_above
   } else if $role == "review" {
-    let risk = $state.reports | last | get -o risk | default "none"
-    review-row $state.classified_row $state.escalated $risk $facts.pr.protected_hits $facts.pr.tags $state.kind
+    review-row $state.classified_row $state.escalated (reported-risk $state) $facts.pr.protected_hits $facts.pr.tags $state.kind
   } else {
     $flags.row?
   }
@@ -1847,6 +1881,7 @@ export def item-record [pages: list<any>]: nothing -> record {
   }
   {
     number: $item.number
+    bot_id: $bot_id
     status: $status
     title: $item.title
     done_means: $item.doneMeans
@@ -1905,6 +1940,21 @@ export def work-records [result: any]: nothing -> list<any> {
     let own = $rows | where dispatchId == $dispatch
     {dispatch: $dispatch, state: $own.0.state, idle: ($own | any {|row| $row.idle? == true })}
   }
+}
+
+# The automations Orca lists, as {automations, fired}, each a list of {id, name, bot_id}.
+# A one-time reminder that has run stays listed for up to a minute, and is under `fired`.
+export def list-automations [orca: string]: nothing -> record {
+  automation-records (orca-json $orca [automations list])
+}
+
+# The adapter for that list. Orca leaves `firedWaits` out when no reminder has just run.
+export def automation-records [result: any]: nothing -> record {
+  let fired = $result.firedWaits? | default []
+  let entries = $result | require-fields "automations list" [automations] | get automations | each {|entry|
+    $entry | require-fields "an automation" [id name] | {id: $in.id, name: $in.name, bot_id: $in.bot?.botId?}
+  }
+  {automations: ($entries | where id not-in $fired), fired: ($entries | where id in $fired)}
 }
 
 # A pull request as it is on GitHub now, with its protected hits, tags and checks.

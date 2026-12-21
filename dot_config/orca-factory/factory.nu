@@ -44,6 +44,9 @@ const SENT_REPORT_WAIT = 5sec
 # How long the script waits before it writes a comment again that Orca refused.
 const COMMENT_WAIT = 2sec
 
+# How long a job waits for its checks before it looks again.
+const CHECKS_WAIT = 10min
+
 # How far GitHub's clock and this machine's may be apart.
 const CLOCK_DIFFERENCE = 5min
 
@@ -52,6 +55,15 @@ def slashed []: string -> string { str replace --all '\' '/' }
 def one-line []: string -> string { str trim | str replace --all --regex '\s*\n\s*' ' ' }
 
 def first-characters [count: int]: string -> string { split chars | first $count | str join }
+
+# A text of at most this many characters, cut after a whole word and then ended by an
+# ellipsis.
+def shortened [count: int]: string -> string {
+  let text = $in
+  if ($text | split chars | length) <= $count { return $text }
+  let words = $text | first-characters $count | str replace --regex '\s+\S*$' '' | first-characters ($count - 1)
+  $"($words | str replace --regex '[\s,;:]+$' '')…"
+}
 
 # Ends the script with an object on stdout and one line on stderr.
 def stop [exit_code: int, printed: record, words: string] {
@@ -156,13 +168,14 @@ def record-fact [context: record, item: int, kind: string, fields: record] {
   change-item $context [comment $"($item)" "--text" ([FACTORY $kind ...$pairs] | str join " ")] | ignore
 }
 
-# Writes the comment of a message that is out already and cannot be sent twice.
-def record-sent [context: record, item: int, kind: string, fields: record] {
+# Writes the comment of something that is done already and must not be done twice. `done` says
+# what that is, for the error when no try succeeds.
+def record-done [context: record, item: int, kind: string, fields: record, done: string] {
   for attempt in 1..3 {
     if $attempt > 1 { sleep $COMMENT_WAIT }
     try { return (record-fact $context $item $kind $fields) } catch {|problem|
       if $attempt == 3 {
-        error make {msg: $"The follow-up ($fields.n) was sent, but it could not be recorded: ($problem.msg)"}
+        error make {msg: $"($done), but it could not be recorded: ($problem.msg)"}
       }
     }
   }
@@ -235,7 +248,7 @@ def read-pr-state [context: record, url: string]: nothing -> string {
 }
 
 def main [] {
-  print --stderr "Usage: factory.nu <repos|policy|draft|job|admit|open|state|record|next|start|followup|ask|land|close> [flags]"
+  print --stderr "Usage: factory.nu <repos|policy|draft|job|admit|open|state|record|next|start|followup|wait|ask|land|close> [flags]"
   exit 2
 }
 
@@ -793,9 +806,97 @@ def "main followup" [
 
     # Orca says how a finished worker was reached. One that never reported gets plain mail.
     let fact = $plan.comment | update receipt ($mail.result.delivery? | default mail)
-    record-sent $context $item followup $fact
+    record-done $context $item followup $fact $"The follow-up ($fact.n) was sent"
     if $job.status != "in-progress" { change-item $context [set $"($item)" "--status" in-progress] | ignore }
     show $context ($fact | select n kind to k receipt)
+  }
+}
+
+def reminder-name [item: int]: nothing -> string { $"Checks item ($item)" }
+
+# The ids of the reminders of a job's item, those that have fired included.
+def list-reminders [context: record, state: record]: nothing -> list<string> {
+  let listed = list-automations $context.orca
+  $listed.automations ++ $listed.fired
+  | where name == (reminder-name $state.item) and bot_id == $state.bot_id
+  | get id
+}
+
+# Removes the reminders of a job's item, and returns what Orca refused to remove.
+def remove-reminders [context: record, state: record]: nothing -> list<string> {
+  let refused = list-reminders $context $state | each {|id|
+    let removal = change-orca $context [automations remove $id "--json"]
+    if not $removal.ok { {id: $id, words: $"The reminder ($id) was not removed: (orca-words $removal)"} }
+  } | compact
+  if $refused == [] { return [] }
+
+  # A reminder that has fired removes itself, also between the list and the removal.
+  let left = try { list-reminders $context $state } catch { $refused.id }
+  $refused | where id in $left | get words
+}
+
+# Removes the reminders of a job that ends, and returns notes on what may be left. One that is
+# left wakes the chat of a closed item once, and does no more.
+def clear-reminders [context: record, state: record]: nothing -> list<string> {
+  try { remove-reminders $context $state } catch {|problem|
+    [$"A reminder for item ($state.item) may be left, and will fire once at most: ($problem.msg)"]
+  }
+}
+
+# Makes the reminder that wakes this chat for its job's checks and records it. Returns the
+# fields of its comment, with `notes` on what Orca refused.
+def make-reminder [context: record, state: record, bot: string, head: string]: nothing -> record {
+  let item = $state.item
+  let notes = remove-reminders $context $state
+  let by = (date now) + $CHECKS_WAIT | format date "%Y-%m-%dT%H:%M:%S%:z"
+  let failure = try {
+    let reminder = change-orca $context [
+      automations create "--bot" $bot "--name" (reminder-name $item) "--once" "--by" $by
+      "--item" $"($item)" "--prompt" $"Checks reminder for item ($item)." "--json"
+    ]
+    if not $reminder.ok or $reminder.exit_code != 0 { orca-words $reminder }
+  } catch {|problem| $problem.msg }
+
+  # Orca may keep a reminder that it could not link to the item.
+  if $failure != null {
+    let left = try { remove-reminders $context $state } catch {|problem|
+      [$"Whether a reminder is left could not be read: ($problem.msg)"]
+    }
+    error make {msg: ([$failure ...$left] | str join " ")}
+  }
+
+  let fact = {n: (($state.waits | length) + 1), by: $by, shape: reminder, sha: $head}
+  record-done $context $item wait $fact "The reminder was made"
+  $fact | insert notes $notes
+}
+
+# Sets a job's item Waiting for the checks of its pull request, with one reminder that wakes
+# this chat.
+def "main wait" [
+  --item: int
+  --orca: path = "orca", --gh: path = "gh", --state: path, --policy: path, --dry-run
+] {
+  require-flags {item: $item}
+  run-command {||
+    let context = open-context {orca: $orca, gh: $gh, state: $state, policy: $policy, dry_run: $dry_run}
+    let job = read-own-job $context $item
+    if $job.closed { misuse $"Item ($item) is closed." }
+    if $job.pr == null { misuse "A wait needs a recorded pull request." }
+    let rows = (read-repo $context $job.repo $job.login).policy
+    if not (is-under-cap $job $rows waits) { require-plan {exit: 3, cap: waits} }
+    let pr = read-pr $gh $job.pr.url $rows
+
+    # Orca moves no item from Needs you to Waiting.
+    if $job.status == "needs-you" { change-item $context [set $"($item)" "--status" in-progress] | ignore }
+    change-item $context [set $"($item)" "--status" waiting "--note" "CI on the pull request"] | ignore
+    let made = try { make-reminder $context $job $rows.factory.bot $pr.head } catch {|problem|
+      # Nothing is sure to wake a chat whose item says Waiting now.
+      let left = try {
+        change-item $context [set $"($item)" "--status" in-progress] | ignore
+      } catch {|refusal| $" The item is still Waiting: ($refusal.msg)" }
+      error make {msg: $"($problem.msg)($left)"}
+    }
+    show $context $made
   }
 }
 
@@ -904,7 +1005,7 @@ def "main ask" [
     }
     let next = if $code == "blocked" {
       try { (parse-report (open --raw $report.path | into string) []).next } catch { "see its report." }
-      | first-characters 80
+      | shortened 80
     }
     let fields = match $code {
       "budget" => {cap: $cap}
@@ -1087,8 +1188,8 @@ def cancel-item [context: record, item: int, reason: string] {
   if not $forced.ok { stop 6 {refused: $forced.error.code} (orca-words $forced) }
 }
 
-# Ends a job: its workers, its reviewer's branch, its worktrees when it merged, and its item,
-# unless an earlier run closed that already.
+# Ends a job: its workers, its reminders, its reviewer's branch, its worktrees when it
+# merged, and its item, unless an earlier run closed that already.
 def "main close" [
   --item: int
   --merged
@@ -1106,7 +1207,7 @@ def "main close" [
       if $job.pr == null or (read-pr-state $context $job.pr.url) != "MERGED" {
         stop 6 {refused: "the pull request is not merged"} "The pull request is not merged."
       }
-      let notes = (end-workers $context $job) ++ (remove-worktrees $context $job)
+      let notes = (end-workers $context $job) ++ (clear-reminders $context $job) ++ (remove-worktrees $context $job)
       if not $job.closed {
         let done = change-orca $context [bot item done $"($item)" "--note" $"($job.pr.url) merged." "--json"]
         if not $done.ok { stop 6 {refused: $done.error.code} (orca-words $done) }
@@ -1117,7 +1218,7 @@ def "main close" [
       if $ground == null {
         stop 6 {refused: "nothing says the job is abandoned"} "Nothing says the job is abandoned."
       }
-      let unreleased = end-workers $context $job
+      let unended = (end-workers $context $job) ++ (clear-reminders $context $job)
       let has_reviewer = $job.dispatches | any {|dispatch| $dispatch.role == "review" and $dispatch.created == "yes" }
       let kept_branch = if $has_reviewer { delete-review-branch $context $job }
       let worktrees = read-worktrees $job
@@ -1131,7 +1232,7 @@ def "main close" [
       let kept_pr = if $job.pr != null {
         $"The pull request ($job.pr.url) and its branch ($job.pr.branch) were left as they are."
       }
-      $unreleased ++ $uncommitted ++ $worktrees.kept ++ ([$kept_branch $kept_pr] | compact)
+      $unended ++ $uncommitted ++ $worktrees.kept ++ ([$kept_branch $kept_pr] | compact)
     }
     record-fact $context $item closed {how: (if $merged { "merged" } else { "abandoned" })}
     show $context {closed: true, notes: $notes}
@@ -1139,8 +1240,6 @@ def "main close" [
 }
 
 def --wrapped "main note" [...arguments: string] { refuse-unbuilt "factory.nu note" }
-
-def --wrapped "main wait" [...arguments: string] { refuse-unbuilt "factory.nu wait" }
 
 def --wrapped "main forward" [...arguments: string] { refuse-unbuilt "factory.nu forward" }
 

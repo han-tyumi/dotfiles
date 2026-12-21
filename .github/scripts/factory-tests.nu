@@ -185,6 +185,7 @@ def build-item [steps: list<any>, --states: record = {}, --extra: record = {}]: 
   let reports = $comments | where $it starts-with "FACTORY report " | each { comment-values }
   {
     number: 12
+    bot_id: bot-1
     status: (if $question != null { "needs-you" } else { "in-progress" })
     title: "widgets: mend the parser"
     done_means: "The parser reads an empty list."
@@ -716,6 +717,9 @@ def state-cases []: nothing -> list<any> {
     ["dispatches" ["dispatch k=1 role=implement row=standard" "dispatch k=2 role=review row=deep"] dispatches 2]
     ["reviews" ["dispatch k=1 role=review row=deep" "followup n=1 kind=rereview to=review k=1"] reviews 2]
     ["waits" ["wait n=1" "wait n=2"] waits 2]
+    ["waits, one of them written twice" ["wait n=1 by=9:00" "wait n=1 by=9:00"] waits 1]
+    ["waits, with one number for two" ["wait n=1 by=9:00" "wait n=1 by=9:10"] waits 2]
+    ["waits, one of them without its fields" ["wait" "wait n=1 by=9:00"] waits 2]
     ["fix" ["dispatch k=1 role=implement row=standard" "followup n=1 kind=fix to=implement k=1"] fix 1]
     ["checks" ["dispatch k=1 role=implement row=standard" "followup n=1 kind=checks to=implement k=1"] checks 1]
     ["conflict" ["dispatch k=1 role=implement row=standard" "followup n=1 kind=conflict to=implement k=1"] conflict 1]
@@ -1224,6 +1228,81 @@ def answer-cases []: nothing -> list<any> {
     ["a waiver for an older head" [$JOB "dispatch k=1 role=implement row=standard" $PR "dispatch k=2 role=review row=deep" $"($PASS) sha=($NEW_SHA)" ...(asked dod "Land anyway" $"($at_head)title")] ($titled | update pr {title: "Nope", head: $NEW_SHA}) {action: followup, to: implement, kind: dod}]
     ["a waiver that names another line" [...$IMPLEMENTED "dispatch k=2 role=review row=deep need_ran=yes" $"($PASS) ran=none" ...(asked dod "Land anyway" $"($at_head)changelog")] $answered {action: followup, to: review, kind: dod}]
   ] | action-cases "answer"
+}
+
+# An owner who looks into a worker's blocked report, and then has the job go on.
+const LOOKED = [{ask: blocked} {answer: "I will look"} {ask: with-you} {answer: Resume}]
+
+# The next step of a job whose newest report is blocked, once its owner answered `Resume`.
+def resume-cases []: nothing -> list<any> {
+  let review = {action: start, role: review}
+  let ask_blocked = {action: ask, code: blocked}
+  let failing = {pr: {checks: fail, failed_checks: [lint]}}
+  let checking = "followup n=1 kind=checks to=implement k=1"
+  let top_row = $PASSED | str replace row=standard row=complex | str replace row=deep row=risk
+  let blocked_on_checks = [...$top_row $checking $BLOCKED]
+  let looked_twice = [...$blocked_on_checks ...$LOOKED ($checking | str replace n=1 n=2) $BLOCKED ...$LOOKED]
+  let blocked_early = [...$IMPLEMENTING $PR $BLOCKED]
+  let blocked_review = [...$REVIEWED "report k=2 role=review outcome=blocked verdict=none path=C:/work/2-review.md"]
+  let blocked_plan = [...$PLANNING "report k=1 role=plan outcome=blocked path=C:/work/1-plan.md"]
+  let blocked_investigation = [...$INVESTIGATING "report k=1 role=investigate outcome=blocked path=C:/work/1-investigate.md"]
+  let plan_again = {action: start, role: plan, row: job, hint: "blocked C:/work/1-plan.md"}
+  let implement_again = {action: start, role: implement, row: complex, hint: $"blocked ($IMPLEMENT_REPORT)"}
+  let blocked_at_top = [...($top_row | first 2) $"($BLOCKED) path=($IMPLEMENT_REPORT)"]
+  let four_waits = 1..4 | each {|n| $"wait n=($n)" }
+  let pending = {pr: {checks: pending}}
+  let fixing = [...$FAULTED $FIXING $BLOCKED ...$LOOKED]
+  [
+    [name steps options expected];
+    ["the checks are well now" [...$blocked_on_checks ...$LOOKED] {answered: true} {action: land}]
+    ["the same, in a later turn" [...$blocked_on_checks ...$LOOKED] {} {action: land}]
+    ["the merge is agreed to" [...$blocked_on_checks ...$LOOKED ...(asked merge Merge $"sha=($SHA)")] {answered: true} {action: land}]
+    ["the checks still fail" [...$blocked_on_checks ...$LOOKED] $failing {action: followup, to: implement, kind: checks}]
+    ["blocked again" ($looked_twice | drop 4) $failing $ask_blocked]
+    ["the check rounds are spent" $looked_twice $failing {action: ask, code: checks}]
+    ["the checks run" [...$blocked_on_checks ...$LOOKED] $pending {action: wait}]
+    ["one more round of waits" [...$blocked_on_checks ...$LOOKED ...$four_waits ...(asked budget "Allow one more round" cap=waits)] ($pending | insert answered true) {action: wait}]
+    ["the pull request has no review" [...$blocked_early ...$LOOKED] {} $review]
+    ["the head moved" [...$blocked_on_checks ...$LOOKED] {pr: {head: $NEW_SHA}} {action: followup, to: review, kind: rereview}]
+    ["the head moved after a review that named a risk" [...$REVIEWED $"($PASS) risk=auth" $checking $BLOCKED ...$LOOKED] {pr: {head: $NEW_SHA}} $review]
+    ["a conflict" [...$blocked_on_checks ...$LOOKED] {pr: {mergeable: CONFLICTING}} {action: followup, to: implement, kind: conflict}]
+    ["the findings stand" $fixing {} {action: followup, to: implement, kind: fix}]
+    ["an implementer without a pull request" [...$blocked_at_top ...$LOOKED] {answered: true} $implement_again]
+    ["a planner" [...$blocked_plan ...$LOOKED] {answered: true} $plan_again]
+    ["an investigator" [...$blocked_investigation ...$LOOKED] {} {action: start, role: investigate, row: any, hint: "blocked C:/work/1-investigate.md"}]
+    ["a reviewer" [...$blocked_review ...$LOOKED] {} ($review | insert hint $"blocked ($REVIEW_REPORT)")]
+    ["the start was refused for its cap" [...$blocked_plan ...$LOOKED ...(asked budget "Allow one more round" cap=dispatches)] {answered: true} $plan_again]
+    ["the planner is blocked again" [...$blocked_plan ...$LOOKED "dispatch k=2 role=plan row=job" "report k=2 role=plan outcome=blocked"] {} $ask_blocked]
+    ["the reviewer is blocked again" [...$blocked_review ...$LOOKED "dispatch k=3 role=review row=deep" "report k=3 role=review outcome=blocked verdict=none"] {} $ask_blocked]
+    ["typed on the ask about the report" [...$blocked_on_checks ...(asked blocked Resume)] {answered: true} {action: land}]
+    ["the owner only looks" [...$blocked_plan ...(asked blocked "I will look")] {} $ask_blocked]
+    ["an ask raised before the report" [...$PLANNING {ask: with-you} ($blocked_plan | last) {answer: Resume}] {} $ask_blocked]
+    ["an ask that a newer one replaced" [...$blocked_plan {ask: with-you} {ask: blocked} {answer: Resume, asks_ago: 1}] {extra: {question: null}} $ask_blocked]
+    ["Resume on an ask about the script" [...$blocked_plan ...(asked script-error Resume)] {} $ask_blocked]
+  ] | action-cases "Resume after a blocked report"
+}
+
+# A chat that is woken before the reminder that it waits for.
+def early-wake-cases []: nothing -> list<any> {
+  let wait = $"wait n=1 shape=reminder sha=($SHA) by="
+  let ahead = $"($wait)2099-01-01T00:00:00+00:00"
+  let pending = {pr: {checks: pending}, extra: {status: waiting}}
+  let waits_again = {action: wait}
+  let keeps_waiting = {action: wait-checks}
+  let earlier_waits = 1..3 | each {|n| $"wait n=($n)" }
+  [
+    [name steps options expected];
+    ["the checks run" [...$PASSED $ahead] $pending $keeps_waiting]
+    ["GitHub works out whether it merges" [...$PASSED $ahead] ($pending | update pr {mergeable: UNKNOWN}) $keeps_waiting]
+    ["the last wait of the cap" [...$PASSED ...$earlier_waits ($ahead | str replace n=1 n=4)] $pending $keeps_waiting]
+    ["the checks failed" [...$PASSED $ahead] ($pending | update pr {checks: fail}) {action: followup, to: implement, kind: checks}]
+    ["the item is not Waiting" [...$PASSED $ahead] ($pending | update extra {status: in-progress}) $waits_again]
+    ["the reminder is due" [...$PASSED $"($wait)2020-01-01T00:00:00+00:00"] $pending $waits_again]
+    ["the wait was for another head" [...$PASSED ($ahead | str replace $SHA $NEW_SHA)] $pending $waits_again]
+    ["a newer wait is due" [...$PASSED $ahead ($wait + "2020-01-01T00:00:00+00:00" | str replace n=1 n=2)] $pending $waits_again]
+    ["a wait without a time" [...$PASSED $"wait n=1 sha=($SHA)"] $pending $waits_again]
+    ["a wait with a time that cannot be read" [...$PASSED $"($wait)soon"] $pending $waits_again]
+  ] | action-cases "woken before the reminder"
 }
 
 def combined-cases []: nothing -> list<any> {
@@ -1962,6 +2041,18 @@ def adapter-cases []: nothing -> list<any> {
       let result = {items: [{dispatchId: ctx_1, state: working} {dispatchId: ctx_1, state: working, idle: true}]}
       assert equal (work-records $result) [[dispatch state idle]; [ctx_1 working true]]
     }}
+    {name: "list-automations: a fired reminder is apart", run: {||
+      let result = fixture "automations-list.json" | get result
+      let fired = {id: "00000000-0000-4000-8000-000000000041", name: "Checks item 12", bot_id: bot-1}
+      let live = {id: "00000000-0000-4000-8000-000000000043", name: "Checks item 1", bot_id: bot-1}
+      assert equal (automation-records $result) {automations: [$live], fired: [$fired]}
+      assert equal (automation-records ($result | reject firedWaits)) {automations: [$fired $live], fired: []}
+      assert equal (automation-records {automations: [], items: [], orphanCount: 0}) {automations: [], fired: []}
+      let of_a_project = automation-records ($result | reject automations.1.bot)
+      assert equal $of_a_project.automations [($live | update bot_id null)]
+      assert-changed automations {|| automation-records {firedWaits: []} }
+      assert-changed name {|| automation-records ($result | reject automations.0.name) }
+    }}
     {name: "check-records: each way checks come back", run: {||
       let runs = fixture "pr-checks.json"
       assert equal (check-records $runs.fail) [[name bucket]; [test pass] [lint fail]]
@@ -2079,6 +2170,14 @@ def write-stand-in [folder: string, answers: list<any>] {
   }
 }
 
+# The environment that puts a folder first on the search path. Windows spells the variable
+# `Path` and ignores its case; `with-env` does not, and a second `PATH` beside it leaves to
+# chance which of the two a child process gets.
+def path-first [folder: string]: nothing -> record {
+  let name = $env | columns | where {|column| $column =~ "(?i)^path$" } | first
+  {} | insert $name ([$folder] ++ $env.PATH)
+}
+
 def stand-in-path [folder: string, name: string]: nothing -> string {
   $folder | path join (if $nu.os-info.name == "windows" { $"($name).cmd" } else { $name })
 }
@@ -2162,6 +2261,9 @@ def job-answers [item: record, pr: record]: nothing -> list<any> {
     })]]
     ["orca bot item" [(accepted {item: {number: 12}})]]
     ["orca repo list" [(reply (open --raw ($SCRIPTS | path join fixtures repo-list.json)))]]
+    ["orca automations list" [(accepted {automations: [], items: [], orphanCount: 0})]]
+    ["orca automations create" [(accepted {automation: {id: reminder-1, name: "Checks item 12"}})]]
+    ["orca automations remove" [(accepted {removed: true, id: reminder-1})]]
     ["orca orchestration send" [(accepted {messageId: "msg_1", next: "Keep going: start the job yourself."})]]
     ["orca orchestration worker-start" [(start-receipt ready)]]
     ["orca orchestration worker-stop" [(accepted {state: stopped})]]
@@ -2180,7 +2282,7 @@ def job-answers [item: record, pr: record]: nothing -> list<any> {
 }
 
 const READS = [
-  "orca bot item show" "orca bot work list" "orca repo list" "orca orchestration worker-show"
+  "orca bot item show" "orca bot work list" "orca repo list" "orca orchestration worker-show" "orca automations list"
   "gh api " "gh pr view" "gh pr checks" "chezmoi verify"
 ]
 
@@ -2229,11 +2331,10 @@ def run-factory [arguments: list<string>, options: record = {}]: nothing -> reco
   # not built takes its flags as they come.
   let own_flags = if ($options.from_copy? | default false) { [] } else { ["--policy" $"($folder)/policy.toml"] }
   let chat = if "chat" in $options { $options.chat } else { $JOB_CHAT }
-  let run = with-env {
+  let run = with-env ({
     ORCA_AGENT_SESSION_ID: ($chat | default "")
-    PATH: ([$folder] ++ $env.PATH)
     GIT_CONFIG_GLOBAL: $"($folder)/no-git-config"
-  } {
+  } | merge (path-first $folder)) {
     if $chat == null { hide-env ORCA_AGENT_SESSION_ID }
     run-ext $nu.current-exe [
       "--no-config-file" $script ...($arguments | each { str replace --all "<dir>" $folder }) ...$own_flags
@@ -2289,7 +2390,6 @@ def refusal-cases []: nothing -> list<any> {
     [[followup "--kind" owner "--item" "12" "--to" implement] "followup --kind owner"]
     [[followup "--kind" dod "--item" "12" "--to" review] "followup --kind dod"]
     [[note "--item" "12" "--text-file" "<dir>/task.md"] "note"]
-    [[wait "--item" "12"] "wait"]
     [[forward "--item" "12" "--request-file" "<dir>/task.md"] "forward"]
     [[issues "--item" "12" "--preview"] "issues"]
     [[stalled] "stalled"]
@@ -2362,7 +2462,7 @@ def run-upkeep [arguments: list<string>, options: record = {}]: nothing -> recor
   let common_flags = [
     "--orca" (stand-in-path $folder orca) "--gh" (stand-in-path $folder gh) "--state" $"($folder)/state"
   ]
-  let run = with-env {PATH: ([$folder] ++ $env.PATH)} {
+  let run = with-env (path-first $folder) {
     cd $folder
     run-ext $nu.current-exe [
       "--no-config-file" $script ...($arguments | each { str replace --all "<dir>" $folder })
@@ -2460,6 +2560,7 @@ def ownership-cases []: nothing -> list<any> {
     ["record" [record "--item" "12" "--report" none]]
     ["start" [start "--item" "12" "--role" implement "--row" standard "--task-file" "<dir>/task.md"]]
     ["followup" [followup "--item" "12" "--to" implement "--kind" conflict]]
+    ["wait" [wait "--item" "12"]]
     ["ask" [ask "--item" "12" "--code" with-you]]
     ["land" [land "--item" "12"]]
     ["close" [close "--item" "12" "--abandoned"]]
@@ -3080,6 +3181,13 @@ def next-cases []: nothing -> list<any> {
       assert-ended (run-factory [...$NEXT "--answered"] {steps: $steps}) 0 {action: close, how: abandoned}
       assert-ended (run-factory $NEXT {steps: $steps}) 0 {action: start, role: implement, escalate: true}
     }}
+    {name: "next: a fix round that is spent asks the owner after a blocked fix", run: {||
+      let steps = [...$FAULTED $FIXING $BLOCKED ...$LOOKED]
+      assert-ended (run-factory $NEXT {steps: $steps}) 0 {action: followup, kind: fix}
+      assert-ended (run-factory (followup fix implement) {steps: $steps}) 3 {refused: budget, cap: fix}
+      let allowed = [...$steps ...(asked budget "Allow one more round" cap=fix)]
+      assert-ended (run-factory (followup fix implement) {steps: $allowed}) 0 {n: 2, kind: fix}
+    }}
     {name: "next: --stalled asks the owner when nothing followed the nudge", run: {||
       let steps = [...$PASSED {sweep: nudge}]
       assert-ended (run-factory [...$NEXT "--stalled"] {steps: $steps}) 0 {action: ask, code: stalled}
@@ -3120,6 +3228,11 @@ def next-cases []: nothing -> list<any> {
 
 const START_IMPLEMENT = [start "--item" "12" "--role" implement "--row" standard "--task-file" "<dir>/task.md"]
 const START_REVIEW = [start "--item" "12" "--role" review "--task-file" "<dir>/task.md"]
+
+const RISKY_REVIEW = [
+  ...($IMPLEMENTED | str replace "k=1 role=implement path" "k=1 role=implement risk=security path")
+  "dispatch k=2 role=review row=risk" "report k=2 role=review outcome=blocked verdict=none"
+]
 
 const ESCALATE = [start "--item" "12" "--role" implement "--task-file" "<dir>/task.md" "--escalate"]
 const RETRY_IMPLEMENT = [start "--item" "12" "--role" implement "--retry-of" ctx_1]
@@ -3386,6 +3499,13 @@ def worker-cases []: nothing -> list<any> {
     {name: "start: no worker starts when the pull request cannot be read", run: {||
       let run = run-factory $START_REVIEW {steps: $IMPLEMENTED, answers: {"gh pr view": (reply "{}" 1 "no network")}}
       assert-holds $run {exit_code: 1, stdout: "", changes: []}
+    }}
+    {name: "start: a reviewer that was blocked is replaced on the same row", run: {||
+      let run = run-factory $START_REVIEW {steps: [...$RISKY_REVIEW ...$LOOKED]}
+      assert-ended $run 0 {k: 3}
+      assert equal (dispatch-written $run).row risk
+      let raised = $RISKY_REVIEW | str replace risk=security risk=none | str replace "outcome=blocked" "outcome=blocked risk=auth"
+      assert equal (dispatch-written (run-factory $START_REVIEW {steps: [...$raised ...$LOOKED]})).row risk
     }}
     {name: "start: no worker starts in a repo that Orca does not hold", run: {||
       let run = run-factory $START_IMPLEMENT {answers: {"orca repo list": (accepted {repos: []})}}
@@ -3754,6 +3874,205 @@ def followup-cases []: nothing -> list<any> {
   ]
 }
 
+const WAIT = [wait "--item" "12"]
+const PENDING = {steps: $PASSED, pr: {checks: pending}}
+const SET_IN_PROGRESS = "orca bot item set 12 --status in-progress --json"
+const SET_WAITING = "orca bot item set 12 --status waiting --note CI on the pull request --json"
+
+# An automation as `orca automations list` shows it.
+def automation-entry [id: string, name: string, bot: any = bot-1]: nothing -> record {
+  {id: $id, name: $name, bot: (if $bot != null { {botId: $bot, runsIn: chat, resultsTo: chat} }), enabled: true}
+}
+
+# The stand-in's answer when Orca lists these automations, those with an id in `fired` as
+# reminders that have run.
+def automations-reply [entries: list<any>, fired: list<string> = []]: nothing -> record {
+  accepted ({automations: $entries, items: [], orphanCount: 0}
+    | merge (if $fired != [] { {firedWaits: $fired} } else { {} }))
+}
+
+# Reminders of item 12, one of them fired, beside automations that only look like them.
+def mixed-automations []: nothing -> record {
+  automations-reply [
+    (automation-entry old-1 "Checks item 12") (automation-entry old-2 "Checks item 12")
+    (automation-entry other-item "Checks item 1") (automation-entry longer-item "Checks item 123")
+    (automation-entry other-name "Factory sweep") (automation-entry other-bot "Checks item 12" bot-2)
+    (automation-entry no-bot "Checks item 12" null)
+  ] [old-1]
+}
+
+const REMOVED_MIXED = ["orca automations remove old-2 --json" "orca automations remove old-1 --json"]
+
+def creates-of [run: record]: nothing -> list<string> { $run.changes | where $it starts-with "orca automations create" }
+
+def wait-cases []: nothing -> list<any> {
+  let four_waits = 1..4 | each {|n| $"wait n=($n)" }
+  let again = asked budget "Allow one more round" cap=waits
+  let refused_create = declined runtime_error
+  [
+    {name: "wait: sets Waiting, removes older reminders and makes one ten minutes ahead with --item", run: {||
+      let started_at = date now
+      let run = run-factory $WAIT ($PENDING | insert answers {"orca automations list": (mixed-automations)})
+      assert-ended $run 0 {n: 1, shape: reminder, sha: $SHA, notes: []}
+      let by = $run.printed.by
+      assert ($by =~ '^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d[+-]\d\d:\d\d$') $by
+      let ahead = ($by | into datetime) - $started_at
+      assert ($ahead > 9min + 59sec and $ahead <= 10min + ((date now) - $started_at)) $"($ahead)"
+      assert equal $run.changes [
+        $SET_WAITING
+        ...$REMOVED_MIXED
+        $"orca automations create --bot Munt Machine --name Checks item 12 --once --by ($by) --item 12 --prompt Checks reminder for item 12. --json"
+        $"orca bot item comment 12 --text FACTORY wait n=1 by=($by) shape=reminder sha=($SHA) --json"
+      ]
+    }}
+    {name: "wait: passes neither --runs-in nor --results-to", run: {||
+      let create = creates-of (run-factory $WAIT $PENDING) | first
+      for flag in [runs-in results-to on trigger] { assert not ($create has $"--($flag) ") $create }
+    }}
+    {name: "wait: a Needs-you item goes In progress first", run: {||
+      let run = run-factory $WAIT ($PENDING | insert extra {status: needs-you})
+      assert-ended $run 0 {n: 1}
+      assert equal ($run.changes | first 2) ["orca bot item set 12 --status in-progress --json" $SET_WAITING]
+    }}
+    {name: "wait: events auto still gives a reminder", run: {||
+      let run = run-factory $WAIT ($PENDING | insert row {events: auto})
+      assert-ended $run 0 {shape: reminder}
+      assert equal (creates-of $run | length) 1
+      assert not (creates-of $run | first | $in has "--on ")
+    }}
+    {name: "wait: a failed create removes what carries the name and is exit 1", run: {||
+      let unlinked = automations-reply [(automation-entry new-1 "Checks item 12") (automation-entry other-item "Checks item 1")]
+      let lists = {"orca automations list": [(automations-reply []) $unlinked]}
+      for failure in [
+        [reply exit_code words];
+        [$refused_create 1 "orca: runtime_error: Orca says runtime_error"]
+        [(accepted {automation: {id: new-1}} | update exit_code 1) 1 "orca exited 1"]
+        [(reply "" 1 "no link\n") 1 "orca: orca_failed: orca exited 1: no link"]
+        [(reply "saved") 10 "Orca output changed: the envelope has no ok."]
+      ] {
+        let run = run-factory $WAIT ($PENDING | insert answers ($lists | insert "orca automations create" $failure.reply))
+        assert-holds $run {exit_code: $failure.exit_code, stdout: ""}
+        assert equal ($run.stderr | str trim) $failure.words
+        assert equal ($run.changes | last 2) ["orca automations remove new-1 --json" $SET_IN_PROGRESS]
+        assert equal (facts-written $run) []
+      }
+    }}
+    {name: "wait: a failed create names a reminder that may be left", run: {||
+      let left = automations-reply [(automation-entry new-1 "Checks item 12")]
+      for case in [
+        [answers words];
+        [
+          {"orca automations list": [(automations-reply []) $left], "orca automations remove": (declined busy)}
+          "The reminder new-1 was not removed: orca: busy: Orca says busy"
+        ]
+        [
+          {"orca automations list": [(automations-reply []) (declined busy)]}
+          "Whether a reminder is left could not be read: orca: busy: Orca says busy"
+        ]
+      ] {
+        let run = run-factory $WAIT ($PENDING | insert answers ($case.answers | insert "orca automations create" $refused_create))
+        assert-holds $run {exit_code: 1, stdout: ""}
+        assert equal ($run.stderr | str trim) $"orca: runtime_error: Orca says runtime_error ($case.words)"
+      }
+    }}
+    {name: "wait: a reminder that Orca keeps is a note", run: {||
+      let answers = {
+        "orca automations list": (automations-reply [(automation-entry old-1 "Checks item 12")])
+        "orca automations remove": (declined busy)
+      }
+      let run = run-factory $WAIT ($PENDING | insert answers $answers)
+      assert-ended $run 0 {n: 1, notes: ["The reminder old-1 was not removed: orca: busy: Orca says busy"]}
+      assert equal (creates-of $run | length) 1
+    }}
+    {name: "wait: past the cap is exit 3 with cap waits", run: {||
+      let past = run-factory $WAIT {steps: [...$PASSED ...$four_waits], pr: {checks: pending}}
+      assert-ended $past 3 {refused: budget, cap: waits}
+      assert equal $past.changes []
+      let raised = run-factory $WAIT {steps: [...$PASSED ...$four_waits ...$again], pr: {checks: pending}}
+      assert-ended $raised 0 {n: 5}
+      let fourth = run-factory $WAIT {steps: [...$PASSED ...($four_waits | first 3)], pr: {checks: pending}}
+      assert-ended $fourth 0 {n: 4}
+    }}
+    {name: "wait: exit 12 makes nothing", run: {||
+      let run = run-factory $WAIT ($PENDING | insert chat chat-other)
+      assert-ended $run 12 {refused: "item 12 belongs to another chat"}
+      assert equal $run.calls ["orca bot item show 12 --json"]
+    }}
+    {name: "wait: the comment names the head that is live, not the reviewed one", run: {||
+      assert-ended (run-factory $WAIT {steps: $PASSED, pr: {head: $NEW_SHA}}) 0 {sha: $NEW_SHA}
+    }}
+    {name: "wait: a closed item and a job without a pull request are refused", run: {||
+      let closed = run-factory $WAIT ($PENDING | insert extra {status: done})
+      assert-ended $closed 2 {refused: "Item 12 is closed."}
+      let early = run-factory $WAIT {steps: $IMPLEMENTING}
+      assert-ended $early 2 {refused: "A wait needs a recorded pull request."}
+      assert equal ($closed.changes ++ $early.changes) []
+    }}
+    {name: "wait: nothing changes when the pull request cannot be read", run: {||
+      let run = run-factory $WAIT ($PENDING | insert answers {"gh pr view": (reply "{}" 1 "no network")})
+      assert-holds $run {exit_code: 1, stdout: "", changes: []}
+    }}
+    {name: "wait: an item that Orca does not set Waiting gets no reminder", run: {||
+      let run = run-factory $WAIT ($PENDING | insert answers {"orca bot item set": (declined busy)})
+      assert-holds $run {exit_code: 1, stdout: "", changes: [$SET_WAITING]}
+    }}
+    {name: "wait: a reminder that cannot be recorded stays and still wakes the chat", run: {||
+      let run = run-factory $WAIT ($PENDING | merge {answers: {"orca bot item comment": (declined busy)}, from_copy: true})
+      assert-holds $run {exit_code: 1, stdout: ""}
+      assert equal (facts-written $run | length) 3
+      assert equal ($run.stderr | str trim) "The reminder was made, but it could not be recorded: orca: busy: Orca says busy"
+      assert not ($run.changes | any {|change| $change starts-with "orca automations remove" })
+      assert equal ($run.changes | last) $SET_IN_PROGRESS
+    }}
+    {name: "wait: a comment that fails twice is tried again, and counts once", run: {||
+      let answers = {"orca bot item comment": [(declined busy) (declined busy) (accepted {})]}
+      let run = run-factory $WAIT ($PENDING | merge {answers: $answers, from_copy: true})
+      assert-ended $run 0 {n: 1}
+      assert equal ($run.changes | where $it starts-with "orca automations create" | length) 1
+      assert equal (facts-written $run | length) 3
+      let state = build-state [...$PASSED ...(facts-written $run)]
+      assert equal [($state.waits | length) $state.caps.waits.used] [1 1]
+    }}
+    {name: "wait: the item goes back In progress when the reminders cannot be read", run: {||
+      let run = run-factory $WAIT ($PENDING | insert answers {"orca automations list": (declined busy)})
+      assert-holds $run {exit_code: 1, stdout: "", changes: [$SET_WAITING $SET_IN_PROGRESS]}
+      assert equal ($run.stderr | str trim) "orca: busy: Orca says busy"
+    }}
+    {name: "wait: an item that Orca keeps Waiting is named", run: {||
+      let answers = {"orca automations create": $refused_create, "orca bot item set": [(accepted {}) (declined busy)]}
+      let run = run-factory $WAIT ($PENDING | insert answers $answers)
+      assert-holds $run {exit_code: 1, stdout: ""}
+      assert equal ($run.stderr | str trim) "orca: runtime_error: Orca says runtime_error The item is still Waiting: orca: busy: Orca says busy"
+    }}
+    {name: "wait: a refused removal is no note when the reminder is gone or the list cannot tell", run: {||
+      let two = automations-reply [(automation-entry old-1 "Checks item 12") (automation-entry old-2 "Checks item 12")] [old-1]
+      let one = automations-reply [(automation-entry old-2 "Checks item 12")]
+      let refused = "was not removed: orca: busy: Orca says busy"
+      for case in [
+        [after notes];
+        [(automations-reply []) []]
+        [$one [$"The reminder old-2 ($refused)"]]
+        [(declined busy) [$"The reminder old-2 ($refused)" $"The reminder old-1 ($refused)"]]
+      ] {
+        let answers = {"orca automations list": [$two $case.after], "orca automations remove": (declined busy)}
+        assert-ended (run-factory $WAIT ($PENDING | insert answers $answers)) 0 {n: 1, notes: $case.notes}
+      }
+    }}
+    {name: "next: after a wait the job lands once its checks pass, and waits again until then", run: {||
+      let waited = run-factory $WAIT $PENDING
+      let steps = [...$PASSED ...(facts-written $waited)]
+      assert equal ($waited.printed.by) (build-state $steps).waits.0.by
+      let options = {steps: $steps, extra: {status: waiting}}
+      let early = $options | insert pr {checks: pending}
+      let woken = $early | update steps { str replace --regex 'by=\S+' "by=2026-01-01T00:00:00+00:00" }
+      assert-ended (run-factory $NEXT $options) 0 {action: land}
+      assert-ended (run-factory $NEXT $early) 0 {action: wait-checks}
+      assert-ended (run-factory $NEXT $woken) 0 {action: wait}
+      assert-ended (run-factory $WAIT ($options | insert pr {checks: pending})) 0 {n: 2}
+    }}
+  ]
+}
+
 # The worktree of a worker, as its dispatch comment gives it, that is the folder of a run.
 const IN_FOLDER = "worktree=id:00000000-0000-4000-8000-000000000006::<dir>"
 
@@ -3770,7 +4089,7 @@ def ask-cases []: nothing -> list<any> {
     ["checks" $PASSED [] "" "CI still fails on PR #7." $i_will_look]
     ["conflict" $PASSED [] "" "PR #7 keeps conflicting with main." $i_will_look]
     ["scope" $IMPLEMENTED [] "" "PR #7 touches 16 files for a small job. Review it anyway?" ["Review it" Stop]]
-    ["blocked" [$JOB $"dispatch k=1 role=implement row=standard ($IN_FOLDER)" $"($BLOCKED) path=<dir>/report.md"] [] " fail=model" $"The implement worker is blocked: ('Which parser' | fill --width 80 --character x)" $i_will_look]
+    ["blocked" [$JOB $"dispatch k=1 role=implement row=standard ($IN_FOLDER)" $"($BLOCKED) path=<dir>/report.md"] [] " fail=model" $"The implement worker is blocked: Which…" $i_will_look]
     ["malformed" $IMPLEMENTING [] "" "A worker's report on item 12 cannot be read." $i_will_look]
     ["start-failed" [$JOB] [] "" "A worker did not start on item 12. Retry?" [Retry Stop]]
     ["lost-contact" $IMPLEMENTING [] "" "A worker on item 12 lost contact. Retry?" [Retry "I will look" Stop]]
@@ -3792,6 +4111,27 @@ def ask-cases []: nothing -> list<any> {
     ]
   }
   $ask_codes ++ [
+    {name: "ask: a long reason is cut after a word", run: {||
+      let start = 1..7 | each { "abcdefghi" } | str join " "
+      for case in [
+        [next shown];
+        [$"($start) abcdefghij" $"($start) abcdefghij"]
+        [$"($start) abcdefghi j" $"($start) abcdefghi…"]
+        [$"($start) abcdefghij k" $"($start)…"]
+        [$"($start) abcdefghijk" $"($start)…"]
+        [$"($start) abcd; owner must reset it." $"($start) abcd…"]
+        [("" | fill --width 90 --character x) $"('' | fill --width 79 --character x)…"]
+      ] {
+        let report = job-report implement {Outcome: blocked, PR: none, Branch: none, Head: none, Next: $case.next}
+        let run = run-factory [ask "--item" "12" "--code" blocked] {
+          steps: [$JOB $"dispatch k=1 role=implement row=standard ($IN_FOLDER)" $"($BLOCKED) path=<dir>/report.md"]
+          files: {"report.md": $report}
+        }
+        let shown = $run.changes.0 | parse --regex '--ask The implement worker is blocked: (?<reason>.*) --option I will look' | get 0.reason
+        assert equal $shown $case.shown
+        assert (($shown | split chars | length) <= 80)
+      }
+    }}
     {name: "ask: the comment holds what is known of the job, then the given text", run: {||
       let steps = $PASSED | str replace "role=implement path" "role=implement assumptions=2 path"
       let run = run-factory [ask "--item" "12" "--code" block "--comment-file" "<dir>/words.md"] {
@@ -3927,6 +4267,17 @@ def landing-cases []: nothing -> list<any> {
     assert equal (facts-written $run) [$"ask code=merge sha=($SHA)"]
   }
   $refused ++ $still ++ $raises ++ [
+    {name: "next: a job that was blocked on a check goes on to its merge", run: {||
+      let checking = "followup n=1 kind=checks to=implement k=1"
+      let steps = [...$PASSED $checking $BLOCKED ...$LOOKED]
+      let resumed = run-factory [...$NEXT "--answered"] {steps: $steps}
+      assert-ended $resumed 0 {action: land}
+      assert-ended (run-land $steps) 0 {decision: asked}
+      let merged = run-land [...$steps ...(asked merge Merge $"sha=($SHA)")] {
+        answers: {$VIEW_STATE: (reply '{"state":"MERGED"}')}
+      }
+      assert-ended $merged 0 {decision: merged}
+    }}
     {name: "land: the merge ask", run: {||
       let steps = [...$IMPLEMENTED $"dispatch k=2 role=review row=deep ($IN_FOLDER)" ($PASS | str replace "C:/work/2-review.md" "<dir>/report.md")]
       let run = run-land $steps {files: {"report.md": "The report.\n"}}
@@ -4135,6 +4486,54 @@ def closing-cases []: nothing -> list<any> {
         "orca orchestration worker-stop --dispatch ctx_8 --json"
         "orca orchestration worker-release --dispatch ctx_9 --json"
       ]
+    }}
+    {name: "close: removes the item's reminders, a fired one included, each way of closing", run: {||
+      let removes = {|run| $run.changes | where $it starts-with "orca automations " }
+      let mixed = {"orca automations list": (mixed-automations)} | merge (git-clone []).answers
+      for close in [[how steps ending]; [merged $PASSED done] [abandoned $stopped cancel]] {
+        let run = run-close $close.how {steps: $close.steps, answers: ($MERGED | merge $mixed)}
+        assert-ended $run 0 {closed: true}
+        assert equal (do $removes $run) $REMOVED_MIXED
+        let ended_at = $run.changes | enumerate | where {|change| $change.item starts-with $"orca bot item ($close.ending)" } | get 0.index
+        let removed_at = $run.changes | enumerate | where {|change| $change.item in $REMOVED_MIXED } | get index | math max
+        assert ($removed_at < $ended_at)
+      }
+    }}
+    {name: "close: another item's reminder stays", run: {||
+      let list = automations-reply [(automation-entry of-12 "Checks item 12") (automation-entry of-1 "Checks item 1")]
+      let item = item-page (build-item $PASSED | update number 1)
+      let answers = $MERGED | merge (git-clone []).answers | merge {"orca automations list": $list, "orca bot item show 1": $item}
+      let run = run-factory [close "--item" "1" "--merged"] {from_copy: true, steps: $PASSED, answers: $answers}
+      assert-ended $run 0 {closed: true}
+      assert equal ($run.changes | where $it starts-with "orca automations ") ["orca automations remove of-1 --json"]
+    }}
+    {name: "close: a reminder that Orca keeps is a note", run: {||
+      let answers = {
+        "orca automations list": (automations-reply [(automation-entry old-1 "Checks item 12")])
+        "orca automations remove": (declined busy)
+      }
+      let note = "The reminder old-1 was not removed: orca: busy: Orca says busy"
+      let merged = run-close merged {steps: $PASSED, answers: ($MERGED | merge (git-clone []).answers | merge $answers)}
+      assert-ended $merged 0 {closed: true, notes: [$note]}
+      let abandoned = run-close abandoned {steps: $stopped, answers: $answers}
+      assert-ended $abandoned 0 {closed: true}
+      assert ($note in $abandoned.printed.notes)
+    }}
+    {name: "close: a reminder that is gone by itself is no note", run: {||
+      let answers = $MERGED | merge (git-clone []).answers | merge {
+        "orca automations list": [(automations-reply [(automation-entry old-1 "Checks item 12")] [old-1]) (automations-reply [])]
+        "orca automations remove": (declined runtime_error)
+      }
+      assert-ended (run-close merged {steps: $PASSED, answers: $answers}) 0 {closed: true, notes: []}
+    }}
+    {name: "close: a job is closed although the automations cannot be read, with a note", run: {||
+      let answers = $MERGED | merge (git-clone []).answers | insert "orca automations list" (declined busy)
+      for close in [[how steps]; [merged $PASSED] [abandoned $stopped]] {
+        let run = run-close $close.how {steps: $close.steps, answers: $answers}
+        assert-ended $run 0 {closed: true}
+        assert ("A reminder for item 12 may be left, and will fire once at most: orca: busy: Orca says busy" in $run.printed.notes)
+        assert equal (facts-written $run) [$"closed how=($close.how)"]
+      }
     }}
     {name: "close: a second run after the item was closed leaves the item as it is", run: {||
       let clone = git-clone []
@@ -4349,6 +4748,7 @@ def dry-run-cases []: nothing -> list<any> {
     ["start" $START_IMPLEMENT {steps: $REVIEWED, states: {ctx_1: working}} ["orchestration worker-stop" "orchestration worker-start"]]
     ["start, a retry" $RETRY_IMPLEMENT {steps: $IMPLEMENTING, states: {ctx_1: stopped}, answers: (retry-answers task_1)} ["orchestration worker-start"]]
     ["followup" (followup fix implement) {steps: $FAULTED} ["orchestration send" "bot item comment"]]
+    ["wait" $WAIT ($PENDING | insert answers {"orca automations list": (mixed-automations)}) ["bot item set" "automations remove" "automations remove" "automations create" "bot item comment"]]
     ["ask" [ask "--item" "12" "--code" block] {steps: $PASSED} ["bot item set" "bot item comment"]]
     ["land, to ask" [land "--item" "12"] {steps: $PASSED, from_copy: true} ["bot item set" "bot item comment"]]
     ["land, to merge" [land "--item" "12"] {steps: $AGREED, from_copy: true} ["pr merge"]]
@@ -4375,10 +4775,10 @@ def main [] {
 
   let cases = [
     (policy-cases) (routing-cases) (review-row-cases) (text-cases) (path-tag-cases) (report-cases) (state-cases)
-    (forgery-cases) (fail-type-cases) (dod-cases) (crew-cases) (transition-cases) (answer-cases) (combined-cases) (start-cases)
+    (forgery-cases) (fail-type-cases) (dod-cases) (crew-cases) (transition-cases) (answer-cases) (resume-cases) (early-wake-cases) (combined-cases) (start-cases)
     (brief-header-cases) (land-cases) (adapter-cases)
     (stand-in-cases) (refusal-cases) (upkeep-cases) (ownership-cases) (intake-cases) (record-cases) (next-cases) (worker-cases) (followup-cases)
-    (ask-cases) (landing-cases) (closing-cases) (dry-run-cases)
+    (wait-cases) (ask-cases) (landing-cases) (closing-cases) (dry-run-cases)
   ] | flatten
   let failures = $cases | par-each --keep-order {|case|
     try { do $case.run; null } catch {|problem| {name: $case.name, problem: ($problem.rendered? | default $problem.msg)} }
