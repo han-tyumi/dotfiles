@@ -33,7 +33,7 @@ const OWN_POLICY = path self policy.toml
 
 const RAISABLE_CAPS = [dispatches reviews waits fix checks conflict consult]
 const FOLLOWUPS = [fix checks conflict dod owner rereview header nudge]
-const UNBUILT_ASKS = [epic consult stalled orphaned unanswered health]
+const UNBUILT_ASKS = [epic consult orphaned unanswered health]
 
 # How long Orca gets before it is asked again: whether a worker began its turn, and what a
 # reviewer sent with its report.
@@ -250,7 +250,7 @@ def read-pr-state [context: record, url: string]: nothing -> string {
 }
 
 def main [] {
-  print --stderr "Usage: factory.nu <repos|policy|draft|job|forward|admit|open|state|record|next|start|followup|note|wait|ask|land|close> [flags]"
+  print --stderr "Usage: factory.nu <repos|policy|draft|job|forward|admit|open|state|record|next|start|followup|note|wait|ask|land|close|stalled|sweep> [flags]"
   exit 2
 }
 
@@ -1125,6 +1125,7 @@ def ask-form [state: record, code: string, details: record]: nothing -> record {
       question: $"The factory script failed on item ($item). See the comment."
       options: [Resume "I will look" Stop]
     }
+    "stalled" => {question: $"Item ($item) stalled. Resume or cancel?", options: [Resume Cancel]}
     "with-you" => {
       question: $"Item ($item) is with you. Tell ($details.bot) what to do next, or merge or close the PR. Resume when ready?"
       options: [Resume Stop]
@@ -1509,8 +1510,167 @@ def "main close" [
 
 def --wrapped "main issues" [...arguments: string] { refuse-unbuilt "factory.nu issues" }
 
-def --wrapped "main stalled" [...arguments: string] { refuse-unbuilt "factory.nu stalled" }
+# The lines of `stalled`: one for each open job item the sweep lists, {item, title, reason,
+# nudged, sent, parked, nudged_at}, and one for each unrecorded link, {item, title, reason:
+# unrecorded, dispatch}. A job's chat is found from its item, never from a chat's title. A
+# pull request that GitHub cannot show counts as one that is still open.
+def stalled-lines [context: record, usage: any]: nothing -> list<any> {
+  let policy = load-policy $context.policy
+  let bot = $policy.factory.bot
+  let now = date now
+  let weekly_hold = (usage-gate (read-usage $usage $now) $policy $now).weekly_hold
+  let chats = list-chats $context.orca $bot
+  let work = list-work $context.orca $bot
+  mut lines = []
+  for number in (list-open-items $context.orca $bot) {
+    let job = job-record (read-item $context.orca $number)
+    let state = $job.state
+    if not (is-job-item $state) { continue }
+    let pr_state = if $state.pr != null { try { read-pr-state $context $state.pr.url } catch { null } }
+    let facts = {chats: $chats, work: $work, pr_state: $pr_state, weekly_hold: $weekly_hold, now: $now}
+    let reason = stalled-reason $job $facts
+    if $reason != null { $lines = $lines | append ({item: $number, title: $state.title} | merge $reason) }
+    for dispatch in (unrecorded-links $job) {
+      $lines = $lines | append {item: $number, title: $state.title, reason: unrecorded, dispatch: $dispatch}
+    }
+  }
+  $lines
+}
 
-def --wrapped "main sweep" [...arguments: string] { refuse-unbuilt "factory.nu sweep" }
+# The files under `<state>/health/` that name a job item, each {file, code, item}.
+def health-files [context: record]: nothing -> list<any> {
+  glob $"($context.state)/health/*.json" | each {|file|
+    let name = $file | path basename | parse --regex '^(?<code>orphaned|unanswered)-(?<item>\d+)\.json$' | get -o 0
+    if $name != null { {file: ($file | slashed), code: $name.code, item: ($name.item | into int)} }
+  } | compact
+}
+
+def health-file [context: record, code: string, item: int]: nothing -> string {
+  $"($context.state)/health/($code)-($item).json"
+}
+
+# Lists the stalled job items, one on each line.
+def "main stalled" [
+  --usage: path
+  --orca: path = "orca", --gh: path = "gh", --state: path, --policy: path, --dry-run
+] {
+  run-command {||
+    let context = open-context {orca: $orca, gh: $gh, state: $state, policy: $policy, dry_run: $dry_run}
+    stalled-lines $context $usage | each {|line| print ($line | to json --raw) } | ignore
+  }
+}
+
+# Whether Orca's answer to a send leaves unknown if the mail went out: no answer it could
+# read, or one that says the call timed out.
+def is-unknown-delivery [mail: record]: nothing -> bool {
+  $mail.error.code? == "orca_failed" or ($mail.error.code? | default "") =~ '(?i)time'
+}
+
+# Mails a quiet job's chat, and records on its item that it did. Orca lands the mail in
+# the chat that owns the item. A send whose outcome is unknown counts as sent.
+def nudge-job [context: record, bot: string, action: record]: nothing -> record {
+  let item = $"($action.item)"
+  let body_file = $"($context.state)/handoffs/nudge-($item)-(date now | format date '%Y%m%d-%H%M%S').md"
+  save-text $context $body_file (nudge-body $action.item $action.ask_stalled)
+  let mail = change-orca $context [
+    orchestration send "--to" $"bot:($bot)" "--item" $item "--type" handoff "--subject" $"Nudge item ($item)"
+    "--body-file" $body_file "--json"
+  ]
+  let next = if $action.ask_stalled { "ask-stalled" } else { "next" }
+  let is_unknown = not $mail.ok and (is-unknown-delivery $mail)
+  if not $mail.ok {
+    print --stderr $"The nudge of item ($item) was not accepted: ($mail.error.code): ($mail.error.message | one-line)"
+  }
+  let sent = if $mail.ok or $is_unknown {
+    {item: $action.item, done: nudged, do: $next} | merge (if $is_unknown { {delivery: unknown} } else { {} })
+  } else {
+    {item: $action.item, done: refused, code: $mail.error.code}
+  }
+  let text = if $mail.ok { "SWEEP nudge" } else if $is_unknown { "SWEEP nudge delivery=unknown" } else {
+    $"SWEEP refused code=($mail.error.code)"
+  }
+  let recorded = try { change-item $context [comment $item "--text" $text] | ignore; null } catch {|problem| $problem.msg }
+  if $recorded == null { $sent } else { $sent | merge {recorded: false, error: ($recorded | one-line)} }
+}
+
+# Moves a job's health file to its current code. It keeps the time of its first write and
+# whether it was asked.
+def refile-health [context: record, action: record] {
+  let from = health-file $context $action.from $action.item
+  let health = open --raw $from | from json | update code $action.code
+  save-text $context (health-file $context $action.code $action.item) ($health | to json)
+  if not $context.dry_run { rm $from }
+}
+
+# Does what `sweep-actions` asks for one line, and returns the line it prints.
+def sweep-action [context: record, bot: string, action: record]: nothing -> record {
+  match $action.do {
+    "record" => {
+      change-item $context [comment $"($action.item)" "--text" $"SWEEP unrecorded dispatch=($action.dispatch)"] | ignore
+      {item: $action.item, done: recorded, dispatch: $action.dispatch}
+    }
+    "file" => {
+      let at = date now | format date "%Y-%m-%dT%H:%M:%S%:z"
+      let health = {code: $action.code, item: $action.item, title: $action.title, at: $at, asked: false}
+      save-text $context (health-file $context $action.code $action.item) ($health | to json)
+      {item: $action.item, done: filed, code: $action.code}
+    }
+    "refile" => {
+      refile-health $context $action
+      {item: $action.item, done: refiled, code: $action.code, from: $action.from}
+    }
+    "nudge" => (nudge-job $context $bot $action)
+    _ => {item: $action.item, done: left, reason: $action.reason, why: $action.why}
+  }
+}
+
+# The stalled pass: `--check` exits 0 when `--apply` would act on a line, or when anything
+# it runs fails, and 1 only when it ran cleanly and found nothing. `--apply` records each
+# unrecorded link, writes a health file for a job whose chat is gone or did not answer two
+# nudges, mails every other quiet job's chat, and removes the health file of an item it no
+# longer lists so. It prints a line for each item as it is done, the listed ones it left
+# alone too, and goes on to the next item when one fails; then it exits 1. It raises no ask
+# and sets no item's status.
+def "main sweep" [
+  --apply
+  --check
+  --usage: path
+  --orca: path = "orca", --gh: path = "gh", --state: path, --policy: path, --dry-run
+] {
+  if $apply == $check { misuse "Give one of --apply and --check." }
+  let context = open-context {orca: $orca, gh: $gh, state: $state, policy: $policy, dry_run: $dry_run}
+  if $check {
+    let found = try {
+      let filed = health-files $context | select item code
+      let actions = sweep-actions (stalled-lines $context $usage) {filed: $filed, now: (date now)}
+      $actions | any {|action| $action.do != "none" }
+    } catch {|problem|
+      print --stderr ($problem.msg | one-line)
+      true
+    }
+    exit (if $found { 0 } else { 1 })
+  }
+  run-command {||
+    let bot = (load-policy $context.policy).factory.bot
+    let lines = stalled-lines $context $usage
+    let files = health-files $context
+    let shown = {|line| print ($line | merge (if $dry_run { {dry_run: true} } else { {} }) | to json --raw) }
+    mut failed = 0
+    for action in (sweep-actions $lines {filed: ($files | select item code), now: (date now)}) {
+      let line = try { sweep-action $context $bot $action } catch {|problem|
+        {item: $action.item, done: failed, error: ($problem.msg | one-line)}
+      }
+      if $line.done == "failed" or $line.recorded? == false { $failed = $failed + 1 }
+      do $shown $line
+    }
+    let kept = health-items $lines
+    for file in ($files | where {|file| $file.item not-in $kept }) {
+      if not $dry_run { rm $file.file }
+      do $shown {item: $file.item, done: unfiled, code: $file.code}
+    }
+    if ($lines | is-empty) and ($files | is-empty) { do $shown {done: nothing} }
+    if $failed > 0 { exit 1 }
+  }
+}
 
 def --wrapped "main health" [...arguments: string] { refuse-unbuilt "factory.nu health" }

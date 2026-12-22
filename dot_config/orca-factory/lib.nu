@@ -1498,6 +1498,151 @@ export def next-action [
   }
 }
 
+# The titles of items that are never job items: the standing items, and those Home makes
+# for a job that did not start.
+export const NOT_JOB_TITLES = ["Factory health" "Factory digest" "Job did not start"]
+
+# How long a job item may stay quiet before the sweep lists it, by reason. `ended_link` is
+# for a job whose newest worker's link reads `stopped` or `failed`, and `wait_deadline` how
+# long past its `FACTORY wait` deadline a Waiting item may be. `nudge_gap` is how old the
+# newest nudge must be before the next stage: a nudge that asks for the stalled ask, then
+# the `unanswered` file.
+const STALL_CLOCKS = {
+  not_started: 30min, stalled: 2hr, ended_link: 20min, waiting: 24hr, wait_deadline: 15min, nudge_gap: 50min
+}
+
+# The time of an item's newest event that is no `SWEEP` comment: a nudge is no sign of life.
+export def quiet-since [item: record]: nothing -> any {
+  $item.events | where {|event|
+    not ($event.kind == "commented" and $event.actor == "bot" and ($event.text | default "") =~ '^SWEEP [a-z]+')
+  } | last | get -o at
+}
+
+# An item with its state, as {item, state}, which the sweep's helpers take: the item is
+# parsed once for all of them.
+export def job-record [item: record]: nothing -> record { {item: $item, state: (parse-state $item)} }
+
+# Whether a parsed item is an open job item of the sweep's: it has a `FACTORY job` comment,
+# is not closed and is no standing or `Job did not start` item.
+export def is-job-item [state: record]: nothing -> bool {
+  $state.has_job and not $state.closed and $state.title not-in $NOT_JOB_TITLES
+}
+
+# Why the sweep lists an open job item, as {reason, nudged, sent, parked, nudged_at}, or
+# null when it lists none. `job` is what `job-record` returns. `facts` is {chats, work,
+# pr_state, weekly_hold, now}: the ids of the bot's chats that are not closed, the rows of
+# `list-work`, the `state` of the recorded pull request or null, and whether the weekly hold
+# is on.
+#
+# `nudged` counts the `SWEEP nudge` and `SWEEP refused` comments since the item's newest
+# `FACTORY` comment, `sent` the nudges among them, and `nudged_at` is the time of the newest
+# of them; `parked` is true when a `SWEEP parked` comment is newer than that comment.
+export def stalled-reason [job: record, facts: record]: nothing -> any {
+  let state = $job.state
+  if not (is-job-item $state) { return null }
+  let quiet = $facts.now - (quiet-since $job.item | default $facts.now)
+  let open_ask = $state.asks | where {|ask| $ask.id == $state.question } | get -o 0
+  let has_worker = $state.dispatches | is-not-empty
+  let reason = if $state.chat_id not-in $facts.chats {
+    "orphaned"
+  } else if $facts.pr_state in [MERGED CLOSED] and $open_ask.code? != "script-error" {
+    "landed"
+  } else if $state.status == "planned" and not $has_worker {
+    if $quiet >= $STALL_CLOCKS.not_started and not $facts.weekly_hold { "not-started" }
+  } else if $state.status in [planned in-progress] {
+    if (is-stalled-work $state ($facts | insert quiet $quiet)) { "stalled" }
+  } else if $state.status == "waiting" {
+    if (is-stalled-wait $job ($facts | insert quiet $quiet)) { "waiting" }
+  }
+  if $reason == null { return null }
+  let since = $state.sweeps | where order > $state.last_order
+  let counted = $since | where comment in [nudge refused]
+  {
+    reason: $reason
+    nudged: ($counted | length)
+    sent: ($counted | where comment == "nudge" | length)
+    parked: ($since | any {|sweep| $sweep.comment == "parked" })
+    nudged_at: ($counted | last | get -o at)
+  }
+}
+
+# Whether a job has no live worker (7.1's rule) and has been quiet too long. `facts` is
+# `stalled-reason`'s with `quiet` added.
+def is-stalled-work [state: record, facts: record]: nothing -> bool {
+  if $state.newest != null and (is-live ($state | insert work $facts.work) $facts.now) { return false }
+  let is_ended = $state.newest.link_state? in $ENDED_LINK_STATES
+  $facts.quiet >= (if $is_ended { $STALL_CLOCKS.ended_link } else { $STALL_CLOCKS.stalled })
+}
+
+# Whether a Waiting job waits on nothing that will wake it. A usage-limit note means Orca
+# resumes it. `facts` is `stalled-reason`'s with `quiet` added.
+def is-stalled-wait [job: record, facts: record]: nothing -> bool {
+  let state = $job.state
+  if ($job.item.wait_note? | default "") =~ ' (continues|usage resets) ' { return false }
+  let wait = $state.waits | last
+  let is_waited_on = $wait != null and not ($state.dispatches ++ $state.followups | any {|comment| $comment.order > $wait.order })
+  let by = try { $wait.by | into datetime } catch { null }
+  if $is_waited_on and $by != null and ($facts.now - $by) > $STALL_CLOCKS.wait_deadline { return true }
+  let is_reminded = $job.item.links | any {|link| $link.kind == "automation" and $link.active? == true }
+  $facts.quiet >= $STALL_CLOCKS.waiting and not $is_reminded
+}
+
+# The dispatch links of a job item that no `FACTORY dispatch` or `SWEEP unrecorded` comment
+# names, by `ref`: Orca's `latest` moves with a follow-up. `job` is what `job-record` returns.
+export def unrecorded-links [job: record]: nothing -> list<string> {
+  let state = $job.state
+  if not (is-job-item $state) { return [] }
+  let named = ($state.dispatches | each {|dispatch| $dispatch.dispatch? }) ++ (
+    $state.sweeps | where comment == "unrecorded" | each {|sweep| $sweep.fields.dispatch? }
+  ) | compact
+  $job.item.links | where {|link| $link.kind == "dispatch" and $link.ref not-in $named } | get ref
+}
+
+# What `sweep --apply` does for each line of `stalled`, as {item, title, reason, do}: `do`
+# is `record` (an unrecorded link, with `dispatch`), `file` (with `code`), `refile` (with
+# `code` and the old code as `from`), `nudge` (with `ask_stalled`) or `none` (with `why`:
+# `parked`, `filed`, or `nudged` while the newest nudge is under 50 minutes old). `context`
+# is {filed, now}: the health files there are, each {item, code}, and the time.
+export def sweep-actions [lines: list<any>, context: record]: nothing -> list<any> {
+  $lines | each {|line|
+    let base = $line | select item title reason
+    let is_recent = $line.nudged_at? != null and ($context.now - $line.nudged_at) < $STALL_CLOCKS.nudge_gap
+    if $line.reason == "unrecorded" {
+      $base | merge {do: record, dispatch: $line.dispatch}
+    } else if $line.parked {
+      $base | merge {do: none, why: parked}
+    } else if $line.reason != "orphaned" and $line.nudged >= 1 and $is_recent {
+      $base | merge {do: none, why: nudged}
+    } else if $line.reason == "orphaned" or $line.nudged >= 2 {
+      let code = if $line.reason == "orphaned" { "orphaned" } else { "unanswered" }
+      let held = $context.filed | where item == $line.item | get -o 0
+      $base | merge (if $held == null {
+        {do: file, code: $code}
+      } else if $held.code == $code {
+        {do: none, why: filed}
+      } else {
+        {do: refile, code: $code, from: $held.code}
+      })
+    } else {
+      $base | merge {do: nudge, ask_stalled: ($line.sent == 1)}
+    }
+  }
+}
+
+# The items whose health file a sweep keeps: those it lists as `orphaned`, or as nudged
+# twice, and that are not parked.
+export def health-items [lines: list<any>]: nothing -> list<int> {
+  $lines | where {|line|
+    $line.reason != "unrecorded" and not $line.parked? and ($line.reason == "orphaned" or $line.nudged? >= 2)
+  } | get item | uniq
+}
+
+# The body of the mail that wakes a quiet job's chat.
+export def nudge-body [item: int, ask_stalled: bool]: nothing -> string {
+  let next = if $ask_stalled { "ask-stalled" } else { "next" }
+  $"FACTORY-NUDGE v1 item ($item): not a new job. The sweep found this job quiet.\nDo: ($next)\n"
+}
+
 # The question of a merge ask, which names the head that the owner agrees to.
 export def merge-question [number: int, sha: string]: nothing -> string {
   $"Merge PR #($number) at ($sha | str substring 0..6)?"

@@ -2603,9 +2603,6 @@ def refusal-cases []: nothing -> list<any> {
   [
     [arguments part];
     [[issues "--item" "12" "--preview"] "issues"]
-    [[stalled] "stalled"]
-    [[sweep "--apply"] "sweep"]
-    [[sweep "--check"] "sweep"]
     [[health] "health"]
     [[health "--setup"] "health"]
     [[health "--answered"] "health"]
@@ -2615,7 +2612,6 @@ def refusal-cases []: nothing -> list<any> {
     [[start "--item" "12" "--role" plan "--row" epic "--task-file" "<dir>/task.md"] "start --role plan --row epic"]
     [[ask "--item" "12" "--code" epic] "ask --code epic"]
     [[ask "--item" "12" "--code" consult] "ask --code consult"]
-    [[ask "--item" "12" "--code" stalled] "ask --code stalled"]
     [[ask "--item" "12" "--code" orphaned] "ask --code orphaned"]
     [[ask "--item" "12" "--code" unanswered] "ask --code unanswered"]
     [[ask "--item" "12" "--code" health] "ask --code health"]
@@ -7635,6 +7631,323 @@ def routing-check-cases []: nothing -> list<any> {
   ]
 }
 
+# Why the sweep lists a job item built from these steps, without `nudged_at`. `options`,
+# all optional: `states` and `extra` of `build-item`; `chats`, the chats that are not
+# closed (the job's own by default); `work`, the work list (a busy row for each dispatch
+# link by default); `pr_state`; `weekly_hold`; `quiet`, how long after the newest event
+# that is no `SWEEP` comment it is now (3 hours by default), or `now` itself.
+def stall-of [steps: list<any>, options: record = {}]: nothing -> any {
+  let item = build-item $steps --states ($options.states? | default {}) --extra ($options.extra? | default {})
+  let now = $options.now? | default ((quiet-since $item) + ($options.quiet? | default 3hr))
+  let rows = $item.links | where kind == dispatch | each {|link| {dispatch: $link.ref, state: $link.state, idle: false} }
+  let line = stalled-reason (job-record $item) {
+    chats: ($options.chats? | default [$JOB_CHAT]), work: ($options.work? | default $rows), pr_state: $options.pr_state?
+    weekly_hold: ($options.weekly_hold? | default false), now: $now
+  }
+  if $line != null { $line | reject nudged_at }
+}
+
+# The events of an item built from these steps, the newest of them `age` ago.
+def events-ending [steps: list<any>, age: duration]: nothing -> list<any> {
+  let events = build-item $steps | get events
+  $events | update (($events | length) - 1) ($events | last | update at ((date now) - $age))
+}
+
+# A link of an automation on a job item.
+def automation-link [active: bool]: nothing -> record {
+  {kind: automation, ref: auto-1, latest: null, state: null, active: $active, title: null, report: null}
+}
+
+# Runs `sweep` on the job item 12, alone among the bot's open items, built from these steps.
+# `options` are `run-factory`'s, with `chats` for what `orca bot chats` lists.
+def run-sweep [flag: string, steps: list<any>, options: record = {}]: nothing -> record {
+  let chats = $options.chats? | default [{id: $JOB_CHAT, closed: false}]
+  let answers = {
+    "orca bot item list": (accepted {items: [{number: 12}]})
+    "orca bot chats": (accepted {chats: $chats})
+  } | merge ($options.answers? | default {})
+  run-factory [sweep $flag "--usage" "<dir>/usage.json"] ($options | merge {steps: $steps, answers: $answers, chat: null})
+}
+
+# A health file as the sweep writes it.
+def health-text [code: string, asked: bool]: nothing -> string {
+  {code: $code, item: 12, title: "widgets: mend the parser", at: "2026-01-05T10:00:00+00:00", asked: $asked} | to json
+}
+
+def sweep-cases []: nothing -> list<any> {
+  let stopped = {states: {ctx_1: stopped}}
+  let waiting = {status: waiting}
+  let wait_at = {|minutes| $"wait n=1 by=(($START + ($minutes * 1min)) | format date '%Y-%m-%dT%H:%M:%S%:z') shape=reminder sha=none" }
+  [
+    {name: "stalled: each reason, and not-started not listed under the weekly hold", run: {||
+      let line = {|reason| {reason: $reason, nudged: 0, sent: 0, parked: false} }
+      assert equal (stall-of $IMPLEMENTING {chats: []}) (do $line orphaned)
+      assert equal (stall-of [...$IMPLEMENTING $PR] {pr_state: MERGED, states: {ctx_1: working}}) (do $line landed)
+      assert equal (stall-of [...$IMPLEMENTING $PR] {pr_state: CLOSED, states: {ctx_1: working}}) (do $line landed)
+      assert equal (stall-of [...$IMPLEMENTING $PR] {pr_state: OPEN, states: {ctx_1: working}}) null
+      assert equal (stall-of [$JOB] {extra: {status: planned}, quiet: 31min}) (do $line not-started)
+      assert equal (stall-of [$JOB] {extra: {status: planned}, quiet: 29min}) null
+      assert equal (stall-of [$JOB] {extra: {status: planned}, quiet: 31min, weekly_hold: true}) null
+      assert equal (stall-of $IMPLEMENTING {extra: {status: planned}, quiet: 3hr}) (do $line stalled)
+      assert equal (stall-of $IMPLEMENTING {extra: {status: planned}, quiet: 119min}) null
+      assert equal (stall-of $IMPLEMENTING) (do $line stalled)
+      assert equal (stall-of [$JOB]) (do $line stalled)
+      assert equal (stall-of $IMPLEMENTING {extra: $waiting, quiet: 25hr}) (do $line waiting)
+    }}
+    {name: "stalled: a stopped or failed link is stalled after 20 minutes, one that is not live after 2 hours, a live one never", run: {||
+      assert equal (stall-of $IMPLEMENTING ($stopped | insert quiet 21min)).reason stalled
+      assert equal (stall-of $IMPLEMENTING ($stopped | insert quiet 19min)) null
+      assert equal (stall-of $IMPLEMENTING {states: {ctx_1: failed}, quiet: 21min}).reason stalled
+      assert equal (stall-of $IMPLEMENTING {quiet: 119min}) null
+      assert equal (stall-of $IMPLEMENTING {quiet: 121min}).reason stalled
+      let working = {states: {ctx_1: working}}
+      assert equal (stall-of $IMPLEMENTING ($working | insert quiet 5hr)) null
+      let idle = $working | insert work [{dispatch: ctx_1, state: working, idle: true}]
+      assert equal (stall-of $IMPLEMENTING ($idle | insert quiet 121min)).reason stalled
+      assert equal (stall-of $IMPLEMENTING ($idle | insert quiet 119min)) null
+      assert equal (stall-of $IMPLEMENTING ($working | insert work [] | insert quiet 121min)).reason stalled
+      assert equal (stall-of $IMPLEMENTING {states: {ctx_1: unknown}, quiet: 121min}).reason stalled
+      assert equal (stall-of $IMPLEMENTING {states: {ctx_1: unknown}, quiet: 119min}) null
+    }}
+    {name: "stalled: a SWEEP comment does not restart either clock", run: {||
+      let nudged = [...$IMPLEMENTING {sweep: nudge}]
+      let item = build-item $nudged --states {ctx_1: stopped}
+      assert ((quiet-since $item) < ($item.events | last | get at))
+      assert equal (stall-of $nudged ($stopped | insert quiet 21min)) {reason: stalled, nudged: 1, sent: 1, parked: false}
+      assert equal (stall-of [...$IMPLEMENTING {sweep: nudge} {sweep: "refused code=x"}] {quiet: 121min}) {reason: stalled, nudged: 2, sent: 1, parked: false}
+      assert equal (stall-of [$JOB {sweep: nudge} "dispatch k=1 role=implement row=standard"] {quiet: 121min}).nudged 0
+      assert equal (stall-of [...$IMPLEMENTING {actor: owner, chat: null, text: "SWEEP nudge"}] ($stopped | insert quiet 19min)) null
+    }}
+    {name: "stalled: orphaned for a missing chat row, never by title", run: {||
+      assert equal (stall-of $IMPLEMENTING {chats: ["chat-other"], states: {ctx_1: working}}).reason orphaned
+      assert equal (stall-of $IMPLEMENTING {extra: {chat_id: null}, states: {ctx_1: working}}).reason orphaned
+      assert equal (stall-of $IMPLEMENTING {extra: {title: "Job: octo-dev/widgets"}, states: {ctx_1: working}}) null
+    }}
+    {name: "stalled: Needs you only for orphaned and landed, landed not under a script-error ask; standing items and Job did not start skipped", run: {||
+      let asked = [...$IMPLEMENTING $PR {ask: blocked}]
+      assert equal (stall-of $asked {quiet: 5hr}) null
+      assert equal (stall-of $asked {chats: []}).reason orphaned
+      assert equal (stall-of $asked {pr_state: MERGED}).reason landed
+      assert equal (stall-of [...$IMPLEMENTING $PR {ask: script-error}] {pr_state: MERGED}) null
+      assert equal (stall-of [...$IMPLEMENTING $PR ...(asked script-error Resume) {ask: blocked}] {pr_state: MERGED}).reason landed
+      assert equal (stall-of [...$IMPLEMENTING $PR ...(asked script-error Resume)] {pr_state: MERGED}).reason landed
+      for title in $NOT_JOB_TITLES {
+        assert equal (stall-of $IMPLEMENTING {extra: {title: $title}, chats: []}) null
+      }
+      assert equal (stall-of $IMPLEMENTING {extra: {status: done}, chats: []}) null
+      assert equal (stall-of [] {chats: []}) null
+    }}
+    {name: "stalled: a Waiting item by its reminder link, its wait's deadline and a usage-limit note", run: {||
+      let links = {|active| build-item $IMPLEMENTING | get links | append (automation-link $active) }
+      assert equal (stall-of $IMPLEMENTING {extra: ($waiting | insert links (do $links false)), quiet: 25hr}).reason waiting
+      assert equal (stall-of $IMPLEMENTING {extra: ($waiting | insert links (do $links true)), quiet: 25hr}) null
+      assert equal (stall-of $IMPLEMENTING {extra: $waiting, quiet: 23hr}) null
+      let waited = [...$IMPLEMENTING (do $wait_at 3)]
+      let deadline = $START + 3min
+      let active = $waiting | insert links (do $links true)
+      assert equal (stall-of $waited {extra: $active, now: ($deadline + 16min)}).reason waiting
+      assert equal (stall-of $waited {extra: $active, now: ($deadline + 14min)}) null
+      let limited = $active | insert wait_note "Claude usage limit; continues at 5pm "
+      assert equal (stall-of $waited {extra: $limited, now: ($deadline + 5hr)}) null
+      assert equal (stall-of $IMPLEMENTING {extra: ($limited | update links (do $links false)), quiet: 30hr}) null
+      let followed = [...$waited "followup n=1 kind=fix to=implement k=1"]
+      assert equal (stall-of $followed {extra: $active, now: ($deadline + 5hr)}) null
+    }}
+    {name: "stalled: an item with SWEEP parked is parked until a newer FACTORY comment", run: {||
+      assert equal (stall-of [...$IMPLEMENTING {sweep: nudge} {sweep: nudge} {sweep: parked}] {chats: []}) {reason: orphaned, nudged: 2, sent: 2, parked: true}
+      assert equal (stall-of [...$IMPLEMENTING {sweep: parked} "followup n=1 kind=fix to=implement k=1"]).parked false
+    }}
+    {name: "stalled: an unrecorded link is listed, and not once SWEEP unrecorded names it", run: {||
+      let stray = {kind: dispatch, ref: ctx_stray, latest: ctx_later, state: working, active: null, title: "New messages", report: null}
+      let item = {|steps| job-record (build-item $steps | update links { append $stray }) }
+      assert equal (unrecorded-links (do $item $IMPLEMENTING)) [ctx_stray]
+      assert equal (unrecorded-links (do $item [...$IMPLEMENTING {sweep: "unrecorded dispatch=ctx_stray"}])) []
+      assert equal (unrecorded-links (do $item [...$IMPLEMENTING {sweep: "unrecorded dispatch=ctx_later"}])) [ctx_stray]
+      assert equal (unrecorded-links (job-record (build-item $IMPLEMENTING))) []
+      assert equal (unrecorded-links (job-record (build-item $IMPLEMENTING | update title "Factory health"))) []
+    }}
+    {name: "sweep-actions and health-items: what each line asks for", run: {||
+      let line = {|reason, nudged, sent, parked| {item: 12, title: t, reason: $reason, nudged: $nudged, sent: $sent, parked: $parked} }
+      let now = date now
+      let act = {|line, filed| sweep-actions [$line] {filed: $filed, now: $now} | first | reject item title reason }
+      let at = {|line, age| $line | insert nudged_at ($now - $age) }
+      assert equal (do $act (do $line stalled 0 0 false) []) {do: nudge, ask_stalled: false}
+      assert equal (do $act (do $line stalled 1 1 false) []) {do: nudge, ask_stalled: true}
+      assert equal (do $act (do $line waiting 1 0 false) []) {do: nudge, ask_stalled: false}
+      assert equal (do $act (do $line stalled 2 1 false) []) {do: file, code: unanswered}
+      assert equal (do $act (do $line orphaned 0 0 false) []) {do: file, code: orphaned}
+      assert equal (do $act (do $line orphaned 0 0 false) [{item: 12, code: orphaned}]) {do: none, why: filed}
+      assert equal (do $act (do $line orphaned 0 0 false) [{item: 13, code: orphaned}]) {do: file, code: orphaned}
+      assert equal (do $act (do $line stalled 2 0 false) [{item: 12, code: orphaned}]) {do: refile, code: unanswered, from: orphaned}
+      assert equal (do $act (do $line orphaned 0 0 true) []) {do: none, why: parked}
+      assert equal (do $act (do $line stalled 1 0 true) []) {do: none, why: parked}
+      assert equal (do $act {item: 12, title: t, reason: unrecorded, dispatch: ctx_9} []) {do: record, dispatch: ctx_9}
+      assert equal (do $act (do $at (do $line stalled 1 1 false) 1min) []) {do: none, why: nudged}
+      assert equal (do $act (do $at (do $line stalled 1 1 false) 49min) []) {do: none, why: nudged}
+      assert equal (do $act (do $at (do $line stalled 1 1 false) 51min) []) {do: nudge, ask_stalled: true}
+      assert equal (do $act (do $at (do $line stalled 2 2 false) 1min) []) {do: none, why: nudged}
+      assert equal (do $act (do $at (do $line stalled 2 2 false) 51min) []) {do: file, code: unanswered}
+      assert equal (do $act (do $at (do $line orphaned 1 1 false) 1min) []) {do: file, code: orphaned}
+      assert equal (health-items [(do $line orphaned 0 0 false) (do $line stalled 2 0 false) ((do $line landed 3 0 true) | update item 14) ((do $line stalled 1 1 false) | update item 13)]) [12]
+      assert equal (nudge-body 12 true) "FACTORY-NUDGE v1 item 12: not a new job. The sweep found this job quiet.\nDo: ask-stalled\n"
+      assert equal (nudge-body 12 false | lines | get 1) "Do: next"
+    }}
+    {name: "sweep --apply: nudged 0 sends Do: next and comments SWEEP nudge; nothing set, no agent send, no word of a receipt", run: {||
+      let run = run-sweep "--apply" $IMPLEMENTING {states: {ctx_1: stopped}}
+      assert equal $run.exit_code 0 $run.stderr
+      let body = glob $"($run.folder)/state/handoffs/nudge-12-*.md"
+      assert equal ($body | length) 1
+      assert equal (open --raw $body.0) (nudge-body 12 false)
+      assert equal $run.changes [
+        $"orca orchestration send --to bot:Munt Machine --item 12 --type handoff --subject Nudge item 12 --body-file ($body.0 | str replace --all '\' '/') --json"
+        "orca bot item comment 12 --text SWEEP nudge --json"
+      ]
+      assert equal ($run.stdout | lines | each { from json }) [{item: 12, done: nudged, do: next}]
+      assert not ($run.stdout =~ "msg_1|Keep going")
+      assert not ($run.calls | any {|call| $call starts-with "orca bot item set" or $call starts-with "orca agent send" })
+    }}
+    {name: "sweep --apply: nudged 1 and sent 1 sends Do: ask-stalled; sent 0 sends Do: next", run: {||
+      let sent = run-sweep "--apply" [...$IMPLEMENTING {sweep: nudge}]
+      assert equal ($sent.stdout | lines | each { from json }) [{item: 12, done: nudged, do: ask-stalled}] $sent.stderr
+      assert equal (open --raw (glob $"($sent.folder)/state/handoffs/nudge-12-*.md" | first)) (nudge-body 12 true)
+      let refused = run-sweep "--apply" [...$IMPLEMENTING {sweep: "refused code=bot_paused"}]
+      assert equal ($refused.stdout | lines | each { from json }) [{item: 12, done: nudged, do: next}] $refused.stderr
+    }}
+    {name: "sweep --apply: nudged 2 writes unanswered-<item>.json and sends nothing; an orphaned line writes its file", run: {||
+      let twice = run-sweep "--apply" [...$IMPLEMENTING {sweep: nudge} {sweep: nudge}]
+      assert equal $twice.changes [] $twice.stderr
+      let file = open $"($twice.folder)/state/health/unanswered-12.json"
+      assert equal ($file | reject at) {code: unanswered, item: 12, title: "widgets: mend the parser", asked: false}
+      assert (($file.at | into datetime) > ((date now) - 1min))
+      assert equal ($twice.stdout | lines | each { from json }) [{item: 12, done: filed, code: unanswered}]
+      for chats in [[] [{id: $JOB_CHAT, closed: true}]] {
+        let gone = run-sweep "--apply" $IMPLEMENTING {chats: $chats, states: {ctx_1: working}}
+        assert equal $gone.changes [] $gone.stderr
+        assert equal (open $"($gone.folder)/state/health/orphaned-12.json" | get code) orphaned
+      }
+      let again = run-sweep "--apply" [...$IMPLEMENTING {sweep: nudge} {sweep: nudge}] {files: {"state/health/unanswered-12.json": (health-text unanswered true)}}
+      assert equal (open $"($again.folder)/state/health/unanswered-12.json" | get asked) true
+      assert equal ($again.stdout | lines | each { from json }) [{item: 12, done: left, reason: stalled, why: filed}]
+      let refiled = run-sweep "--apply" [...$IMPLEMENTING {sweep: nudge} {sweep: nudge}] {files: {"state/health/orphaned-12.json": (health-text orphaned true)}}
+      assert not ($"($refiled.folder)/state/health/orphaned-12.json" | path exists)
+      assert equal (open $"($refiled.folder)/state/health/unanswered-12.json") (health-text unanswered true | from json)
+      assert equal ($refiled.stdout | lines | each { from json }) [{item: 12, done: refiled, code: unanswered, from: orphaned}]
+      let clean = run-sweep "--apply" $IMPLEMENTING {states: {ctx_1: working}}
+      assert equal ($clean.stdout | lines | each { from json }) [{done: nothing}]
+    }}
+    {name: "sweep --apply: a refused send writes SWEEP refused and no SWEEP nudge", run: {||
+      let run = run-sweep "--apply" $IMPLEMENTING {answers: {"orca orchestration send": (declined bot_paused {next: "Try it yourself."})}}
+      assert equal ($run.changes | where {|call| $call starts-with "orca bot item comment" }) ["orca bot item comment 12 --text SWEEP refused code=bot_paused --json"]
+      assert equal ($run.stdout | lines | each { from json }) [{item: 12, done: refused, code: bot_paused}]
+      assert not ($run.stdout =~ "Try it")
+    }}
+    {name: "sweep --apply: a file the list no longer names is removed, asked or not; a parked line does nothing; an unrecorded link is recorded", run: {||
+      let files = {"state/health/orphaned-12.json": (health-text orphaned true), "state/health/doctor.json": "{}"}
+      let moved = run-sweep "--apply" $IMPLEMENTING {states: {ctx_1: working}, files: $files}
+      assert not ($"($moved.folder)/state/health/orphaned-12.json" | path exists)
+      assert ($"($moved.folder)/state/health/doctor.json" | path exists)
+      assert equal ($moved.stdout | lines | each { from json }) [{item: 12, done: unfiled, code: orphaned}] $moved.stderr
+      let parked = run-sweep "--apply" [...$IMPLEMENTING {sweep: parked}] {chats: [], files: $files}
+      assert equal $parked.changes []
+      assert not ($"($parked.folder)/state/health/orphaned-12.json" | path exists)
+      assert equal ($parked.stdout | lines | each { from json }) [
+        {item: 12, done: left, reason: orphaned, why: parked} {item: 12, done: unfiled, code: orphaned}
+      ]
+      let quiet = run-sweep "--apply" [...$IMPLEMENTING {sweep: nudge} {sweep: parked}] {states: {ctx_1: stopped}}
+      assert equal [$quiet.exit_code $quiet.changes] [0 []] $quiet.stderr
+      assert equal ($quiet.stdout | lines | each { from json }) [{item: 12, done: left, reason: stalled, why: parked}]
+      let stray = {kind: dispatch, ref: ctx_stray, latest: null, state: working, active: null, title: "New messages", report: null}
+      let links = build-item $IMPLEMENTING --states {ctx_1: working} | get links | append $stray
+      let recorded = run-sweep "--apply" $IMPLEMENTING {states: {ctx_1: working}, extra: {links: $links}}
+      assert equal $recorded.changes ["orca bot item comment 12 --text SWEEP unrecorded dispatch=ctx_stray --json"] $recorded.stderr
+      let unsaved = run-sweep "--apply" $IMPLEMENTING {
+        states: {ctx_1: working}, extra: {links: $links}, answers: {"orca bot item comment": (declined busy)}
+      }
+      let printed = $unsaved.stdout | lines | each { from json }
+      assert equal [$unsaved.exit_code ($printed | select item done)] [1 [{item: 12, done: failed}]] $unsaved.stderr
+    }}
+    {name: "sweep --check: exit 0 at a stalled line, 1 when clean or when the line has its file, 0 when stalled fails", run: {||
+      assert equal (run-sweep "--check" $IMPLEMENTING).exit_code 0
+      let clean = run-sweep "--check" $IMPLEMENTING {states: {ctx_1: working}}
+      assert equal [$clean.exit_code $clean.changes] [1 []]
+      let filed = run-sweep "--check" $IMPLEMENTING {chats: [], states: {ctx_1: working}, files: {"state/health/orphaned-12.json": (health-text orphaned false)}}
+      assert equal $filed.exit_code 1
+      assert equal (run-sweep "--check" $IMPLEMENTING {answers: {"orca bot chats": (reply "" 1 "orca is not running")}}).exit_code 0
+      assert equal (run-sweep "--check" $IMPLEMENTING {answers: {"orca bot item list": (accepted {})}}).exit_code 0
+      assert equal (run-factory [sweep] {chat: null}).exit_code 2
+      assert equal (run-factory [sweep "--apply" "--check"] {chat: null}).exit_code 2
+    }}
+    {name: "stalled: nudged_at is the time of the newest nudge", run: {||
+      let item = build-item [...$IMPLEMENTING {sweep: nudge} {sweep: refused}]
+      let facts = {chats: [$JOB_CHAT], work: [], pr_state: null, weekly_hold: false, now: ((quiet-since $item) + 3hr)}
+      let line = stalled-reason (job-record $item) $facts
+      assert equal [$line.nudged $line.nudged_at] [2 ($item.events | last | get at)]
+    }}
+    {name: "stalled: one line for each listed item and unrecorded link; landed reads the pull request", run: {||
+      let run = run-factory [stalled "--usage" "<dir>/usage.json"] {
+        steps: [...$IMPLEMENTING $PR], chat: null, pr: {state: MERGED}, states: {ctx_1: working}
+        answers: {"orca bot item list": (accepted {items: [{number: 12}]})}
+      }
+      assert equal ($run.stdout | lines | each { from json }) [
+        {item: 12, title: "widgets: mend the parser", reason: landed, nudged: 0, sent: 0, parked: false, nudged_at: null}
+      ] $run.stderr
+      assert ($run.calls | any {|call| $call starts-with $"gh pr view ($PR_URL) --json state" })
+      let unread = run-factory [stalled "--usage" "<dir>/usage.json"] {
+        steps: [...$IMPLEMENTING $PR], chat: null, states: {ctx_1: stopped}
+        answers: {"orca bot item list": (accepted {items: [{number: 12}]}), "gh pr view": (reply "" 1 "HTTP 502")}
+      }
+      assert equal [$unread.exit_code ($unread.stdout | lines | each { from json } | get reason)] [0 [stalled]] $unread.stderr
+    }}
+    {name: "stalled: the weekly hold, read from the usage file, keeps a Planned job off the list", run: {||
+      let planned = {extra: {status: planned}, chat: null, answers: {"orca bot item list": (accepted {items: [{number: 12}]})}}
+      let free = run-factory [stalled "--usage" "<dir>/usage.json"] ($planned | insert steps [$JOB])
+      assert equal ($free.stdout | lines | each { from json } | get reason) [not-started] $free.stderr
+      let held = run-factory [stalled "--usage" "<dir>/usage.json"] ($planned | insert steps [$JOB] | insert usage (usage-file {weekly: [$WEEKLY_AT_98]}))
+      assert equal [$held.exit_code $held.stdout] [0 ""] $held.stderr
+    }}
+    {name: "sweep --apply: a typed sweep a minute after a nudge sends nothing and says so; after 50 minutes the next stage", run: {||
+      let once = [...$IMPLEMENTING {sweep: nudge}]
+      let soon = run-sweep "--apply" $once {extra: {events: (events-ending $once 1min)}}
+      assert equal [$soon.exit_code $soon.changes] [0 []] $soon.stderr
+      assert equal ($soon.stdout | lines | each { from json }) [{item: 12, done: left, reason: stalled, why: nudged}]
+      assert equal (run-sweep "--check" $once {extra: {events: (events-ending $once 1min)}}).exit_code 1
+      let later = run-sweep "--apply" $once {extra: {events: (events-ending $once 51min)}}
+      assert equal ($later.stdout | lines | each { from json }) [{item: 12, done: nudged, do: ask-stalled}] $later.stderr
+      let twice = [...$once {sweep: nudge}]
+      let held_back = run-sweep "--apply" $twice {extra: {events: (events-ending $twice 1min)}}
+      assert not ($"($held_back.folder)/state/health/unanswered-12.json" | path exists)
+    }}
+    {name: "sweep --apply: a comment that fails after an accepted send is printed, the next item still runs, and the run exits 1", run: {||
+      let second = item-page (build-item $IMPLEMENTING --extra {number: 13, title: "widgets: second job"})
+      let run = run-sweep "--apply" $IMPLEMENTING {answers: {
+        "orca bot item list": (accepted {items: [{number: 12} {number: 13}]})
+        "orca bot item show 13": $second
+        "orca bot item comment": (reply "" 1 "orca is not running")
+      }}
+      assert equal $run.exit_code 1
+      let printed = $run.stdout | lines | each { from json }
+      assert equal ($printed | select item done do recorded) [
+        {item: 12, done: nudged, do: next, recorded: false} {item: 13, done: nudged, do: next, recorded: false}
+      ] $run.stderr
+      assert equal ($run.changes | where {|call| $call starts-with "orca orchestration send" } | length) 2
+    }}
+    {name: "sweep --apply: a send whose outcome is unknown counts as sent", run: {||
+      let run = run-sweep "--apply" $IMPLEMENTING {answers: {"orca orchestration send": (reply "" 1 "request timed out")}}
+      assert equal ($run.changes | where {|call| $call starts-with "orca bot item comment" }) ["orca bot item comment 12 --text SWEEP nudge delivery=unknown --json"] $run.stderr
+      assert equal ($run.stdout | lines | each { from json }) [{item: 12, done: nudged, do: next, delivery: unknown}]
+      let state = stall-of [...$IMPLEMENTING {sweep: "nudge delivery=unknown"}]
+      assert equal [$state.nudged $state.sent] [1 1]
+    }}
+    {name: "ask --code stalled: the question and options of the table", run: {||
+      let run = run-factory [ask "--item" "12" "--code" stalled] {steps: $IMPLEMENTING}
+      assert equal $run.exit_code 0 $run.stderr
+      let set = $run.changes | where {|call| $call starts-with "orca bot item set 12" } | first
+      assert ($set has "--ask Item 12 stalled. Resume or cancel? --option Resume --option Cancel --recommended 1")
+      assert ("orca bot item comment 12 --text FACTORY ask code=stalled --json" in $run.changes)
+    }}
+  ]
+}
+
 def main [] {
   let folder = mktemp --tmpdir --directory | path expand
   let policy_file = $folder | path join policy.toml
@@ -7648,7 +7961,7 @@ def main [] {
     (brief-header-cases) (land-cases) (adapter-cases)
     (stand-in-cases) (refusal-cases) (upkeep-cases) (ownership-cases) (intake-cases) (record-cases) (next-cases) (worker-cases) (look-first-cases) (push-guard-cases) (followup-cases)
     (wait-cases) (second-job-cases) (owner-words-cases) (issue-cases) (definition-cases) (ask-cases) (landing-cases) (closing-cases) (answered-cases) (changed-output-cases) (dry-run-cases) (usage-cases)
-    (doctor-cases) (provision-cases) (routing-check-cases)
+    (doctor-cases) (provision-cases) (routing-check-cases) (sweep-cases)
   ] | flatten
   let failures = $cases | par-each --keep-order {|case|
     try { do $case.run; null } catch {|problem| {name: $case.name, problem: ($problem.rendered? | default $problem.msg)} }

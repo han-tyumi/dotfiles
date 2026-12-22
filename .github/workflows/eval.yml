@@ -199,6 +199,7 @@ jobs:
             "$botSkills/dispatch/SKILL.md" = 120
             "$botSkills/dispatch/tasks.md" = 30
             "$botSkills/escalate/SKILL.md" = 90
+            "$botSkills/sweep/SKILL.md"    = 25
             "$workerSkill/SKILL.md"        = 90
             'dot_config/orca-factory/routing.md' = 80
           }
