@@ -1,0 +1,28 @@
+{
+  "version": 1,
+  "series": {
+    "local|claude|default|weekly": {
+      "windowMinutes": 10080,
+      "points": [
+        [1766826000, 70, 1767045600],
+        [1766998800, 88, 1767045600],
+        [1767085200, 4, 1767650400],
+        [1767344400, 40, 1767650400],
+        [1767600000, 61, 1767650400]
+      ]
+    },
+    "local|claude|default|fableWeekly": {
+      "windowMinutes": 10080,
+      "points": [
+        [1767085200, 2, 1767650400],
+        [1767600000, 35, 1767650400]
+      ]
+    },
+    "local|claude|default|session": {
+      "windowMinutes": 300,
+      "points": [
+        [1767600000, 12, 1767610800]
+      ]
+    }
+  }
+}

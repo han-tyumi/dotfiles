@@ -16,8 +16,6 @@ use lib.nu *
 # The policy file beside the script, read when `--policy` is not given.
 const OWN_POLICY = path self policy.toml
 
-const NO_USAGE = {weekly: null, fable_weekly: null, series: []}
-
 def slashed []: string -> string { str replace --all '\' '/' }
 
 def one-line []: string -> string { str trim | str replace --all --regex '\s*\n\s*' ' ' }
@@ -68,7 +66,8 @@ def "main hold status" [
   run-command {||
     let state_folder = $state | default "~/.local/state/orca-factory" | path expand | slashed
     let rows = load-policy ($policy | default $OWN_POLICY)
-    let gate = usage-gate $NO_USAGE $rows (date now)
+    let now = date now
+    let gate = usage-gate (read-usage $usage $now) $rows $now
     print (if ($"($state_folder)/hold" | path exists) { "held" } else { "running" })
     if $gate.weekly_hold { print $"weekly-hold ($gate.weekly)%" }
   }

@@ -1478,7 +1478,6 @@ def start-cases []: nothing -> list<any> {
     ["a retry of a live worker" $IMPLEMENTING {role: implement, retry_of: ctx_1} {states: {ctx_1: working}} {exit: 2}]
     ["a retry when the dispatches are spent" [$JOB ...$spent] {role: implement, retry_of: ctx_6} {} {exit: 3, cap: dispatches}]
     ["a retry after an escalation" [...$IMPLEMENTING ...$ESCALATED] {role: implement, retry_of: ctx_2} {} {exit: 3, cap: escalation}]
-    ["--fallback" $IMPLEMENTED {role: review, fallback: true} {} {exit: 13, part: "factory.nu start --fallback"}]
     ["the plan row epic" [$JOB] {role: plan, row: epic} {} {exit: 13, part: "factory.nu start --role plan --row epic"}]
     ["a consult's planner" [$CONSULT] {role: plan, row: job} {} {exit: 13, part: "factory.nu open --kind consult"}]
     ["a consult's investigator" [$CONSULT] {role: investigate, row: any} {} {exit: 13, part: "factory.nu open --kind consult"}]
@@ -2462,8 +2461,33 @@ def job-answers [item: record, pr: record]: nothing -> list<any> {
   ]
 }
 
-const NO_READING_LINE = "const NO_USAGE = {weekly: null, fable_weekly: null, series: []}"
-const WEEKLY_AT_98 = "{at: 2026-01-05T09:00:00+00:00, used: 98, resets_at: 2999-01-01T00:00:00+00:00, points: []}"
+const WEEKLY_AT_98 = [2026-01-05T09:00:00+00:00 98 2200-01-01T00:00:00+00:00]
+const USAGE_KEYS = {weekly: "local|claude|default|weekly", fable: "local|claude|default|fableWeekly"}
+
+# Orca's usage readings file with these points, each [time, used percent, reset time or null],
+# under the series `weekly` and `fable`.
+def usage-file [points: record]: nothing -> record {
+  let in_seconds = {|time| if $time != null { ($time | into int) // 1000000000 } }
+  let series = $points | items {|name, list|
+    let values = $list | each {|point| [(do $in_seconds $point.0) $point.1 (do $in_seconds $point.2)] }
+    {key: ($USAGE_KEYS | get $name), value: {windowMinutes: 10080, points: $values}}
+  }
+  {version: 1, series: ($series | reduce --fold {} {|entry, all| $all | insert $entry.key $entry.value })}
+}
+
+# Saves a usage readings file: text as it is, anything else as JSON.
+def save-usage [path: string]: any -> nothing {
+  let usage = $in
+  if ($usage | describe) == "string" { $usage | save --raw $path } else { $usage | to json | save $path }
+}
+
+# The arguments of a script run, with `--usage` added for a subcommand that reads the usage file
+# and was not given one, so that no case reads this machine's own.
+def with-usage [folder: string, reading_commands: list<list<string>>]: list<string> -> list<string> {
+  let arguments = $in
+  let reads = $reading_commands | any {|command| ($arguments | first ($command | length)) == $command }
+  if $reads and "--usage" not-in $arguments { $arguments | append ["--usage" $"($folder)/usage.json"] } else { $arguments }
+}
 
 const READS = [
   "orca bot item show" "orca bot item list" "orca bot chats" "orca bot work list" "orca repo list" "orca orchestration worker-show" "orca automations list"
@@ -2495,6 +2519,7 @@ def run-factory [arguments: list<string>, options: record = {}]: nothing -> reco
   let row = if "row" in $options { $options.row } else { {} }
   with-rows (if $row != null { {repos: {$REPO: $row}} } else { {} }) | to toml | save $"($folder)/policy.toml"
   "Mend the parser.\n" | save $"($folder)/task.md"
+  if $options.usage? != null { $options.usage | save-usage $"($folder)/usage.json" }
   for file in ($options.files? | default {} | transpose name text) {
     mkdir ($"($folder)/($file.name)" | path dirname)
     let is_text = ($file.text | describe) == "string"
@@ -2507,8 +2532,6 @@ def run-factory [arguments: list<string>, options: record = {}]: nothing -> reco
       | str replace "const SENT_REPORT_WAIT = 5sec" "const SENT_REPORT_WAIT = 0sec"
       | str replace "const COMMENT_WAIT = 2sec" "const COMMENT_WAIT = 0sec"
     assert equal ($text | str length) (($original | str length) - 1) "the waits are not where the test looks for them"
-    assert ("weekly" not-in $options or $text has $NO_READING_LINE) "the reading line is not where the test looks for it"
-    let text = $text | str replace $NO_READING_LINE $"const NO_USAGE = {weekly: ($options.weekly? | default 'null'), fable_weekly: null, series: []}"
     $text | save $"($folder)/factory.nu"
     $"($folder)/factory.nu"
   } else { $FACTORY }
@@ -2523,8 +2546,8 @@ def run-factory [arguments: list<string>, options: record = {}]: nothing -> reco
   } | merge (path-first $folder)) {
     if $chat == null { hide-env ORCA_AGENT_SESSION_ID }
     run-ext $nu.current-exe [
-      "--no-config-file" $script ...($arguments | each { str replace --all "<dir>" $folder }) ...$own_flags
-      "--orca" (stand-in-path $folder orca) "--gh" (stand-in-path $folder gh) "--state" $"($folder)/state"
+      "--no-config-file" $script ...($arguments | with-usage $folder [[admit] [start]] | each { str replace --all "<dir>" $folder })
+      ...$own_flags "--orca" (stand-in-path $folder orca) "--gh" (stand-in-path $folder gh) "--state" $"($folder)/state"
     ]
   }
   let calls = calls-in $folder | each { str join " " | str replace --all '\' '/' }
@@ -2579,7 +2602,6 @@ def refusal-cases []: nothing -> list<any> {
     [[job "--adopt" "3"] "job --adopt"]
     [[admit "--handoff" "<dir>/adopt.md"] "admit --handoff"]
     [[open "--handoff" "<dir>/adopt.md" "--title" t "--done-means-file" "<dir>/task.md"] "open --handoff"]
-    [[start "--item" "12" "--role" review "--task-file" "<dir>/task.md" "--fallback"] "start --fallback"]
     [[start "--item" "12" "--role" plan "--row" epic "--task-file" "<dir>/task.md"] "start --role plan --row epic"]
     [[ask "--item" "12" "--code" epic] "ask --code epic"]
     [[ask "--item" "12" "--code" consult] "ask --code consult"]
@@ -2602,8 +2624,8 @@ def refusal-cases []: nothing -> list<any> {
 # folder.
 #
 # `options`, all optional: `state`, `none` (no folder), `empty` or `held` (a hand-written
-# `hold` file inside it); `policy`, the text of the policy file, or null for no file; `weekly`,
-# a reading for the script to use in place of its own; `from_copy`, which runs a copy that
+# `hold` file inside it); `policy`, the text of the policy file, or null for no file; `usage`,
+# the usage readings file `hold status` reads; `from_copy`, which runs a copy that
 # stands beside the policy and leaves out `--policy`; `bare`, which passes no flag but the
 # arguments. The result is as `run-factory`'s.
 def run-upkeep [arguments: list<string>, options: record = {}]: nothing -> record {
@@ -2614,15 +2636,11 @@ def run-upkeep [arguments: list<string>, options: record = {}]: nothing -> recor
   let state = $options.state? | default none
   if $state != none { mkdir $"($folder)/state" }
   if $state == held { "Held by hand.\n" | save $"($folder)/state/hold" }
-  let from_copy = ($options.from_copy? | default false) or "weekly" in $options
+  if $options.usage? != null { $options.usage | save-usage $"($folder)/usage.json" }
+  let from_copy = $options.from_copy? | default false
   let script = if $from_copy {
     cp ($UPKEEP | path dirname | path join lib.nu) $folder
-    let original = open --raw $UPKEEP
-    let text = if "weekly" in $options {
-      $original | str replace $NO_READING_LINE $"const NO_USAGE = {weekly: ($options.weekly), fable_weekly: null, series: []}"
-    } else { $original }
-    assert ("weekly" not-in $options or $text != $original) "the reading line is not where the test looks for it"
-    $text | save $"($folder)/upkeep.nu"
+    cp $UPKEEP $folder
     $"($folder)/upkeep.nu"
   } else { $UPKEEP }
   let own_flags = if $from_copy { [] } else { ["--policy" $"($folder)/policy.toml"] }
@@ -2632,7 +2650,8 @@ def run-upkeep [arguments: list<string>, options: record = {}]: nothing -> recor
   let run = with-env (path-first $folder) {
     cd $folder
     run-ext $nu.current-exe [
-      "--no-config-file" $script ...($arguments | each { str replace --all "<dir>" $folder })
+      "--no-config-file" $script
+      ...(if ($options.bare? | default false) { $arguments } else { $arguments | with-usage $folder [[hold status]] } | each { str replace --all "<dir>" $folder })
       ...(if ($options.bare? | default false) { [] } else { [...$own_flags ...$common_flags] })
     ]
   }
@@ -2685,14 +2704,11 @@ def upkeep-cases []: nothing -> list<any> {
     ["a usage file that does not exist" ["--usage" "<dir>/none.json"] {state: empty} [running]]
     ["a usage file that does not exist, with a hold file" ["--usage" "<dir>/none.json"] {state: held} [held]]
     ["the policy beside the script" [] {state: held, from_copy: true} [held]]
-    ["a weekly limit that holds, with no hold file" [] {state: empty, weekly: $WEEKLY_AT_98} ["running" "weekly-hold 98%"]]
-    ["a weekly limit that holds, with a hold file" [] {state: held, weekly: $WEEKLY_AT_98} ["held" "weekly-hold 98%"]]
-    [
-      "a weekly limit under the weekly hold" [] {state: held, weekly: ($WEEKLY_AT_98 | str replace "used: 98" "used: 96")} [held]
-    ]
-    [
-      "a weekly limit that has reset" [] {state: held, weekly: ($WEEKLY_AT_98 | str replace "2999-01-01" "2026-01-06")} [held]
-    ]
+    ["a weekly limit that holds, with no hold file" [] {state: empty, usage: (usage-file {weekly: [$WEEKLY_AT_98]})} ["running" "weekly-hold 98%"]]
+    ["a weekly limit that holds, with a hold file" [] {state: held, usage: (usage-file {weekly: [$WEEKLY_AT_98]})} ["held" "weekly-hold 98%"]]
+    ["a weekly limit under the weekly hold" [] {state: held, usage: (usage-file {weekly: [($WEEKLY_AT_98 | update 1 96)]})} [held]]
+    ["a weekly limit that has reset" [] {state: held, usage: (usage-file {weekly: [($WEEKLY_AT_98 | update 2 2026-01-06T00:00:00+00:00)]})} [held]]
+    ["a usage file that does not parse" [] {state: empty, usage: "{"} [running]]
   ] | each-case "hold status" {|case|
     let run = run-upkeep [hold status ...$case.arguments] $case.options
     assert equal $run.exit_code 0 $"($run.stdout)\n($run.stderr)"
@@ -5906,7 +5922,7 @@ def issue-cases []: nothing -> list<any> {
     {name: "admit: an excluded repo and the weekly hold are refused before the issue is read", run: {||
       let excluded = run-factory $admit {files: $ISSUE_MAIL, row: null}
       assert-ended $excluded 0 {decision: refused, reason: "no row"}
-      let held = run-factory $admit {files: $ISSUE_MAIL, from_copy: true, weekly: $WEEKLY_AT_98}
+      let held = run-factory $admit {files: $ISSUE_MAIL, usage: (usage-file {weekly: [$WEEKLY_AT_98]})}
       assert-ended $held 0 {decision: refused, reason: "weekly limit at 98%"}
       assert equal ((issue-reads $excluded) ++ (issue-reads $held)) []
     }}
@@ -6175,6 +6191,136 @@ def dry-run-cases []: nothing -> list<any> {
   }
 }
 
+# Orca's usage readings: what the reader makes of the file, and how `admit`, `start` and
+# `hold status` go by it.
+def usage-cases []: nothing -> list<any> {
+  let fixture_file = $SCRIPTS | path join fixtures/usage-readings.json
+  let risky = [...($IMPLEMENTED | first 3) $"($DONE) risk=auth"]
+  let fable_at = {|used| usage-file {fable: [[((date now) - 10min) $used null]]} }
+  let review_of = {|options|
+    let run = run-factory ($START_REVIEW | append ($options.flags? | default [])) {steps: $risky, usage: $options.usage?}
+    assert-ended $run 0 {k: 2}
+    let start = $run.changes | where $it has "worker-start" | first
+    {start: $start, dispatch: (dispatch-written $run)}
+  }
+  [
+    {name: "read-usage: the newest point, 8 days of points and every series key", run: {||
+      let usage = read-usage $fixture_file $START
+      assert equal ($usage.weekly | reject points) {at: 2026-01-05T08:00:00+00:00, used: 61, resets_at: 2026-01-05T22:00:00+00:00}
+      assert equal $usage.weekly.points [
+        [2025-12-29T09:00:00+00:00 88] [2025-12-30T09:00:00+00:00 4] [2026-01-02T09:00:00+00:00 40] [2026-01-05T08:00:00+00:00 61]
+      ]
+      assert equal ($usage.fable_weekly | reject points) {at: 2026-01-05T08:00:00+00:00, used: 35, resets_at: 2026-01-05T22:00:00+00:00}
+      assert equal $usage.series [$USAGE_KEYS.weekly $USAGE_KEYS.fable "local|claude|default|session"]
+      assert equal (usage-gate $usage (repo-policy) $START) {fable: row, weekly_hold: false, weekly: 61, fable_weekly: 35}
+    }}
+    {name: "read-usage: a point that does not parse is left out, and a series with none that parses is no reading", run: {||
+      let weekly_with = {|points| usage-record {series: {$USAGE_KEYS.weekly: {windowMinutes: 10080, points: $points}}} $START | get weekly }
+      let good = [1767600000 61 1767650400]
+      let bad_points = [
+        [1767600000 "high" null] [1767600000 null null] [1767600000 61 "soon"] [99999999999 61 null]
+        [1767600000 61 99999999999] [(1767603600 + 301) 61 null] "61" [1767600000]
+      ]
+      for bad in $bad_points {
+        let reading = do $weekly_with [[1767344400 40 1767650400] $bad $good]
+        assert equal ($reading | reject points) {at: 2026-01-05T08:00:00+00:00, used: 61, resets_at: 2026-01-05T22:00:00+00:00} ($bad | to json --raw)
+        assert equal ($reading.points | length) 2 ($bad | to json --raw)
+        assert equal (do $weekly_with [$bad]) null ($bad | to json --raw)
+      }
+      assert equal (do $weekly_with []) null
+      assert equal (do $weekly_with [[(1767603600 + 300) 61 null]]).used 61
+    }}
+    {name: "read-usage: a missing file, a missing series and text that does not parse give no reading", run: {||
+      let folder = mktemp --tmpdir-path $env.CASE_FOLDERS --directory
+      let fixture = open $fixture_file
+      let files = {
+        "broken.json": "{\"series\": "
+        "list.json": "[1, 2]"
+        "no-fable.json": ($fixture | update series { reject $USAGE_KEYS.fable } | to json)
+        "bad-point.json": ($fixture | update series { update $USAGE_KEYS.weekly { update points [[1767600000 "high" null] [1767600000 null null]] } } | to json)
+      }
+      for file in ($files | transpose name text) { $file.text | save $"($folder)/($file.name)" }
+      for name in [missing.json broken.json list.json] {
+        let usage = read-usage $"($folder)/($name)" $START
+        assert equal $usage {weekly: null, fable_weekly: null, series: []} $name
+        assert equal (usage-gate $usage (repo-policy) $START) {fable: unread, weekly_hold: false, weekly: null, fable_weekly: null} $name
+      }
+      let no_fable = read-usage $"($folder)/no-fable.json" $START
+      assert equal [$no_fable.fable_weekly $no_fable.weekly.used] [null 61]
+      let bad_point = read-usage $"($folder)/bad-point.json" $START
+      assert equal [$bad_point.weekly $bad_point.fable_weekly.used] [null 35]
+    }}
+    {name: "read-usage: a fall between two points adds no points used", run: {||
+      let points = (read-usage $fixture_file $START).weekly.points
+      assert equal (points-used $points ($START - 8day) $START) 57
+      assert equal (points-used $points 2025-12-29T09:00:00+00:00 2025-12-30T09:00:00+00:00) 0
+      assert equal (points-used $points 2025-12-30T09:00:00+00:00 $START) 57
+      assert equal (points-used [] ($START - 8day) $START) 0
+    }}
+    {name: "read-usage: the default path is under the home folder and needs no APPDATA", run: {||
+      assert equal (usage-path 'C:\Users\dev\' windows) "C:/Users/dev/AppData/Roaming/Orca/orca-usage-readings.json"
+      assert equal (usage-path "/Users/dev" macos) "/Users/dev/Library/Application Support/Orca/orca-usage-readings.json"
+      let home = "~" | path expand | str replace --all '\' '/'
+      assert ((default-usage-path) starts-with $"($home)/")
+      let status = with-env {APPDATA: null} {
+        hide-env APPDATA
+        run-upkeep [hold status "--usage" $fixture_file] {state: empty}
+      }
+      assert equal [$status.exit_code ($status.stdout | lines)] [0 [running]] $status.stderr
+    }}
+    {name: "start: a fresh Fable reading under the gate runs the risk review on fable, fallback=none", run: {||
+      let review = do $review_of {usage: (do $fable_at 89)}
+      assert ($review.start has " --model fable --effort high ")
+      assert-holds $review.dispatch {row: risk, fallback: none}
+    }}
+    {name: "start: a reading at the gate runs the fallback pair, fallback=gate, and the crew block names the limit", run: {||
+      let review = do $review_of {usage: (do $fable_at 90)}
+      assert ($review.start has " --model opus --effort high ")
+      assert-holds $review.dispatch {row: risk, fallback: gate}
+      let steps = [...$risky $"dispatch k=2 role=review row=risk model=opus effort=high fallback=($review.dispatch.fallback)" $PASS]
+      assert equal (crew-block (build-state $steps) (repo-policy) | last) "risk review ran on opus high; Fable was at its limit"
+      let stale = do $review_of {usage: (usage-file {fable: [[((date now) - 3hr) 10 null]]})}
+      assert ($stale.start has " --model opus --effort high ")
+      assert-holds $stale.dispatch {fallback: unread}
+    }}
+    {name: "start: --fallback records limit and the fallback pair; on a row with no fallback values it changes nothing", run: {||
+      let review = do $review_of {usage: (do $fable_at 10), flags: ["--fallback"]}
+      assert ($review.start has " --model opus --effort high ")
+      assert-holds $review.dispatch {row: risk, fallback: limit}
+      for used in [35 90] {
+        let usage = read-usage $fixture_file $START | update fable_weekly.used $used
+        assert-holds (plan-of $risky {role: review, fallback: true} {facts: {usage: $usage, now: $START}}) {exit: 0, model: opus, fallback: limit}
+      }
+      let plain = plan-of [$JOB] {role: implement, row: standard, fallback: true}
+      assert-holds $plain {exit: 0, model: sonnet, effort: high, fallback: none}
+      let run = run-factory ($START_IMPLEMENT | append "--fallback") {}
+      assert-ended $run 0 {k: 1}
+      assert-holds (dispatch-written $run) {row: standard, fallback: none}
+    }}
+    {name: "admit: under the weekly hold a typed request is refused naming the limit and reads nothing more", run: {||
+      let mail = {"handoff.md": $HANDOFF, $SAVED_REQUEST: "Mend the parser.\n"}
+      let admit = [admit "--handoff" "<dir>/handoff.md"]
+      let held = run-factory $admit {files: $mail, usage: (usage-file {weekly: [$WEEKLY_AT_98]})}
+      assert-ended $held 0 {decision: refused, reason: "weekly limit at 98%"}
+      assert ("request" not-in $held.printed)
+      let open = run-factory $admit {files: $mail, usage: (usage-file {weekly: [($WEEKLY_AT_98 | update 1 96)]})}
+      assert-ended $open 0 {decision: ok, request: "Mend the parser.\n"}
+      assert equal $held.calls $open.calls
+    }}
+    {name: "hold status: prints weekly-hold <n>% from the fixture, and running with no file", run: {||
+      let fixture = open $fixture_file
+      let reset = ((date now) + 1day | into int) // 1000000000
+      let held = $fixture | update series { update $USAGE_KEYS.weekly { update points { append [[1767603600 98 $reset]] } } }
+      let run = run-upkeep [hold status] {state: empty, usage: $held}
+      assert equal ($run.stdout | lines) [running "weekly-hold 98%"]
+      let reset_passed = run-upkeep [hold status] {state: empty, usage: $fixture}
+      assert equal ($reset_passed.stdout | lines) [running]
+      let missing = run-upkeep [hold status "--usage" "<dir>/none.json"] {state: empty}
+      assert equal [$missing.exit_code ($missing.stdout | lines)] [0 [running]]
+    }}
+  ]
+}
+
 def main [] {
   let folder = mktemp --tmpdir --directory | path expand
   let policy_file = $folder | path join policy.toml
@@ -6187,7 +6333,7 @@ def main [] {
     (forgery-cases) (fail-type-cases) (dod-cases) (crew-cases) (transition-cases) (answer-cases) (resume-cases) (early-wake-cases) (combined-cases) (start-cases)
     (brief-header-cases) (land-cases) (adapter-cases)
     (stand-in-cases) (refusal-cases) (upkeep-cases) (ownership-cases) (intake-cases) (record-cases) (next-cases) (worker-cases) (look-first-cases) (push-guard-cases) (followup-cases)
-    (wait-cases) (second-job-cases) (owner-words-cases) (issue-cases) (definition-cases) (ask-cases) (landing-cases) (closing-cases) (answered-cases) (changed-output-cases) (dry-run-cases)
+    (wait-cases) (second-job-cases) (owner-words-cases) (issue-cases) (definition-cases) (ask-cases) (landing-cases) (closing-cases) (answered-cases) (changed-output-cases) (dry-run-cases) (usage-cases)
   ] | flatten
   let failures = $cases | par-each --keep-order {|case|
     try { do $case.run; null } catch {|problem| {name: $case.name, problem: ($problem.rendered? | default $problem.msg)} }

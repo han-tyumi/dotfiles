@@ -217,6 +217,90 @@ export def route [policy: record, role: string, row: string, fallback: bool]: no
   }
 }
 
+const NANOSECONDS = 1000000000
+
+# How far after now a usage reading may be dated.
+const USAGE_CLOCK_DIFFERENCE = 5min
+
+# The series of Orca's usage readings file that the factory reads.
+const USAGE_SERIES = {weekly: "local|claude|default|weekly", fable_weekly: "local|claude|default|fableWeekly"}
+
+# Orca's usage readings file under a home folder, for an operating system as `$nu.os-info.name`
+# gives it.
+export def usage-path [home: string, os: string]: nothing -> string {
+  let folder = if $os == "windows" { "AppData/Roaming/Orca" } else { "Library/Application Support/Orca" }
+  $"($home | str replace --all '\' '/' | str trim --right --char '/')/($folder)/orca-usage-readings.json"
+}
+
+# The usage readings file this machine's Orca writes.
+export def default-usage-path []: nothing -> string {
+  usage-path ("~" | path expand) $nu.os-info.name
+}
+
+# One point of a series, [seconds, used percent, reset seconds or null], as {at, used,
+# resets_at}, or null when it does not parse or is dated after `now`.
+def usage-point [point: any, now: datetime]: nothing -> any {
+  let values = if ($point | describe) starts-with "list" { $point } else { [] }
+  let reset = $values | get -o 2
+  let is_number = {|value| ($value | describe) in [int float] }
+  if not ((do $is_number ($values | get -o 0)) and (do $is_number ($values | get -o 1))) { return null }
+  if $reset != null and not (do $is_number $reset) { return null }
+  let reading = try {
+    {
+      at: ($values.0 * $NANOSECONDS | into int | into datetime)
+      used: ($values.1 | into int)
+      resets_at: (if $reset != null { $reset * $NANOSECONDS | into int | into datetime })
+    }
+  } catch { return null }
+  if $reading.at <= ($now + $USAGE_CLOCK_DIFFERENCE) { $reading }
+}
+
+# The newest point of one series and its points of the past 8 days, or null when the series
+# is missing or none of its points parses. A point that does not parse is left out.
+def usage-reading [series: any, now: datetime]: nothing -> any {
+  if not (($series | describe) starts-with "record") or not (($series.points? | describe) starts-with "list") {
+    return null
+  }
+  mut readings = []
+  for point in $series.points {
+    let reading = usage-point $point $now
+    if $reading != null { $readings = $readings | append $reading }
+  }
+  let newest = $readings | sort-by at | last
+  if $newest == null { return null }
+  let recent = $readings | sort-by at | where {|point| $point.at >= ($now - 8day) }
+  $newest | insert points ($recent | each {|point| [$point.at $point.used] })
+}
+
+# What Orca's usage readings file says, as `usage-gate` takes it: `file` is the parsed file,
+# or null when there is none.
+export def usage-record [file: any, now: datetime]: nothing -> record {
+  let is_file = ($file | describe) starts-with "record"
+  let series = if $is_file { $file.series? }
+  let has_series = ($series | describe) starts-with "record"
+  let read = {|key| if $has_series { usage-reading ($series | get -o $key) $now } }
+  {
+    weekly: (do $read $USAGE_SERIES.weekly)
+    fable_weekly: (do $read $USAGE_SERIES.fable_weekly)
+    series: (if $has_series { $series | columns } else { [] })
+  }
+}
+
+# Reads Orca's usage readings file, at `path` or else where this machine's Orca writes it. A
+# file that is missing or does not parse is no reading.
+export def read-usage [path: any, now: datetime]: nothing -> record {
+  let file = try { open --raw ($path | default (default-usage-path)) | into string | from json } catch { null }
+  usage-record $file $now
+}
+
+# The points used between two times: the sum of the rises from one point to the next inside
+# that window. A fall, a reset or a corrected reading, adds nothing.
+export def points-used [points: list<any>, from: datetime, to: datetime]: nothing -> int {
+  let used = $points | where {|point| $point.0 >= $from and $point.0 <= $to } | each {|point| $point.1 }
+  if ($used | length) < 2 { return 0 }
+  $used | window 2 | each {|pair| [($pair.1 - $pair.0) 0] | math max } | math sum
+}
+
 # Whether a Fable row keeps its own model (`row`) or runs on its fallback, because the usage
 # read is at the gate (`gate`) or because no recent reading shows it (`unread`), and whether
 # new jobs wait for the weekly limit.
@@ -1768,7 +1852,6 @@ export def start-plan [state: record, policy: record, flags: record, facts: reco
   let is_to_look = $role in [plan investigate]
   let unbuilt = [
     [part is_asked];
-    ["start --fallback" ($flags.fallback? | default false)]
     ["start --role plan --row epic" ($role == "plan" and $flags.row? == "epic")]
     ["open --kind consult" ($is_to_look and $state.kind == "consult")]
   ] | where is_asked | get -o 0.part
@@ -1811,8 +1894,9 @@ export def start-plan [state: record, policy: record, flags: record, facts: reco
 
   let values = $policy.routing | get $role | get -o $row
   if $values == null { return {exit: 2, reason: $"The routing table has no row ($role) ($row)."} }
+  let is_limited = ($flags.fallback? | default false) and $values.fallback_model? != null
   let is_gated = $values.model == "fable" and $values.fallback_model? != null and $gate.fable != "row"
-  let pair = route $policy $role $row $is_gated
+  let pair = route $policy $role $row ($is_limited or $is_gated)
   if $facts.done_means? != null {
     return {exit: 2, reason: "--done-means-file is only for a start whose action says redefine."}
   }
@@ -1831,7 +1915,7 @@ export def start-plan [state: record, policy: record, flags: record, facts: reco
     row: $row
     model: $pair.model
     effort: $pair.effort
-    fallback: (if $is_gated { $gate.fable } else { "none" })
+    fallback: (if $is_limited { "limit" } else if $is_gated { $gate.fable } else { "none" })
     escalation: (if $is_escalation { {k: $k, fail: (fail-type $state escalate $role)} })
     lenses: []
     dropped: []

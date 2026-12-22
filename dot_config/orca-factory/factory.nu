@@ -31,7 +31,6 @@ use lib.nu *
 # `land` and `close` take no other policy than this one.
 const OWN_POLICY = path self policy.toml
 
-const NO_USAGE = {weekly: null, fable_weekly: null, series: []}
 const RAISABLE_CAPS = [dispatches reviews waits fix checks conflict consult]
 const FOLLOWUPS = [fix checks conflict dod owner rereview header nudge]
 const UNBUILT_ASKS = [epic consult stalled orphaned unanswered health]
@@ -481,7 +480,8 @@ def "main admit" [
     let rows = (read-repo $context $job.repo $login).policy
     let refuse = {|reason| show $context {decision: refused, reason: $reason} }
     if $rows.excluded { return (do $refuse $rows.reason) }
-    let gate = usage-gate $NO_USAGE $rows (date now)
+    let now = date now
+    let gate = usage-gate (read-usage $usage $now) $rows $now
     if $gate.weekly_hold { return (do $refuse $"weekly limit at ($gate.weekly)%") }
 
     let place = issue-place $job.source
@@ -830,7 +830,6 @@ def "main start" [
     misuse "--retry-of goes with none of --task-file, --row and --escalate."
   }
   refuse-unbuilt-flags start {
-    fallback: $fallback
     "role plan --row epic": ($role == "plan" and $row == "epic")
   }
   require-flags ({item: $item, role: $role} | merge (if $retry_of == null { {task-file: $task_file} } else { {} }))
@@ -847,6 +846,7 @@ def "main start" [
       orca-json $orca [orchestration worker-show "--dispatch" $retry_of] | require-fields "a worker" [taskId] | get taskId
     }
     let flags = {role: $role, row: $row, escalate: $escalate, retry_of: $retry_of, fallback: $fallback}
+    let now = date now
     let plan = start-plan $job $place.policy $flags {
       repo_id: $place.clone.id
       default_branch: (if $retry_of == null { (read-heads $gh $job.repo).default_branch })
@@ -863,8 +863,8 @@ def "main start" [
       })
       done_means: (if $done_means_file != null { open --raw $done_means_file | into string })
       retried_task: $retried_task
-      usage: $NO_USAGE
-      now: (date now)
+      usage: (read-usage $usage $now)
+      now: $now
     }
     require-plan $plan
 
