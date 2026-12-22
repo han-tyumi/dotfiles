@@ -7411,7 +7411,7 @@ def provision-cases []: nothing -> list<any> {
         let precheck = $call | get (($call | enumerate | where item == "--precheck" | first | get index) + 1)
         let quoted = $precheck | parse --regex '"(?<value>[^"]*)"' | get value
         assert (($quoted | length) >= 5) $precheck
-        for value in $quoted { assert equal ($value | path expand | str replace --all '\' '/') $value }
+        for value in $quoted { assert equal ($value | path expand --no-symlink | str replace --all '\' '/') $value }
         assert ($precheck has $'--usage "($run.places.usage)"') $precheck
         assert ($precheck =~ '^"[^"]+" "[^"]+/(intake|factory|upkeep)\.nu" ') $precheck
       }
