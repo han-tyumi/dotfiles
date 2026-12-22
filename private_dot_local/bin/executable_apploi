@@ -3,6 +3,7 @@
 const LOCAL_FLAKE_DIR = '~/.config/nix-darwin'
 const SYSTEM_FLAKE_DIR = '/etc/nix-darwin'
 const SOURCE_FLAKE_LOCK = 'dot_config/nix-darwin/flake.lock'
+const ORCA_APP = '/Applications/Orca.app'
 
 # Apply Chezmoi state, Nix Darwin config, and tooling updates.
 @search-terms "rebuild" "switch" "darwin" "chezmoi" "home-manager" "mise"
@@ -166,8 +167,70 @@ export def main [
     ^mise upgrade
   }
 
+  # Last, so nothing is left to run if the relaunch goes wrong.
+  if $switch {
+    relaunch-replaced-orca
+  }
+
   step $"\n\nChanging back to ($original_dir)"
   cd $original_dir
+}
+
+# Relaunch Orca when Homebrew has replaced the app under a running copy, which
+# otherwise keeps serving the old version. Terminal agents live in Orca's daemon and
+# outlast an ordinary quit; a chat in the middle of a turn may not, so a busy chat
+# puts the relaunch off to a later run.
+def relaunch-replaced-orca []: nothing -> nothing {
+  if not ($ORCA_APP | path exists) { return }
+
+  let app = orca-query status
+  if not ($app.app?.running? | default false) { return }
+
+  let running = $app.runtime?.appVersion?
+  let installed = (^/usr/bin/defaults read $'($ORCA_APP)/Contents/Info' CFBundleShortVersionString | str trim)
+  if $running == null or $running == $installed { return }
+
+  let agents = (orca-query agent list).agents?
+  if $agents == null {
+    step $"\nOrca ($installed) is installed but ($running) is running — could not list its chats, so relaunch it by hand\n\n"
+    return
+  }
+  let busy_chats = ($agents | where kind == chat and state? != done | length)
+  if $busy_chats > 0 {
+    step $"\nOrca ($installed) is installed but ($running) is running — busy chats: ($busy_chats), so re-run apploi -s once they finish\n\n"
+    return
+  }
+
+  # A signal rather than an AppleScript quit, which needs an Automation grant that a
+  # run over SSH can't approve.
+  step $"\nRelaunching Orca: ($running) to ($installed)\n\n"
+  ^kill -TERM $app.app.pid
+  if not (wait-until { (do { ^kill -0 $app.app.pid } | complete).exit_code != 0 }) {
+    step "Orca is still open, perhaps waiting on a prompt — quit and reopen it by hand\n\n"
+    return
+  }
+
+  # `open` hands its own environment to the app, and a run from an Orca terminal
+  # carries that session's variables. Emptied, the app starts as it does at login.
+  ^/usr/bin/env -i /usr/bin/open -g -a $ORCA_APP
+  if not (wait-until { (orca-query status).runtime?.reachable? | default false }) {
+    step "Orca did not come back — open it by hand\n\n"
+  }
+}
+
+# The `result` of an Orca CLI query, or an empty record when Orca can't answer.
+def orca-query [...arguments: string]: nothing -> record {
+  let reply = (do { ^$'($ORCA_APP)/Contents/Resources/bin/orca' ...$arguments --json } | complete)
+  try { $reply.stdout | from json | get result } catch { {} }
+}
+
+# Poll a condition once a second for up to a minute; false when it never held.
+def wait-until [condition: closure]: nothing -> bool {
+  for _ in 1..60 {
+    if (do $condition) { return true }
+    sleep 1sec
+  }
+  false
 }
 
 # Print a progress line in `>> X ...` style. Splits on newlines so multi-line

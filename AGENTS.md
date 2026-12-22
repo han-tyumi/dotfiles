@@ -471,6 +471,10 @@ prompt hangs a run whose terminal is attached and aborts one without. Everything
 else in the same apply still lands. Re-run with `apploi -f` to overwrite the
 listed targets.
 
+A switch that replaced Orca underneath a running copy ends by relaunching it, so the
+new version is the one serving remote clients. Terminal agents keep running in Orca's
+daemon; if a chat is mid-turn the relaunch is left to a later run.
+
 Update and apply chezmoi:
 ```bash
 chezmoi update
