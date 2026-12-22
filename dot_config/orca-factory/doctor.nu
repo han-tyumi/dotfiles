@@ -516,6 +516,24 @@ def check-waiting-chats [context: record]: nothing -> list<any> {
   $lines ++ ($cut | each {|state| warning $"orca agent list --state ($state) was cut short: a chat that waits may not show" })
 }
 
+# The standing items are Home's, and Home acts on what the sweep leaves for it: the health
+# files and the answers on `Job did not start` items.
+def check-standing [context: record]: nothing -> list<any> {
+  let bot = (require-policy $context).factory.bot
+  let rows = list-open-rows $context.orca $bot
+  let files = glob $"($context.state)/health/*.json" | each {|file|
+    {name: ($file | path basename), health: (try { open --raw $file | from json } catch { null })}
+  }
+  # An item whose ask is open again has no answer Home could have missed.
+  let failed_starts = $rows | where {|row| $row.title == $FAILED_START_TITLE and $row.question == null } | each {|row|
+    let answered = (parse-state (read-item $context.orca $row.number)).asks | where {|ask| $ask.answer != null } | last
+    if $answered != null { {number: $row.number, answered_at: $answered.answer.at} }
+  } | compact
+  standing-findings {
+    home: (list-home-chat $context.orca $bot), rows: $rows, files: $files, failed_starts: $failed_starts, now: (date now)
+  }
+}
+
 def check-protection [context: record]: nothing -> list<any> {
   let read = try { {clones: (allowed-clones $context), error: null} } catch {|problem| {clones: [], error: $problem.msg} }
   if $read.error != null { return [(warning $"branch protection was not read: ($read.error)")] }
@@ -554,7 +572,8 @@ const CHECKS = [
   ["14" check-adapters true] ["15" check-bash false] ["16" check-stuck-runs true] ["17" check-event-rules false]
   ["18" check-alerts true] ["19" check-events true] ["20" check-send-help false]
   ["23a" check-routing-lint true] ["23b" check-model-efforts true] ["23d" check-effort-settings true]
-  ["23e" check-lead-pair true] ["23f" check-ran-off-row true] ["23g" check-proof false] ["23h" check-gate-reading false] ["25" check-waiting-chats true]
+  ["23e" check-lead-pair true] ["23f" check-ran-off-row true] ["23g" check-proof false] ["23h" check-gate-reading false]
+  ["24" check-standing true] ["25" check-waiting-chats true]
   ["26" check-protection true]
   ["27" check-nul-ignored true]
 ]
@@ -588,6 +607,7 @@ def run-check [name: string, context: record]: nothing -> list<any> {
     "check-send-help" => (check-send-help $context)
     "check-effort-settings" => (check-effort-settings $context)
     "check-waiting-chats" => (check-waiting-chats $context)
+    "check-standing" => (check-standing $context)
     "check-protection" => (check-protection $context)
     "check-nul-ignored" => (check-nul-ignored $context)
   }

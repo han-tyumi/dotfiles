@@ -17,6 +17,7 @@ const REPO = "octo-dev/widgets"
 const PR_URL = "https://github.com/octo-dev/widgets/pull/7"
 const ISSUE_URL = "https://github.com/octo-dev/widgets/issues/5"
 const JOB_CHAT = "chat-job"
+const HOME_CHAT = "chat-home"
 const SHA = "1111111111111111111111111111111111111111"
 const NEW_SHA = "2222222222222222222222222222222222222222"
 const TITLE_PATTERN = '^(?=.{1,64}$)(feat|fix)(\([a-z]+\))?: [^A-Z ].*$'
@@ -2603,18 +2604,12 @@ def refusal-cases []: nothing -> list<any> {
   [
     [arguments part];
     [[issues "--item" "12" "--preview"] "issues"]
-    [[health] "health"]
-    [[health "--setup"] "health"]
-    [[health "--answered"] "health"]
     [[job "--adopt" "3"] "job --adopt"]
     [[admit "--handoff" "<dir>/adopt.md"] "admit --handoff"]
     [[open "--handoff" "<dir>/adopt.md" "--title" t "--done-means-file" "<dir>/task.md"] "open --handoff"]
     [[start "--item" "12" "--role" plan "--row" epic "--task-file" "<dir>/task.md"] "start --role plan --row epic"]
     [[ask "--item" "12" "--code" epic] "ask --code epic"]
     [[ask "--item" "12" "--code" consult] "ask --code consult"]
-    [[ask "--item" "12" "--code" orphaned] "ask --code orphaned"]
-    [[ask "--item" "12" "--code" unanswered] "ask --code unanswered"]
-    [[ask "--item" "12" "--code" health] "ask --code health"]
   ] | insert name {|case| $case.arguments | first 4 | str join " " } | each-case "not built" {|case|
     let run = run-factory $case.arguments {files: $files}
     assert equal $run.exit_code 13
@@ -4536,11 +4531,12 @@ const SAVED_JOB = {"state/handoffs/1.md": $HANDOFF, $SAVED_REQUEST: "Mend the pa
 
 # The stand-in's answers for a bot with these open items: a list of {number, steps, extra}.
 def open-items [items: list<any>]: nothing -> record {
-  let shown = $items | reduce --fold {} {|item, answers|
+  let built = $items | each {|item|
     let own = {number: $item.number, title: $"job ($item.number)"} | merge ($item.extra? | default {})
-    $answers | insert $"orca bot item show ($item.number)" (item-page (build-item $item.steps --extra $own))
+    build-item $item.steps --extra $own
   }
-  {"orca bot item list": (accepted {items: ($items | select number)})} | merge $shown
+  let shown = $built | reduce --fold {} {|item, answers| $answers | insert $"orca bot item show ($item.number)" (item-page $item) }
+  {"orca bot item list": (accepted {items: ($built | each {|item| item-row $item })})} | merge $shown
 }
 
 def is-unsent [run: record]: nothing -> bool {
@@ -6410,9 +6406,13 @@ def work-row [dispatch: string, state: string, age: duration]: nothing -> record
   {dispatchId: $dispatch, state: $state, startedAt: (((date now) - $age | into int) // 1_000_000)}
 }
 
-# The stand-in's answers, as a list, for open items: item 3, which is no job, and these jobs.
+# The stand-in's answers, as a list, for open items: Home's standing items 3 and 4, which
+# hold no job, and these jobs.
 def open-job-items [jobs: list<int>]: nothing -> list<any> {
-  open-items ([{number: 3, steps: []}] ++ ($jobs | each {|number| {number: $number, steps: [$JOB]} }))
+  let standing = $STANDING_TITLES | enumerate | each {|entry|
+    {number: ($entry.index + 3), steps: [], extra: {title: $entry.item, chat_id: $HOME_CHAT}}
+  }
+  open-items ($standing ++ ($jobs | each {|number| {number: $number, steps: [$JOB]} }))
   | items {|call, answer| {call: $call, replies: [$answer]} }
 }
 
@@ -6535,6 +6535,10 @@ def run-doctor [arguments: list<string>, options: record = {}]: nothing -> recor
   let entries = try { factory-entries (with-rows $rows) $places } catch { [] }
   let listed = if $options.automations? != null { do $options.automations $entries } else { $entries }
   let state = $"($folder)/state"
+  for file in ($options.health? | default {} | transpose name text) {
+    mkdir $"($state)/health"
+    $file.text | save $"($state)/health/($file.name)"
+  }
   let lead = if "lead" in $options { $options.lead } else { $env.SHIPPED_POLICY.lead | select model effort }
   if $lead != null { mkdir $state; $lead | to json | save $"($state)/lead.json" }
   let proof = if "proof" in $options { $options.proof } else { $DOCTOR_PROOF }
@@ -6553,7 +6557,7 @@ def run-doctor [arguments: list<string>, options: record = {}]: nothing -> recor
     {call: "orca automations runs", replies: [(accepted {runs: []})]}
     {call: "orca --version", replies: [(reply "1.4.316\n")]}
     {call: "orca bot work list", replies: [(accepted {items: [], botName: "Munt Machine", workspaces: []})]}
-    {call: "orca bot item list", replies: [(accepted {items: []})]}
+    ...(open-job-items [])
     {call: "orca auth status", replies: [(reply ({ok: true, result: {state: signed-in, storage: {kind: os-keychain}}} | to json))]}
     {call: "orca automations trigger-options", replies: [(trigger-options [github webhook] [])]}
     {call: "gh auth status", replies: [(reply "github.com\n  Logged in to github.com account octo-dev (keyring)\n")]}
@@ -6628,7 +6632,7 @@ def broken-options []: nothing -> record {
       (help-answer "bot item set" [--ask --option --recommended --comment-file --note --done-means-file])
       {call: "orca orchestration send --help", replies: [(reply (help-text "orchestration send" [--chat --item --type --body-file --thread-id] | str replace " Status never wakes." ""))]}
       {call: "orca bot work list", replies: [(accepted {items: [$old_worker]})]}
-      ...(open-job-items [12] | update 2.replies { append (accepted {item: {number: 12}}) })
+      ...(open-job-items [12] | update 3.replies { append (accepted {item: {number: 12}}) })
       {call: "orca auth status", replies: [(reply ({ok: true, result: {state: signed-out}} | to json) 1)]}
       {call: "gh api graphql", replies: [(reply (open --raw ($SCRIPTS | path join fixtures read-heads.checked.json)))]}
     ]
@@ -6713,7 +6717,7 @@ def doctor-cases []: nothing -> list<any> {
         "18. could not run: gh api user failed: down"
         "19. could not run: gh api user failed: down" "23b. could not run: orca exited 1: down"
         "23f. could not run: orca exited 1: down" "23g. could not run: orca --version failed: down"
-        "25. could not run: orca exited 1: down"
+        "24. could not run: orca exited 1: down" "25. could not run: orca exited 1: down"
         "26. warning: branch protection was not read: gh api user failed: down" "27. could not run: gh api user failed: down"
       ] $down.stderr
       assert equal $down.exit_code 1
@@ -7113,13 +7117,14 @@ def doctor-cases []: nothing -> list<any> {
       assert equal [$two.exit_code $two.lines] [0 []] $two.stderr
       let shows = $two.calls | where {|call| $call starts-with "orca bot item show" and $call ends-with " --json" }
       assert equal $shows [
-        "orca bot item show 3 --json" "orca bot item show 12 --json" "orca bot item show 14 --json" "orca bot item show 14 --json"
-        "orca bot item show 3 --json" "orca bot item show 12 --json" "orca bot item show 14 --json"
+        "orca bot item show 3 --json" "orca bot item show 4 --json" "orca bot item show 12 --json" "orca bot item show 14 --json"
+        "orca bot item show 14 --json" "orca bot item show 3 --json" "orca bot item show 4 --json" "orca bot item show 12 --json"
+        "orca bot item show 14 --json"
       ]
       let none = run-doctor [] {answers: (open-job-items [])}
       assert equal [$none.exit_code $none.lines] [0 []] $none.stderr
       assert equal ($none.calls | where {|call| $call starts-with "orca bot item show" and $call ends-with " --json" }) [
-        "orca bot item show 3 --json" "orca bot item show 3 --json"
+        "orca bot item show 3 --json" "orca bot item show 4 --json" "orca bot item show 3 --json" "orca bot item show 4 --json"
       ]
     }}
     {name: "doctor: check 18 prints one warning line for all repos whose alerts are off", run: {||
@@ -7641,8 +7646,8 @@ def stall-of [steps: list<any>, options: record = {}]: nothing -> any {
   let now = $options.now? | default ((quiet-since $item) + ($options.quiet? | default 3hr))
   let rows = $item.links | where kind == dispatch | each {|link| {dispatch: $link.ref, state: $link.state, idle: false} }
   let line = stalled-reason (job-record $item) {
-    chats: ($options.chats? | default [$JOB_CHAT]), work: ($options.work? | default $rows), pr_state: $options.pr_state?
-    weekly_hold: ($options.weekly_hold? | default false), now: $now
+    chats: ($options.chats? | default [$JOB_CHAT]), home: $options.home?, work: ($options.work? | default $rows)
+    pr_state: $options.pr_state?, weekly_hold: ($options.weekly_hold? | default false), now: $now
   }
   if $line != null { $line | reject nudged_at }
 }
@@ -7658,21 +7663,52 @@ def automation-link [active: bool]: nothing -> record {
   {kind: automation, ref: auto-1, latest: null, state: null, active: $active, title: null, report: null}
 }
 
-# Runs `sweep` on the job item 12, alone among the bot's open items, built from these steps.
-# `options` are `run-factory`'s, with `chats` for what `orca bot chats` lists.
+# The `Factory health` item, item 3, which Home owns, built from these steps.
+def standing-health [steps: list<any>]: nothing -> record {
+  build-item [{taken_by: $HOME_CHAT} ...$steps] --extra {number: 3, title: $HEALTH_TITLE}
+}
+
+# The row of `orca bot item list` for an item.
+def item-row [item: record]: nothing -> record {
+  {
+    number: $item.number, title: $item.title, chat: {id: $item.chat_id}
+    question: (if $item.question != null { {eventId: $item.question} })
+  }
+}
+
+const OPEN_HEALTH_ASK = [{ask: health, fields: "key=doctor item=none"}]
+
+# Runs `sweep` on the job item 12, the only job among the bot's open items, built from these
+# steps, outside any chat. `options` are `run-factory`'s, with `chats` for the chats that
+# `orca bot chats` lists beside Home's, `asking: false` for a `Factory health` item with no
+# open ask (it has one by default, so that a health file sends no mail to Home), and
+# `health` for the steps of that item in place of either. A sweep record says the doctor ran
+# a minute ago unless `files` gives one, or null.
 def run-sweep [flag: string, steps: list<any>, options: record = {}]: nothing -> record {
-  let chats = $options.chats? | default [{id: $JOB_CHAT, closed: false}]
+  let chats = $options.chats? | default [{id: $JOB_CHAT, closed: false}] | append {id: $HOME_CHAT, home: true, closed: false}
+  let standing = standing-health ($options.health? | default (if ($options.asking? | default true) { $OPEN_HEALTH_ASK } else { [] }))
   let answers = {
-    "orca bot item list": (accepted {items: [{number: 12}]})
+    "orca bot item list": (accepted {items: [{number: 12} (item-row $standing)]})
+    "orca bot item show 3": (item-page $standing)
     "orca bot chats": (accepted {chats: $chats})
   } | merge ($options.answers? | default {})
-  run-factory [sweep $flag "--usage" "<dir>/usage.json"] ($options | merge {steps: $steps, answers: $answers, chat: null})
+  let files = {"state/sweep.json": (swept-text)} | merge ($options.files? | default {}) | transpose name text
+    | where text != null | reduce --fold {} {|file, files| $files | insert $file.name $file.text }
+  run-factory [sweep $flag "--usage" "<dir>/usage.json"] ({chat: null} | merge $options | merge {steps: $steps, answers: $answers, files: $files})
 }
 
 # A health file as the sweep writes it.
 def health-text [code: string, asked: bool]: nothing -> string {
   {code: $code, item: 12, title: "widgets: mend the parser", at: "2026-01-05T10:00:00+00:00", asked: $asked} | to json
 }
+
+# The daily doctor's health file, for these lines.
+def doctor-text [lines: list<string>, asked: bool]: nothing -> string {
+  {code: health, lines: $lines, at: "2026-01-05T11:00:00+00:00", asked: $asked} | to json
+}
+
+# A sweep record whose doctor ran a minute ago, so that no case runs a doctor it did not ask for.
+def swept-text []: nothing -> string { {health_at: ((date now) - 1min | format date "%Y-%m-%dT%H:%M:%S%:z")} | to json }
 
 def sweep-cases []: nothing -> list<any> {
   let stopped = {states: {ctx_1: stopped}}
@@ -7948,6 +7984,385 @@ def sweep-cases []: nothing -> list<any> {
   ]
 }
 
+const ORPHANED_ASK = {ask: orphaned, fields: "key=orphaned-12 item=12"}
+const DOCTOR_ASK = {ask: health, fields: "key=doctor item=none"}
+const ORPHANED_FILE = {"state/health/orphaned-12.json": '{"code":"orphaned","item":12,"title":"widgets: mend the parser","at":"2026-01-05T10:00:00+00:00","asked":true}'}
+const DOCTOR_FILE = {"state/health/doctor.json": '{"code":"health","lines":["23e. gone"],"at":"2026-01-05T11:00:00+00:00","asked":true}'}
+
+# A job item whose chat is gone, with a worker that may still run.
+const GONE_JOB = {steps: [$JOB "dispatch k=1 role=implement row=standard"], extra: {chat_id: "chat-gone"}, states: {ctx_1: working}}
+
+# Runs `health` in Home with the `Factory health` item built from `health` steps (none by
+# default) and the job item 12. `options` are `run-factory`'s, with `health`, `rows` (the
+# bot's open items: the two standing items and item 12 by default) and `chat` (Home by
+# default).
+def run-health [arguments: list<string>, options: record = {}]: nothing -> record {
+  let standing = standing-health ($options.health? | default [])
+  let digest = build-item [{taken_by: $HOME_CHAT}] --extra {number: 4, title: "Factory digest"}
+  let job = build-item ($options.steps? | default [$JOB]) --extra ($options.extra? | default {})
+  let rows = $options.rows? | default [(item-row $standing) (item-row $digest) (item-row $job)]
+  let answers = {
+    "orca bot item list": (accepted {items: $rows})
+    "orca bot item show 3": (item-page $standing)
+    "orca bot chats": (reply (fixture bot-chats.json | to json))
+  } | merge ($options.answers? | default {})
+  run-factory [health ...$arguments "--usage" "<dir>/usage.json"] ({chat: $HOME_CHAT} | merge $options | merge {answers: $answers})
+}
+
+def health-file-in [run: record, name: string]: nothing -> any {
+  let file = $"($run.folder)/state/health/($name)"
+  if ($file | path exists) { open $file }
+}
+
+def health-cases []: nothing -> list<any> {
+  let doctor = {|code| $"def --wrapped main [...arguments: string] {\n  print '23e. the lead pair is gone'\n  exit ($code)\n}\n" }
+  [
+    {name: "health: runs in Home only; --setup makes each standing item the bot lacks", run: {||
+      let chat = {|id, home, closed| {id: $id, home: $home, closed: $closed} }
+      assert equal (home-chat-id {chats: [(do $chat $JOB_CHAT false false) (do $chat $HOME_CHAT true false)]}) $HOME_CHAT
+      assert equal (home-chat-id {chats: [(do $chat $JOB_CHAT false false) (do $chat $HOME_CHAT true true)]}) null
+      for chat in [$JOB_CHAT null] {
+        let run = run-health [] {chat: $chat}
+        assert-ended $run 6 {refused: "not the Home chat"}
+        assert equal $run.changes []
+      }
+      let bare = run-health ["--setup"] {rows: []}
+      assert-ended $bare 0 {made: [$HEALTH_TITLE "Factory digest"]}
+      assert equal $bare.changes [
+        "orca bot item add --title Factory health --status planned --json" "orca bot item add --title Factory digest --status planned --json"
+      ]
+      let full = run-health ["--setup"]
+      assert-ended $full 0 {made: []}
+      assert equal $full.changes []
+      assert equal (run-health ["--setup" "--answered"]).exit_code 2
+    }}
+    {name: "health: an open ask raises nothing; no item makes one and sets every file asked: false", run: {||
+      let open = run-health [] {health: [$DOCTOR_ASK], files: $DOCTOR_FILE}
+      assert-ended $open 0 {raised: false, reason: "ask open"}
+      assert equal $open.changes []
+      let made = run-health [] {rows: [], files: ($ORPHANED_FILE | merge $DOCTOR_FILE), answers: {
+        "orca bot item add --title Factory health": (accepted {item: {number: 3}})
+        "orca bot item add --title Factory digest": (accepted {item: {number: 4}})
+      }}
+      assert-ended $made 0 {raised: true, code: orphaned, item: 12}
+      assert equal ($made.changes | first 3) [
+        "orca bot item add --title Factory health --status planned --json" "orca bot item add --title Factory digest --status planned --json"
+        $"orca bot item comment 3 --text-file ($made.folder)/state/bodies/health-orphaned-12.md --json"
+      ]
+      assert equal (health-file-in $made orphaned-12.json) ($ORPHANED_FILE | values | first | from json)
+      assert equal (health-file-in $made doctor.json) ($DOCTOR_FILE | values | first | from json | update asked false)
+      let added = {
+        "orca bot item add --title Factory health": (accepted {item: {number: 3}})
+        "orca bot item add --title Factory digest": (accepted {item: {number: 4}})
+      }
+      let answering = run-health ["--answered"] {rows: [], files: $DOCTOR_FILE, answers: $added}
+      assert-ended $answering 0 {handled: false}
+      assert equal (health-file-in $answering doctor.json | get asked) false
+      let other = run-health [] {rows: [(item-row (standing-health [] | update chat_id chat-job))], answers: $added}
+      assert-ended $other 0 {raised: false, reason: "nothing pending"}
+      assert equal ($other.changes | first 2) (
+        $STANDING_TITLES | each {|title| $"orca bot item add --title ($title) --status planned --json" }
+      )
+    }}
+    {name: "health: orphaned and unanswered ask their questions with Cancel and I will look; a failed check asks to acknowledge", run: {||
+      let questions = [
+        [code question];
+        [orphaned "Item 12 lost its chat. Cancel it, or will you look?"]
+        [unanswered "Item 12 is stalled and its chat did not answer two nudges. Cancel it, or will you look?"]
+      ]
+      for case in $questions {
+        let text = $ORPHANED_FILE | values | first | from json | update code $case.code | update asked false
+        let run = run-health [] {files: {$"state/health/($case.code)-12.json": ($text | to json)}}
+        assert-ended $run 0 {raised: true, code: $case.code, item: 12}
+        let body = $"($run.folder)/state/bodies/health-($case.code)-12.md"
+        assert equal $run.changes [
+          $"orca bot item comment 3 --text-file ($body) --json"
+          $"orca bot item set 3 --status needs-you --ask ($case.question) --option Cancel --option I will look --recommended 1 --json"
+          $"orca bot item comment 3 --text FACTORY ask code=($case.code) key=($case.code)-12 item=12 --json"
+        ]
+        assert equal (open --raw $body) (health-body $text)
+        assert equal (health-file-in $run $"($case.code)-12.json") ($text | update asked true)
+      }
+      let failed = run-health [] {files: ($DOCTOR_FILE | update "state/health/doctor.json" { from json | update asked false | to json })}
+      assert-ended $failed 0 {raised: true, code: health, item: null}
+      assert ($failed.changes.1 | str contains "--ask Factory health check failed. Acknowledge? --option Acknowledged --recommended 1")
+      assert equal $failed.changes.2 "orca bot item comment 3 --text FACTORY ask code=health key=doctor item=none --json"
+      let body = open --raw $"($failed.folder)/state/bodies/health-doctor.md"
+      assert equal $body "23e. gone\n\nThis is raised again tomorrow while the check still fails.\n"
+    }}
+    {name: "health: a file asked: true whose ask has an answer is carried out and settled; without one it is raised again, keeping its at", run: {||
+      let answered = run-health [] {health: [$DOCTOR_ASK {answer: Acknowledged}], files: $DOCTOR_FILE}
+      assert-ended $answered 0 {raised: false, reason: "nothing pending"}
+      assert equal $answered.changes ["orca bot item comment 3 --text FACTORY settled key=doctor --json"]
+      assert equal (health-file-in $answered doctor.json) null
+      for steps in [[$DOCTOR_ASK {moved: true}] []] {
+        let ended = run-health [] {health: $steps, files: $DOCTOR_FILE}
+        assert-ended $ended 0 {raised: true, code: health}
+        assert not ($ended.changes | any {|call| $call | str contains "settled" })
+        assert equal (health-file-in $ended doctor.json) ($DOCTOR_FILE | values | first | from json)
+      }
+    }}
+    {name: "health --answered I will look: removes the file, comments SWEEP parked on the job item, touches no worker", run: {||
+      let looked = run-health ["--answered"] ($GONE_JOB | merge {health: [$ORPHANED_ASK {answer: "I will look"}], files: $ORPHANED_FILE})
+      assert-ended $looked 0 {
+        handled: true, code: orphaned, item: 12, answer: "I will look", done: parked
+        next: {raised: false, reason: "nothing pending"}
+      }
+      assert equal $looked.changes [
+        "orca bot item comment 12 --text SWEEP parked --json" "orca bot item comment 3 --text FACTORY settled key=orphaned-12 --json"
+      ]
+      assert equal (health-file-in $looked orphaned-12.json) null
+      let unparked = run-health ["--answered"] ($GONE_JOB | merge {
+        health: [$ORPHANED_ASK {answer: "I will look"}], files: $ORPHANED_FILE, answers: {"orca bot item comment 12 --text SWEEP parked": (declined busy)}
+      })
+      assert equal $unparked.exit_code 1 $unparked.stderr
+      assert equal (health-file-in $unparked orphaned-12.json | get asked) false
+    }}
+    {name: "health --answered Cancel: reassigns and closes abandoned; a refused stop sets asked: false and exits non-zero", run: {||
+      let cancelled = run-health ["--answered"] ($GONE_JOB | merge {health: [$ORPHANED_ASK {answer: Cancel}], files: $ORPHANED_FILE})
+      assert-ended $cancelled 0 {handled: true, code: orphaned, item: 12, answer: Cancel, done: cancelled}
+      let ground = "My owner answered Cancel on the Factory health ask about item 12."
+      assert equal ($cancelled.changes | where {|call| not ($call starts-with "orca bot item comment 12 --text-file") }) [
+        "orca bot item reassign 12 --to bot:Munt Machine --chat chat-home --json"
+        "orca orchestration worker-stop --dispatch ctx_1 --json"
+        $"orca bot item cancel 12 --reason ($ground) --json"
+        "orca bot item comment 12 --text FACTORY closed how=abandoned --json"
+        "orca bot item comment 3 --text FACTORY settled key=orphaned-12 --json"
+      ]
+      assert equal (health-file-in $cancelled orphaned-12.json) null
+      let refused = run-health ["--answered"] ($GONE_JOB | merge {
+        health: [$ORPHANED_ASK {answer: Cancel}], files: $ORPHANED_FILE, answers: {"orca orchestration worker-stop": (declined busy)}
+      })
+      assert equal $refused.exit_code 6 $refused.stderr
+      assert equal (health-file-in $refused orphaned-12.json | get asked) false
+      assert not ($refused.changes | any {|call| $call starts-with "orca bot item cancel" })
+    }}
+    {name: "health --answered: Acknowledged and other words; an item that moved on is left alone", run: {||
+      let acknowledged = run-health ["--answered"] {health: [$DOCTOR_ASK {answer: Acknowledged}], files: $DOCTOR_FILE}
+      assert-ended $acknowledged 0 {
+        handled: true, code: health, item: null, answer: Acknowledged, done: acknowledged
+        next: {raised: false, reason: "nothing pending"}
+      }
+      assert equal [$acknowledged.changes (health-file-in $acknowledged doctor.json)] [
+        ["orca bot item comment 3 --text FACTORY settled key=doctor --json"] null
+      ]
+      let other = run-health ["--answered"] {health: [$DOCTOR_ASK {answer: "Not now"}], files: $DOCTOR_FILE}
+      assert-ended $other 0 {handled: true, done: asked-again, next: {raised: true, code: health, item: null}}
+      assert equal (health-file-in $other doctor.json) ($DOCTOR_FILE | values | first | from json)
+      let live = {steps: [$JOB "dispatch k=1 role=implement row=standard"], states: {ctx_1: working}}
+      let moved = run-health ["--answered"] ($live | merge {health: [$ORPHANED_ASK {answer: Cancel}], files: $ORPHANED_FILE})
+      assert-ended $moved 0 {handled: true, done: moved-on}
+      assert equal $moved.changes [
+        "orca bot item comment 3 --text Item 12 moved on by itself; nothing was done. --json"
+        "orca bot item comment 3 --text FACTORY settled key=orphaned-12 --json"
+      ]
+      assert equal (health-file-in $moved orphaned-12.json) null
+      let unfiled = run-health ["--answered"] ($GONE_JOB | merge {health: [$ORPHANED_ASK {answer: "I will look"}]})
+      assert-ended $unfiled 0 {handled: true, done: moved-on}
+      assert not ($unfiled.changes | any {|call| $call | str contains "SWEEP parked" })
+    }}
+    {name: "health --answered: after FACTORY settled, or with no answer, prints handled: false and writes nothing", run: {||
+      for steps in [[$DOCTOR_ASK {answer: Acknowledged} "settled key=doctor"] [$DOCTOR_ASK] []] {
+        let run = run-health ["--answered"] {health: $steps, files: $DOCTOR_FILE}
+        assert-ended $run 0 {handled: false}
+        assert equal $run.changes []
+      }
+    }}
+    {name: "ask --code orphaned, unanswered and health: only health raises them", run: {||
+      for code in [orphaned unanswered health] {
+        let run = run-factory [ask "--item" "12" "--code" $code] {steps: $IMPLEMENTING}
+        assert-ended $run 2 {refused: $"Only health raises the ($code) ask."}
+      }
+    }}
+    {name: "close --abandoned: the owner's Cancel on a Factory health ask about the item is its ground", run: {||
+      let asked = {|step, answer, owner| {
+        "orca bot item list": (accepted {items: [(item-row (standing-health [$step {answer: $answer}] | update chat_id $owner))]})
+        "orca bot item show 3": (item-page (standing-health [$step {answer: $answer}]))
+        "orca bot chats": (reply (fixture bot-chats.json | to json))
+      } }
+      let run = run-close abandoned {steps: $IMPLEMENTING, answers: (do $asked $ORPHANED_ASK Cancel $HOME_CHAT)}
+      assert-ended $run 0 {closed: true}
+      assert ($run.changes | any {|call| $call starts-with "orca bot item cancel 12 --reason My owner answered Cancel on the Factory health ask about item 12." })
+      let other_item = {ask: orphaned, fields: "key=orphaned-13 item=13"}
+      for answers in [
+        (do $asked $ORPHANED_ASK "I will look" $HOME_CHAT) (do $asked $other_item Cancel $HOME_CHAT) (do $asked $ORPHANED_ASK Cancel $JOB_CHAT)
+      ] {
+        assert equal (run-close abandoned {steps: $IMPLEMENTING, answers: $answers}).exit_code 6
+      }
+    }}
+    {name: "stalled and health: a job item that Home took over is orphaned, so a Cancel whose stop was refused is asked again", run: {||
+      assert equal (stall-of $IMPLEMENTING {extra: {chat_id: $HOME_CHAT}, chats: [$JOB_CHAT $HOME_CHAT], home: $HOME_CHAT, states: {ctx_1: working}}).reason orphaned
+      assert equal (stall-of $IMPLEMENTING {chats: [$JOB_CHAT $HOME_CHAT], home: $HOME_CHAT, states: {ctx_1: working}}) null
+      let taken = {steps: $IMPLEMENTING, extra: {chat_id: $HOME_CHAT}, states: {ctx_1: working}}
+      let unasked = $ORPHANED_FILE | update "state/health/orphaned-12.json" { from json | update asked false | to json }
+      let swept = run-sweep "--apply" $IMPLEMENTING ($taken | merge {
+        asking: false, chat: $HOME_CHAT, files: $unasked, answers: {"orca bot chats": (reply (fixture bot-chats.json | to json))}
+      })
+      assert equal ($swept.stdout | lines | each { from json }) [
+        {item: 12, done: left, reason: orphaned, why: filed} {done: health, raised: true, code: orphaned, item: 12}
+      ] $swept.stderr
+      let again = run-health ["--answered"] ($taken | merge {health: [$ORPHANED_ASK {answer: Cancel}], files: $ORPHANED_FILE})
+      assert-ended $again 0 {handled: true, done: cancelled}
+      assert not ($again.changes | any {|call| $call starts-with "orca bot item reassign" })
+      assert equal ($again.changes | first) "orca orchestration worker-stop --dispatch ctx_1 --json"
+    }}
+    {name: "health: an ask whose naming comment fails is ended, and its file waits to be asked again", run: {||
+      let unasked = $DOCTOR_FILE | update "state/health/doctor.json" { from json | update asked false | to json }
+      let run = run-health [] {files: $unasked, answers: {"orca bot item comment 3 --text FACTORY ask": (declined busy)}}
+      assert equal $run.exit_code 1 $run.stderr
+      assert equal ($run.changes | last) "orca bot item set 3 --status in-progress --json"
+      assert equal (health-file-in $run doctor.json | get asked) false
+    }}
+    {name: "health: an answer already settled is not carried out again; another file's answer is not this file's", run: {||
+      let settled = run-health [] {health: [$DOCTOR_ASK {answer: Acknowledged} "settled key=doctor"], files: $DOCTOR_FILE}
+      assert-ended $settled 0 {raised: true, code: health}
+      assert not ($settled.changes | any {|call| $call | str contains "settled" })
+      let other = run-health [] ($GONE_JOB | merge {health: [$ORPHANED_ASK {answer: Cancel}], files: $DOCTOR_FILE})
+      assert-ended $other 0 {raised: true, code: health}
+      assert not ($other.changes | any {|call| ($call | str contains "moved on") or ($call | str starts-with "orca bot item reassign") })
+    }}
+    {name: "health: a file with a code no ask has is set aside once, and the queue goes on", run: {||
+      let odd = {code: weird, at: "2026-01-05T09:00:00+00:00", asked: false} | to json
+      let unasked = $DOCTOR_FILE | update "state/health/doctor.json" { from json | update asked false | to json }
+      let run = run-health [] {files: ($unasked | insert "state/health/odd.json" $odd)}
+      assert-ended $run 0 {raised: true, code: health}
+      let aside = $"($run.folder)/state/health/aside/odd.json"
+      assert equal ($run.changes | first) $"orca bot item comment 3 --text The health file odd.json has no code that an ask is raised for. It was moved to ($aside). --json"
+      assert equal (open --raw $aside) $odd
+      assert equal (health-file-in $run odd.json) null
+    }}
+    {name: "sweep --apply: only Home's Factory health item counts; from Home the run is recorded before health can stop it", run: {||
+      let unasked = $DOCTOR_FILE | update "state/health/doctor.json" { from json | update asked false | to json }
+      let elsewhere = item-row (standing-health $OPEN_HEALTH_ASK | update chat_id $JOB_CHAT)
+      let told = run-sweep "--apply" $IMPLEMENTING {
+        states: {ctx_1: working}, files: $unasked, answers: {"orca bot item list": (accepted {items: [{number: 12} $elsewhere]})}
+      }
+      assert equal ($told.stdout | lines | each { from json }) [{done: told, pending: 1}] $told.stderr
+      let stopped = run-sweep "--apply" $IMPLEMENTING ($GONE_JOB | merge {
+        health: [$ORPHANED_ASK {answer: Cancel}], chat: $HOME_CHAT, files: ($ORPHANED_FILE | insert "state/sweep.json" null)
+        answers: {"orca bot chats": (reply (fixture bot-chats.json | to json)), "orca orchestration worker-stop": (declined busy)}
+      })
+      assert equal $stopped.exit_code 6 $stopped.stderr
+      assert ("at" in (open $"($stopped.folder)/state/sweep.json")) $stopped.stderr
+    }}
+    {name: "sweep --apply: one mail to Home per run; from Home none, and health runs in the same call", run: {||
+      let files = $DOCTOR_FILE | update "state/health/doctor.json" { from json | update asked false | to json }
+      let quiet = {states: {ctx_1: working}, files: $files}
+      let told = run-sweep "--apply" $IMPLEMENTING ($quiet | insert asking false)
+      assert equal ($told.stdout | lines | each { from json }) [{done: told, pending: 1}] $told.stderr
+      assert equal ($told.changes | length) 1
+      assert ($told.changes.0 starts-with "orca orchestration send --to bot:Munt Machine --type handoff --subject Factory health --body-file ")
+      assert equal (open --raw (glob $"($told.folder)/state/handoffs/health-*.md" | first)) (health-mail 1)
+      let asking = run-sweep "--apply" $IMPLEMENTING $quiet
+      assert equal [$asking.changes ($asking.stdout | lines | each { from json })] [[] [{done: nothing}]]
+      let home = run-sweep "--apply" $IMPLEMENTING ($quiet | merge {
+        asking: false, chat: $HOME_CHAT, answers: {"orca bot chats": (reply (fixture bot-chats.json | to json))}
+      })
+      assert equal ($home.stdout | lines | each { from json }) [{done: health, raised: true, code: health, item: null}] $home.stderr
+      assert not ($home.changes | any {|call| $call starts-with "orca orchestration send" })
+      assert ($home.changes | any {|call| $call starts-with "orca bot item set 3 --status needs-you" })
+    }}
+    {name: "sweep --apply: a failing doctor again keeps the first doctor.json's at; a passing one removes it unless asked", run: {||
+      let first = $DOCTOR_FILE | update "state/health/doctor.json" { from json | update asked false | to json }
+      let due = {from_copy: true, states: {ctx_1: working}}
+      let failing = run-sweep "--apply" $IMPLEMENTING ($due | insert files ($first | merge {"doctor.nu": (do $doctor 1), "state/sweep.json": null}))
+      assert equal ($failing.stdout | lines | each { from json }) [{done: doctor, passed: false, file: written}] $failing.stderr
+      assert equal (health-file-in $failing doctor.json) {code: health, lines: ["23e. the lead pair is gone"], at: "2026-01-05T11:00:00+00:00", asked: false}
+      assert (((open $"($failing.folder)/state/sweep.json").health_at | into datetime) > ((date now) - 1min))
+      let passing = run-sweep "--apply" $IMPLEMENTING ($due | insert files ($first | merge {"doctor.nu": (do $doctor 0), "state/sweep.json": null}))
+      assert equal ($passing.stdout | lines | each { from json }) [{done: doctor, passed: true, file: removed}] $passing.stderr
+      assert equal (health-file-in $passing doctor.json) null
+      let kept = run-sweep "--apply" $IMPLEMENTING ($due | insert files ($DOCTOR_FILE | merge {"doctor.nu": (do $doctor 1), "state/sweep.json": null}))
+      assert equal ($kept.stdout | lines | each { from json }) [{done: doctor, passed: false, file: kept}] $kept.stderr
+      assert equal (health-file-in $kept doctor.json) ($DOCTOR_FILE | values | first | from json)
+      let recent = run-sweep "--apply" $IMPLEMENTING ($due | insert files ($first | merge {"doctor.nu": (do $doctor 1)}))
+      assert equal ($recent.stdout | lines | each { from json }) [{done: nothing}] $recent.stderr
+    }}
+    {name: "sweep --apply: a failing stalled runs the doctor at once at most once a day", run: {||
+      let recent = {|| (date now) - 1min | format date "%Y-%m-%dT%H:%M:%S%:z" }
+      let marked = {health_at: (do $recent), stalled_at: (do $recent)} | to json
+      let held = run-sweep "--apply" $IMPLEMENTING {
+        from_copy: true, files: {"doctor.nu": (do $doctor 1), "state/sweep.json": $marked}
+        answers: {"orca bot item list": (reply "" 1 "orca is not running")}
+      }
+      assert equal [$held.exit_code ($held.stdout | lines | each { from json } | get done)] [0 [skipped]] $held.stderr
+      assert equal (health-file-in $held doctor.json) null
+    }}
+    {name: "sweep --apply: a failing stalled skips its pass and runs the doctor at once, its line first", run: {||
+      let broken = run-sweep "--apply" $IMPLEMENTING {
+        from_copy: true, files: {"doctor.nu": (do $doctor 0)}, answers: {"orca bot item list": (reply "" 1 "orca is not running")}
+      }
+      let printed = $broken.stdout | lines | each { from json }
+      assert equal ($printed | first 2 | select done part? passed? file?) [
+        {done: skipped, part: stalled, passed: null, file: null} {done: doctor, part: null, passed: true, file: written}
+      ] $broken.stderr
+      let lines = health-file-in $broken doctor.json | get lines
+      assert equal ($lines | length) 1
+      assert ($lines.0 starts-with "factory.nu stalled failed: ") $lines.0
+    }}
+    {name: "sweep --check: a health file while the Factory health item has no open ask, or a doctor run due, exits 0", run: {||
+      let quiet = {states: {ctx_1: working}, files: $DOCTOR_FILE}
+      assert equal (run-sweep "--check" $IMPLEMENTING ($quiet | insert asking false)).exit_code 0
+      assert equal (run-sweep "--check" $IMPLEMENTING $quiet).exit_code 1
+      let old = {health_at: "2026-01-05T11:00:00+00:00"} | to json
+      for record in [null $old "not json"] {
+        assert equal (run-sweep "--check" $IMPLEMENTING {states: {ctx_1: working}, files: {"state/sweep.json": $record}}).exit_code 0
+      }
+      for case in [[age exit_code]; [23hr 1] [25hr 0]] {
+        let record = {health_at: ((date now) - $case.age | format date "%Y-%m-%dT%H:%M:%S%:z")} | to json
+        assert equal (run-sweep "--check" $IMPLEMENTING {states: {ctx_1: working}, files: {"state/sweep.json": $record}}).exit_code $case.exit_code
+      }
+    }}
+    {name: "doctor 24: each clause of the check, a warning under 24 hours and a failure over", run: {||
+      let now = 2026-01-10T12:00:00+00:00
+      let row = {|number, title, chat, question| {number: $number, title: $title, chat_id: $chat, question: $question} }
+      let standing = [(do $row 3 $HEALTH_TITLE $HOME_CHAT null) (do $row 4 "Factory digest" $HOME_CHAT null)]
+      let facts = {home: $HOME_CHAT, rows: $standing, files: [], failed_starts: [], now: $now}
+      let texts = {|facts| standing-findings $facts | each {|finding| $"($finding.level): ($finding.text)" } }
+      assert equal (do $texts $facts) []
+      assert equal (do $texts ($facts | update rows [$standing.0])) ["fail: no Factory digest item: type 'Make your standing items.' in Home"]
+      assert equal (do $texts ($facts | update rows [$standing.0 (do $row 4 "Factory digest" $JOB_CHAT null)])) [
+        "fail: the Factory digest item 4 belongs to another chat than Home"
+      ]
+      let file = {|asked, age| {name: "doctor.json", health: {code: health, lines: [], at: ($now - $age | format date "%Y-%m-%dT%H:%M:%S%:z"), asked: $asked}} }
+      let unasked = "fail: the health file doctor.json has waited over 3 days for its ask: Home did not act on the sweep's mail, or the ask was lost"
+      assert equal (do $texts ($facts | update files [(do $file false 73hr)])) [$unasked]
+      assert equal (do $texts ($facts | update files [(do $file false 71hr)])) []
+      let lost = "the health file doctor.json says it was asked, but the Factory health item has no open ask: its ask ended unanswered or its answer was not carried out"
+      assert equal (do $texts ($facts | update files [(do $file true 23hr)])) [$"warn: ($lost)"]
+      assert equal (do $texts ($facts | update files [(do $file true 25hr)])) [$"fail: ($lost)"]
+      let asking = $facts | update rows [(do $row 3 $HEALTH_TITLE $HOME_CHAT e9) $standing.1] | update files [(do $file true 25hr)]
+      assert equal (do $texts $asking) []
+      assert equal (do $texts ($facts | update files [{name: "x.json", health: null}])) ["warn: the health file x.json does not parse"]
+      let start = {|age| {number: 7, answered_at: ($now - $age)} }
+      assert equal (do $texts ($facts | update failed_starts [(do $start 25hr)])) [
+        "fail: item 7, Job did not start, has had my owner's answer for over 24 hours: Home did not act on it"
+      ]
+      assert equal (do $texts ($facts | update failed_starts [(do $start 23hr)])) []
+    }}
+    {name: "doctor 24: reads the standing items, the health folder and the answered Job did not start items", run: {||
+      let bare = run-doctor [] {answers: [{call: "orca bot item list", replies: [(accepted {items: []})]}]}
+      assert equal $bare.lines [
+        "24. no Factory health item: type 'Make your standing items.' in Home" "24. no Factory digest item: type 'Make your standing items.' in Home"
+      ] $bare.stderr
+      let answered = [{taken_by: $HOME_CHAT} {ask: null} {answer: "Send again"}]
+      let items = open-items [
+        {number: 3, steps: [], extra: {title: $HEALTH_TITLE, chat_id: $HOME_CHAT}}
+        {number: 4, steps: [], extra: {title: "Factory digest", chat_id: $HOME_CHAT}}
+        {number: 7, steps: $answered, extra: {title: "Job did not start"}}
+        {number: 8, steps: [...$answered {ask: null}], extra: {title: "Job did not start"}}
+      ] | items {|call, answer| {call: $call, replies: [$answer]} }
+      let old = ($DOCTOR_FILE | values | first | from json | update asked false | to json)
+      let run = run-doctor [] {answers: $items, health: {"doctor.json": $old}}
+      assert equal $run.lines [
+        "24. the health file doctor.json has waited over 3 days for its ask: Home did not act on the sweep's mail, or the ask was lost"
+        "24. item 7, Job did not start, has had my owner's answer for over 24 hours: Home did not act on it"
+      ] $run.stderr
+      assert-reads-only $run
+    }}
+  ]
+}
+
 def main [] {
   let folder = mktemp --tmpdir --directory | path expand
   let policy_file = $folder | path join policy.toml
@@ -7961,7 +8376,7 @@ def main [] {
     (brief-header-cases) (land-cases) (adapter-cases)
     (stand-in-cases) (refusal-cases) (upkeep-cases) (ownership-cases) (intake-cases) (record-cases) (next-cases) (worker-cases) (look-first-cases) (push-guard-cases) (followup-cases)
     (wait-cases) (second-job-cases) (owner-words-cases) (issue-cases) (definition-cases) (ask-cases) (landing-cases) (closing-cases) (answered-cases) (changed-output-cases) (dry-run-cases) (usage-cases)
-    (doctor-cases) (provision-cases) (routing-check-cases) (sweep-cases)
+    (doctor-cases) (provision-cases) (routing-check-cases) (sweep-cases) (health-cases)
   ] | flatten
   let failures = $cases | par-each --keep-order {|case|
     try { do $case.run; null } catch {|problem| {name: $case.name, problem: ($problem.rendered? | default $problem.msg)} }

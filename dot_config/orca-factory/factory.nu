@@ -17,7 +17,8 @@
 #   6   refused: a worker did not become ready or did not stop, a follow-up has no worker to
 #       reach or nothing left to say, no missed line is left to ask about, a merge or a close
 #       lacks its ground, `gh` is signed in as another account than the job's, the owner was
-#       not shown a repo's open jobs, or the owner's added words have no open job to go to
+#       not shown a repo's open jobs, the owner's added words have no open job to go to, or
+#       `health` runs outside the Home chat
 #   7   Orca started no worker
 #   8   the request is too long to hand on
 #   9   the task holds a line that only the script may write
@@ -31,9 +32,16 @@ use lib.nu *
 # `land` and `close` take no other policy than this one.
 const OWN_POLICY = path self policy.toml
 
+# The doctor that the sweep runs once a day.
+const DOCTOR = path self doctor.nu
+
+# How long a run of the daily doctor counts.
+const DOCTOR_GAP = 24hr
+
 const RAISABLE_CAPS = [dispatches reviews waits fix checks conflict consult]
 const FOLLOWUPS = [fix checks conflict dod owner rereview header nudge]
-const UNBUILT_ASKS = [epic consult orphaned unanswered health]
+const UNBUILT_ASKS = [epic consult]
+
 
 # How long Orca gets before it is asked again: whether a worker began its turn, and what a
 # reviewer sent with its report.
@@ -250,7 +258,7 @@ def read-pr-state [context: record, url: string]: nothing -> string {
 }
 
 def main [] {
-  print --stderr "Usage: factory.nu <repos|policy|draft|job|forward|admit|open|state|record|next|start|followup|note|wait|ask|land|close|stalled|sweep> [flags]"
+  print --stderr "Usage: factory.nu <repos|policy|draft|job|forward|admit|open|state|record|next|start|followup|note|wait|ask|land|close|stalled|sweep|health> [flags]"
   exit 2
 }
 
@@ -1201,6 +1209,7 @@ def "main ask" [
   if $code in $UNBUILT_ASKS { refuse-unbuilt $"factory.nu ask --code ($code)" }
   require-flags {item: $item, code: $code}
   if $code == "merge" { misuse "Only land raises the merge ask." }
+  if $code in $HEALTH_CODES { misuse $"Only health raises the ($code) ask." }
   if $code == "budget" and $cap not-in $RAISABLE_CAPS { misuse $"--cap is one of ($RAISABLE_CAPS | str join ', ')." }
   run-command {||
     let context = open-context {orca: $orca, gh: $gh, state: $state, policy: $policy, dry_run: $dry_run}
@@ -1406,7 +1415,31 @@ def abandon-ground [context: record, state: record]: nothing -> any {
   if $refusal != null { return $"My owner answered: ($refusal.text)" }
   if $state.pr != null and (read-pr-state $context $state.pr.url) == "CLOSED" { return "The pull request was closed." }
   let rows = (read-repo $context $state.repo $state.login).policy
-  if $rows.excluded { $"The policy excludes the repo: ($rows.reason)" }
+  if $rows.excluded { return $"The policy excludes the repo: ($rows.reason)" }
+  health-cancel $context $state.item
+}
+
+# The ground of a job whose `Factory health` ask the owner answered `Cancel`, or null.
+def health-cancel [context: record, item: int]: nothing -> any {
+  let row = home-health-row $context (load-policy $context.policy).factory.bot
+  if $row == null { return null }
+  let asks = (parse-state (read-item $context.orca $row.number)).asks
+  let is_cancelled = $asks | any {|ask|
+    $ask.about == $"($item)" and ($ask.answer.text? | default "" | str trim) == "Cancel"
+  }
+  if $is_cancelled { cancel-ground $item }
+}
+
+# The row of `orca bot item list` of the `Factory health` item that Home owns, or null. An
+# item of that title that another chat owns does not count.
+def home-health-row [context: record, bot: string]: nothing -> any {
+  let home = list-home-chat $context.orca $bot
+  if $home == null { return null }
+  list-open-rows $context.orca $bot | where {|row| $row.title == $HEALTH_TITLE and $row.chat_id == $home } | get -o 0
+}
+
+def cancel-ground [item: int]: nothing -> string {
+  $"My owner answered Cancel on the ($HEALTH_TITLE) ask about item ($item)."
 }
 
 # Cancels a job's item. Work that Orca lists as open stops it, unless that is only an open
@@ -1436,6 +1469,28 @@ def undelivered-words [state: record]: nothing -> list<string> {
 def finish-item [context: record, item: int, note: string] {
   let done = change-orca $context [bot item done $"($item)" "--note" $note "--json"]
   if not $done.ok { stop 6 {refused: $done.error.code} (orca-words $done) }
+}
+
+# Ends an abandoned job on its ground: its workers, its reminders and its reviewer's branch.
+# Its worktrees, its branch and its pull request stay; uncommitted work in a worktree is
+# named on the item, which is then cancelled unless it is closed already. Returns the notes.
+def abandon-job [context: record, job: record, ground: string]: nothing -> list<string> {
+  let item = $job.item
+  let unended = (end-workers $context $job) ++ (clear-reminders $context $job)
+  let has_reviewer = $job.dispatches | any {|dispatch| $dispatch.role == "review" and $dispatch.created == "yes" }
+  let kept_branch = if $has_reviewer { delete-review-branch $context $job }
+  let worktrees = read-worktrees $job
+  let uncommitted = $worktrees.uncommitted
+  if not $job.closed and ($uncommitted | is-not-empty) {
+    let text_file = $"($context.state)/bodies/($item)-uncommitted.md"
+    save-text $context $text_file ($uncommitted | each { $"($in)\n" } | str join)
+    change-item $context [comment $"($item)" "--text-file" $text_file] | ignore
+  }
+  if not $job.closed { cancel-item $context $item $ground }
+  let kept_pr = if $job.pr != null {
+    $"The pull request ($job.pr.url) and its branch ($job.pr.branch) were left as they are."
+  }
+  $unended ++ $uncommitted ++ $worktrees.kept ++ ([$kept_branch $kept_pr] | compact)
 }
 
 # Ends a job: its workers, its reminders, its reviewer's branch, its worktrees unless it was
@@ -1487,21 +1542,7 @@ def "main close" [
       if $ground == null {
         stop 6 {refused: "nothing says the job is abandoned"} "Nothing says the job is abandoned."
       }
-      let unended = (end-workers $context $job) ++ (clear-reminders $context $job)
-      let has_reviewer = $job.dispatches | any {|dispatch| $dispatch.role == "review" and $dispatch.created == "yes" }
-      let kept_branch = if $has_reviewer { delete-review-branch $context $job }
-      let worktrees = read-worktrees $job
-      let uncommitted = $worktrees.uncommitted
-      if not $job.closed and ($uncommitted | is-not-empty) {
-        let text_file = $"($context.state)/bodies/($item)-uncommitted.md"
-        save-text $context $text_file ($uncommitted | each { $"($in)\n" } | str join)
-        change-item $context [comment $"($item)" "--text-file" $text_file] | ignore
-      }
-      if not $job.closed { cancel-item $context $item $ground }
-      let kept_pr = if $job.pr != null {
-        $"The pull request ($job.pr.url) and its branch ($job.pr.branch) were left as they are."
-      }
-      $unended ++ $uncommitted ++ $worktrees.kept ++ ([$kept_branch $kept_pr] | compact)
+      abandon-job $context $job $ground
     }
     record-fact $context $item closed {how: $ways.0}
     show $context {closed: true, notes: ($notes ++ (undelivered-words $job))}
@@ -1515,26 +1556,38 @@ def --wrapped "main issues" [...arguments: string] { refuse-unbuilt "factory.nu 
 # unrecorded, dispatch}. A job's chat is found from its item, never from a chat's title. A
 # pull request that GitHub cannot show counts as one that is still open.
 def stalled-lines [context: record, usage: any]: nothing -> list<any> {
+  let facts = stall-facts $context $usage
+  mut lines = []
+  for number in (list-open-items $context.orca $facts.bot) {
+    $lines = $lines ++ (item-lines $context $facts $number)
+  }
+  $lines
+}
+
+# What `stalled-reason` needs besides the item, read once a pass: {bot, chats, home, work,
+# weekly_hold, now}.
+def stall-facts [context: record, usage: any]: nothing -> record {
   let policy = load-policy $context.policy
   let bot = $policy.factory.bot
   let now = date now
   let weekly_hold = (usage-gate (read-usage $usage $now) $policy $now).weekly_hold
-  let chats = list-chats $context.orca $bot
-  let work = list-work $context.orca $bot
-  mut lines = []
-  for number in (list-open-items $context.orca $bot) {
-    let job = job-record (read-item $context.orca $number)
-    let state = $job.state
-    if not (is-job-item $state) { continue }
-    let pr_state = if $state.pr != null { try { read-pr-state $context $state.pr.url } catch { null } }
-    let facts = {chats: $chats, work: $work, pr_state: $pr_state, weekly_hold: $weekly_hold, now: $now}
-    let reason = stalled-reason $job $facts
-    if $reason != null { $lines = $lines | append ({item: $number, title: $state.title} | merge $reason) }
-    for dispatch in (unrecorded-links $job) {
-      $lines = $lines | append {item: $number, title: $state.title, reason: unrecorded, dispatch: $dispatch}
-    }
+  let chats = orca-json $context.orca [bot chats "--bot" $bot]
+  {
+    bot: $bot, chats: (chat-ids $chats), home: (home-chat-id $chats), work: (list-work $context.orca $bot)
+    weekly_hold: $weekly_hold, now: $now
   }
-  $lines
+}
+
+# The lines of `stalled` for one item: none for an item that holds no open job.
+def item-lines [context: record, facts: record, number: int]: nothing -> list<any> {
+  let job = job-record (read-item $context.orca $number)
+  let state = $job.state
+  if not (is-job-item $state) { return [] }
+  let pr_state = if $state.pr != null { try { read-pr-state $context $state.pr.url } catch { null } }
+  let reason = stalled-reason $job ($facts | insert pr_state $pr_state)
+  let line = {item: $number, title: $state.title}
+  let reasons = if $reason != null { [($line | merge $reason)] } else { [] }
+  $reasons ++ (unrecorded-links $job | each {|dispatch| $line | merge {reason: unrecorded, dispatch: $dispatch} })
 }
 
 # The files under `<state>/health/` that name a job item, each {file, code, item}.
@@ -1624,13 +1677,114 @@ def sweep-action [context: record, bot: string, action: record]: nothing -> reco
   }
 }
 
-# The stalled pass: `--check` exits 0 when `--apply` would act on a line, or when anything
-# it runs fails, and 1 only when it ran cleanly and found nothing. `--apply` records each
-# unrecorded link, writes a health file for a job whose chat is gone or did not answer two
-# nudges, mails every other quiet job's chat, and removes the health file of an item it no
-# longer lists so. It prints a line for each item as it is done, the listed ones it left
-# alone too, and goes on to the next item when one fails; then it exits 1. It raises no ask
-# and sets no item's status.
+# The time as the factory's files hold it.
+def time-text [time: datetime]: nothing -> string { $time | format date "%Y-%m-%dT%H:%M:%S%:z" }
+
+# Every file under `<state>/health/` that parses, each {file, key, health}: its path, its name
+# without `.json`, and what it holds.
+def read-health [context: record]: nothing -> list<any> {
+  glob $"($context.state)/health/*.json" | each {|file|
+    let health = try { open --raw $file | from json } catch { null }
+    if $health != null {
+      {file: ($file | slashed), key: ($file | path basename | str replace --regex '\.json$' ''), health: $health}
+    }
+  } | compact
+}
+
+def save-health [context: record, file: string, health: record] {
+  save-text $context $file ($health | to json)
+}
+
+def remove-file [context: record, file: string] {
+  if not $context.dry_run and ($file | path exists) { rm $file }
+}
+
+# What the sweep records of its runs: `at`, the newest run, and `health_at`, the newest
+# run of the daily doctor. A file that is not there or does not parse records nothing.
+def sweep-record [context: record]: nothing -> record {
+  try { open --raw $"($context.state)/sweep.json" | from json } catch { {} }
+}
+
+# Whether the time a field of `sweep.json` records is missing or at least a day old.
+def is-a-day-since [context: record, field: string, now: datetime]: nothing -> bool {
+  let at = try { sweep-record $context | get $field | into datetime } catch { null }
+  $at == null or ($now - $at) >= $DOCTOR_GAP
+}
+
+def is-health-due [context: record, now: datetime]: nothing -> bool { is-a-day-since $context health_at $now }
+
+# Whether the chat that runs the script is the bot's Home chat.
+def is-home [context: record, bot: string]: nothing -> bool {
+  ($context.chat | is-not-empty) and (list-home-chat $context.orca $bot) == $context.chat
+}
+
+# Whether a health file waits while Home's `Factory health` item has no open ask.
+def is-health-waiting [context: record, bot: string]: nothing -> bool {
+  let is_asked = {|| (home-health-row $context $bot).question? != null }
+  (read-health $context | is-not-empty) and not (do $is_asked)
+}
+
+# Runs the daily doctor and keeps `<state>/health/doctor.json` in step with it. The file is
+# written when the doctor fails or `first` (a line to put before the doctor's) is given,
+# with the `at` of a file not yet asked; removed when the doctor passes and the file was not
+# yet asked; left as it is once asked. `facts` is {usage, first, now}. Returns the line
+# `sweep` prints.
+def check-health [context: record, facts: record]: nothing -> record {
+  let usage = if $facts.usage != null { ["--usage" $facts.usage] } else { [] }
+  let run = run-ext $nu.current-exe [
+    "--no-config-file" $DOCTOR "--quiet" "--orca" $context.orca "--gh" $context.gh "--policy" $context.policy
+    "--state" $context.state ...$usage
+  ]
+  let recorded = sweep-record $context | upsert health_at (time-text $facts.now)
+  let marked = if $facts.first != null { $recorded | upsert stalled_at (time-text $facts.now) } else { $recorded }
+  save-text $context $"($context.state)/sweep.json" ($marked | to json)
+  let file = $"($context.state)/health/doctor.json"
+  let held = try { open --raw $file | from json } catch { null }
+  let passed = $run.exit_code == 0
+  if $held.asked? == true { return {done: doctor, passed: $passed, file: kept} }
+  if $passed and $facts.first == null {
+    if $held == null { return {done: doctor, passed: true} }
+    remove-file $context $file
+    return {done: doctor, passed: true, file: removed}
+  }
+  let printed = $run.stdout | lines | where {|line| $line != "" }
+  let words = if $passed { [] } else if ($printed | is-not-empty) { $printed } else {
+    [$"doctor.nu exited ($run.exit_code): ($run.stderr | one-line)"]
+  }
+  let health = {code: health, lines: ([$facts.first] ++ $words | compact), at: ($held.at? | default (time-text $facts.now)), asked: false}
+  save-text $context $file ($health | to json)
+  {done: doctor, passed: $passed, file: written}
+}
+
+# Tells Home, once in a run, that a health file waits while the `Factory health` item has
+# no open ask. Run from Home it sends nothing and runs plain `health` itself. Returns the
+# line `sweep` prints, or null when there is nothing to tell. `facts` is {bot, usage}.
+def tell-home [context: record, facts: record]: nothing -> any {
+  if not (is-health-waiting $context $facts.bot) { return null }
+  if (is-home $context $facts.bot) {
+    let item = health-item $context ($facts | insert rows (list-open-rows $context.orca $facts.bot))
+    return ({done: health} | merge (health-pass $context ($facts | insert item $item)))
+  }
+  let pending = read-health $context | length
+  let body_file = $"($context.state)/handoffs/health-(date now | format date '%Y%m%d-%H%M%S').md"
+  save-text $context $body_file (health-mail $pending)
+  let mail = change-orca $context [
+    orchestration send "--to" $"bot:($facts.bot)" "--type" handoff "--subject" $HEALTH_TITLE "--body-file" $body_file "--json"
+  ]
+  if $mail.ok { {done: told, pending: $pending} } else { {done: failed, part: mail, error: (orca-words $mail | one-line)} }
+}
+
+# The sweep. `--check` exits 0 when `--apply` would act on a stalled line, when a health
+# file waits while the `Factory health` item has no open ask, when the daily doctor is due,
+# or when anything it runs fails; it exits 1 only when it ran cleanly and found nothing.
+#
+# `--apply` records each unrecorded link, writes a health file for a job whose chat is gone
+# or did not answer two nudges, mails every other quiet job's chat, and removes the health
+# file of an item it no longer lists so. It prints a line for each item as it is done, the
+# listed ones it left alone too, and goes on to the next item when one fails. A failure of
+# `stalled` itself skips that pass and runs the doctor at once. The doctor runs once a day,
+# and a waiting health file is told to Home. It exits 1 when a line failed. It raises no ask
+# on a job item and sets no job item's status.
 def "main sweep" [
   --apply
   --check
@@ -1641,9 +1795,11 @@ def "main sweep" [
   let context = open-context {orca: $orca, gh: $gh, state: $state, policy: $policy, dry_run: $dry_run}
   if $check {
     let found = try {
+      let bot = (load-policy $context.policy).factory.bot
       let filed = health-files $context | select item code
       let actions = sweep-actions (stalled-lines $context $usage) {filed: $filed, now: (date now)}
-      $actions | any {|action| $action.do != "none" }
+      let is_acting = $actions | any {|action| $action.do != "none" }
+      $is_acting or (is-health-waiting $context $bot) or (is-health-due $context (date now))
     } catch {|problem|
       print --stderr ($problem.msg | one-line)
       true
@@ -1652,25 +1808,246 @@ def "main sweep" [
   }
   run-command {||
     let bot = (load-policy $context.policy).factory.bot
-    let lines = stalled-lines $context $usage
-    let files = health-files $context
+    let now = date now
     let shown = {|line| print ($line | merge (if $dry_run { {dry_run: true} } else { {} }) | to json --raw) }
+    let listed = try { {lines: (stalled-lines $context $usage), error: null} } catch {|problem|
+      {lines: [], error: ($problem.msg | one-line)}
+    }
     mut failed = 0
-    for action in (sweep-actions $lines {filed: ($files | select item code), now: (date now)}) {
-      let line = try { sweep-action $context $bot $action } catch {|problem|
-        {item: $action.item, done: failed, error: ($problem.msg | one-line)}
+    mut printed = 0
+    if $listed.error != null {
+      do $shown {done: skipped, part: stalled, error: $listed.error}
+      $printed = $printed + 1
+    } else {
+      let files = health-files $context
+      for action in (sweep-actions $listed.lines {filed: ($files | select item code), now: $now}) {
+        let line = try { sweep-action $context $bot $action } catch {|problem|
+          {item: $action.item, done: failed, error: ($problem.msg | one-line)}
+        }
+        if $line.done == "failed" or $line.recorded? == false { $failed = $failed + 1 }
+        do $shown $line
+        $printed = $printed + 1
       }
-      if $line.done == "failed" or $line.recorded? == false { $failed = $failed + 1 }
+      let kept = health-items $listed.lines
+      for file in ($files | where {|file| $file.item not-in $kept }) {
+        if not $dry_run { rm $file.file }
+        do $shown {item: $file.item, done: unfiled, code: $file.code}
+        $printed = $printed + 1
+      }
+    }
+    save-text $context $"($context.state)/sweep.json" (sweep-record $context | upsert at (time-text $now) | to json)
+
+    # A failing `stalled` runs the doctor at once, but at most once a day, so its ask comes
+    # back no more often than the daily one.
+    let first = if $listed.error != null { $"factory.nu stalled failed: ($listed.error)" }
+    let is_forced = $first != null and (is-a-day-since $context stalled_at $now)
+    let later = [
+      {part: doctor, due: ($is_forced or (is-health-due $context $now))}
+      {part: mail, due: true}
+    ]
+    for step in ($later | where due) {
+      let line = try {
+        if $step.part == "doctor" { check-health $context {usage: $usage, first: $first, now: $now} } else {
+          tell-home $context {bot: $bot, usage: $usage}
+        }
+      } catch {|problem| {done: failed, part: $step.part, error: ($problem.msg | one-line)} }
+      if $line == null { continue }
+      if $line.done == "failed" { $failed = $failed + 1 }
       do $shown $line
+      $printed = $printed + 1
     }
-    let kept = health-items $lines
-    for file in ($files | where {|file| $file.item not-in $kept }) {
-      if not $dry_run { rm $file.file }
-      do $shown {item: $file.item, done: unfiled, code: $file.code}
-    }
-    if ($lines | is-empty) and ($files | is-empty) { do $shown {done: nothing} }
+    if $printed == 0 { do $shown {done: nothing} }
     if $failed > 0 { exit 1 }
   }
 }
 
-def --wrapped "main health" [...arguments: string] { refuse-unbuilt "factory.nu health" }
+# The standing items, `Factory health` and `Factory digest`, that this chat (Home) owns no
+# open item for, made here as Planned, so this chat owns them: an item of that title that
+# another chat owns does not count. Returns each as {title, number}; the number is null when
+# Orca's answer does not give it.
+def make-standing [context: record, rows: list<any>]: nothing -> list<any> {
+  mut made = []
+  for title in $STANDING_TITLES {
+    if ($rows | any {|row| $row.title == $title and $row.chat_id == $context.chat }) { continue }
+    let result = change-item $context [add "--title" $title "--status" planned]
+    $made = $made | append {title: $title, number: ($result | get -o item.number)}
+  }
+  $made
+}
+
+# The number of this chat's `Factory health` item. When it has none open, the standing
+# items it lacks are made first, as `--setup` makes them, and every health file is set not
+# asked, since an ask raised on a closed item went with it. `facts` is {bot, rows}: the
+# bot's open items.
+def health-item [context: record, facts: record]: nothing -> int {
+  let own = $facts.rows | where {|row| $row.title == $HEALTH_TITLE and $row.chat_id == $context.chat } | get -o 0
+  if $own != null { return $own.number }
+  let made = make-standing $context $facts.rows | where title == $HEALTH_TITLE | get -o 0.number
+  for entry in (read-health $context) { save-health $context $entry.file ($entry.health | upsert asked false) }
+  if $context.dry_run { error make {msg: $"A dry run makes no ($HEALTH_TITLE) item, so health stops here."} }
+  let number = $made | default (
+    list-open-rows $context.orca $facts.bot | where {|row| $row.title == $HEALTH_TITLE and $row.chat_id == $context.chat }
+    | get -o 0.number
+  )
+  if $number == null { error make {msg: $"Orca made no ($HEALTH_TITLE) item."} }
+  $number
+}
+
+# Plain `health`: with no open ask on the `Factory health` item it settles each file whose
+# ask is gone, then raises the ask of the oldest file not yet asked. `facts` is {bot, usage,
+# item}.
+def health-pass [context: record, facts: record]: nothing -> record {
+  let state = parse-state (read-item $context.orca $facts.item)
+  if $state.question != null { return {raised: false, reason: "ask open"} }
+  for entry in (read-health $context | where {|entry| $entry.health.asked? == true }) {
+    let ask = health-ask $state $entry.key
+    if $ask == null or $ask.answer == null or $ask.settled {
+      save-health $context $entry.file ($entry.health | upsert asked false)
+    } else {
+      carry-out $context $facts $ask | ignore
+      record-fact $context $facts.item settled {key: $entry.key}
+    }
+  }
+  raise-health $context $facts.item
+}
+
+# Raises the ask of the oldest health file not yet asked, on the `Factory health` item. A
+# file with a code that no ask has is set aside on the way. When the `FACTORY ask` comment
+# that names the ask fails, the ask is ended by a status move, so no ask stays open that
+# names no file.
+def raise-health [context: record, item: int]: nothing -> record {
+  let pending = read-health $context | where {|entry| $entry.health.asked? != true }
+    | insert written {|entry| try { $entry.health.at | into datetime } catch { date now } } | sort-by written
+  for entry in $pending {
+    let health = $entry.health
+    if ($health.code? | default "") not-in $HEALTH_CODES {
+      set-aside $context $item $entry
+      continue
+    }
+    let about = $health.item?
+    let form = health-ask-form $health.code $about
+    let body_file = $"($context.state)/bodies/health-($entry.key).md"
+    save-text $context $body_file (health-body $health)
+    change-item $context [comment $"($item)" "--text-file" $body_file] | ignore
+    let options = $form.options | each {|option| ["--option" $option] } | flatten
+    change-item $context [set $"($item)" "--status" needs-you "--ask" $form.question ...$options "--recommended" "1"] | ignore
+    let unrecorded = try { record-fact $context $item ask {code: $health.code, key: $entry.key, item: $about}; null } catch {|problem|
+      $problem.msg
+    }
+    if $unrecorded != null {
+      change-item $context [set $"($item)" "--status" in-progress] | ignore
+      error make {msg: $"The ask on item ($item) was ended, since the comment that names it failed: ($unrecorded | one-line)"}
+    }
+    save-health $context $entry.file ($health | upsert asked true)
+    return {raised: true, code: $health.code, item: $about}
+  }
+  {raised: false, reason: "nothing pending"}
+}
+
+# Moves a health file whose code no ask has to `<state>/health/aside/`, out of the queue,
+# and says so on the `Factory health` item, once, since the file is no longer there.
+def set-aside [context: record, item: int, entry: record] {
+  let aside = $"($context.state)/health/aside/($entry.key).json"
+  if not $context.dry_run {
+    mkdir ($aside | path dirname)
+    mv --force $entry.file $aside
+  }
+  let words = $"The health file ($entry.key).json has no code that an ask is raised for. It was moved to ($aside)."
+  change-item $context [comment $"($item)" "--text" $words] | ignore
+}
+
+# Whether `stalled` lists a job item for a health file: as `orphaned`, or nudged twice.
+def is-health-listed [context: record, usage: any, item: int]: nothing -> bool {
+  health-items (item-lines $context (stall-facts $context $usage) $item) | is-not-empty
+}
+
+# Takes a job item over and closes it as abandoned, as `close --abandoned` does, on the
+# owner's `Cancel`. Returns the notes.
+def cancel-job [context: record, bot: string, item: int]: nothing -> list<string> {
+  let job = parse-state (read-item $context.orca $item)
+  if $job.chat_id != $context.chat {
+    change-item $context [reassign $"($item)" "--to" $"bot:($bot)" "--chat" $context.chat] | ignore
+  }
+  let notes = abandon-job $context $job (cancel-ground $item)
+  record-fact $context $item closed {how: abandoned}
+  $notes
+}
+
+# Does what the owner's answer to a health ask asks for, short of raising the next ask, and
+# returns {done, notes}: `done` is `acknowledged`, `moved-on`, `parked`, `cancelled` or
+# `asked-again`. The file is set not asked before a job is parked or cancelled, so a run that
+# fails there leaves the ask to be raised again. `facts` is {bot, usage, item}.
+def carry-out [context: record, facts: record, ask: record]: nothing -> record {
+  let file = $"($context.state)/health/($ask.key).json"
+  let held = try { open --raw $file | from json } catch { null }
+  let is_label = $ask.code != "health" and ($ask.answer.text | str trim) in [Cancel "I will look"]
+  let listed = $is_label and $held != null and $ask.about != null and (is-health-listed $context $facts.usage $ask.about)
+  match (health-step $ask {filed: ($held != null), listed: $listed}) {
+    "again" => {
+      if $held != null { save-health $context $file ($held | upsert asked false) }
+      {done: asked-again, notes: []}
+    }
+    "done" => {
+      remove-file $context $file
+      {done: acknowledged, notes: []}
+    }
+    "moved-on" => {
+      remove-file $context $file
+      change-item $context [comment $"($facts.item)" "--text" $"Item ($ask.about) moved on by itself; nothing was done."] | ignore
+      {done: moved-on, notes: []}
+    }
+    "park" => {
+      save-health $context $file ($held | upsert asked false)
+      change-item $context [comment $"($ask.about)" "--text" "SWEEP parked"] | ignore
+      remove-file $context $file
+      {done: parked, notes: []}
+    }
+    _ => {
+      save-health $context $file ($held | upsert asked false)
+      let notes = cancel-job $context $facts.bot $ask.about
+      remove-file $context $file
+      {done: cancelled, notes: $notes}
+    }
+  }
+}
+
+# `health --answered`: carries out the owner's answer to the newest health ask, settles it
+# with `FACTORY settled`, then runs plain `health`. An answer that is gone, or that is
+# settled already, does nothing.
+def health-answered [context: record, facts: record]: nothing -> record {
+  let state = parse-state (read-item $context.orca $facts.item)
+  let ask = health-ask $state null
+  if $ask == null or $ask.answer == null or $ask.settled { return {handled: false} }
+  let done = carry-out $context $facts $ask
+  record-fact $context $facts.item settled {key: $ask.key}
+  {
+    handled: true, code: $ask.code, item: $ask.about, answer: ($ask.answer.text | str trim)
+    done: $done.done, notes: $done.notes, next: (health-pass $context $facts)
+  }
+}
+
+# Home's health: `--setup` makes the standing items; plain `health` raises the factory's
+# own asks on the `Factory health` item, one at a time; `--answered` carries out the
+# owner's answer to one.
+def "main health" [
+  --setup
+  --answered
+  --usage: path
+  --orca: path = "orca", --gh: path = "gh", --state: path, --policy: path, --dry-run
+] {
+  if $setup and $answered { misuse "Give at most one of --setup and --answered." }
+  run-command {||
+    let context = open-context {orca: $orca, gh: $gh, state: $state, policy: $policy, dry_run: $dry_run}
+    let bot = (load-policy $context.policy).factory.bot
+    if not (is-home $context $bot) {
+      stop 6 {refused: "not the Home chat"} "health runs in the Home chat only."
+    }
+    let rows = list-open-rows $context.orca $bot
+    if $setup {
+      show $context {made: (make-standing $context $rows | each {|entry| $entry.title })}
+      return
+    }
+    let facts = {bot: $bot, usage: $usage, item: (health-item $context {bot: $bot, rows: $rows})}
+    show $context (if $answered { health-answered $context $facts } else { health-pass $context $facts })
+  }
+}

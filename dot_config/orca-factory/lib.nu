@@ -757,7 +757,7 @@ def read-events [events: list<any>]: nothing -> record {
       if not $is_from_owning_chat { continue }
       $asks = ($asks | append {
         ...$place id: $event.id question: $event.text prompt: $event.prompt
-        code: null cap: null sha: null line: null answer: null
+        code: null cap: null sha: null line: null key: null about: null answer: null
       })
       continue
     }
@@ -790,6 +790,7 @@ def read-events [events: list<any>]: nothing -> record {
     if $marker.kind == "ask" and $newest_ask != null and $newest_ask.code == null and $newest_ask.answer == null {
       let named = $newest_ask | merge {
         code: $fields.code? cap: $fields.cap? sha: $fields.sha? line: $fields.line?
+        key: $fields.key? about: $fields.item?
       }
       $asks = ($asks | drop 1 | append $named)
     }
@@ -1014,6 +1015,7 @@ export def parse-state [item: record]: nothing -> record {
     escalations: $escalations
     asks: $asks
     refusals: $read.refusals
+    settled: (comments-of $comments settled)
     sweeps: $read.sweeps
     newest: $newest
     review_brief: $review_brief
@@ -1498,9 +1500,15 @@ export def next-action [
   }
 }
 
-# The titles of items that are never job items: the standing items, and those Home makes
-# for a job that did not start.
+# The titles of the two items Home keeps open for good, and of those it makes for a job
+# that did not start. None of them is a job item.
+export const STANDING_TITLES = ["Factory health" "Factory digest"]
+export const HEALTH_TITLE = "Factory health"
+export const FAILED_START_TITLE = "Job did not start"
 export const NOT_JOB_TITLES = ["Factory health" "Factory digest" "Job did not start"]
+
+# The codes of the files under `<state>/health/`, which are those of the asks `health` raises.
+export const HEALTH_CODES = [orphaned unanswered health]
 
 # How long a job item may stay quiet before the sweep lists it, by reason. `ended_link` is
 # for a job whose newest worker's link reads `stopped` or `failed`, and `wait_deadline` how
@@ -1529,10 +1537,11 @@ export def is-job-item [state: record]: nothing -> bool {
 }
 
 # Why the sweep lists an open job item, as {reason, nudged, sent, parked, nudged_at}, or
-# null when it lists none. `job` is what `job-record` returns. `facts` is {chats, work,
-# pr_state, weekly_hold, now}: the ids of the bot's chats that are not closed, the rows of
-# `list-work`, the `state` of the recorded pull request or null, and whether the weekly hold
-# is on.
+# null when it lists none. `job` is what `job-record` returns. `facts` is {chats, home,
+# work, pr_state, weekly_hold, now}: the ids of the bot's chats that are not closed, the id
+# of the Home chat or null, the rows of `list-work`, the `state` of the recorded pull
+# request or null, and whether the weekly hold is on. A job item that Home owns is
+# `orphaned`: Home runs no job, and holds one only after taking it over to cancel it.
 #
 # `nudged` counts the `SWEEP nudge` and `SWEEP refused` comments since the item's newest
 # `FACTORY` comment, `sent` the nudges among them, and `nudged_at` is the time of the newest
@@ -1543,7 +1552,8 @@ export def stalled-reason [job: record, facts: record]: nothing -> any {
   let quiet = $facts.now - (quiet-since $job.item | default $facts.now)
   let open_ask = $state.asks | where {|ask| $ask.id == $state.question } | get -o 0
   let has_worker = $state.dispatches | is-not-empty
-  let reason = if $state.chat_id not-in $facts.chats {
+  let is_home_owned = $facts.home? != null and $state.chat_id == $facts.home
+  let reason = if $state.chat_id not-in $facts.chats or $is_home_owned {
     "orphaned"
   } else if $facts.pr_state in [MERGED CLOSED] and $open_ask.code? != "script-error" {
     "landed"
@@ -1641,6 +1651,105 @@ export def health-items [lines: list<any>]: nothing -> list<int> {
 export def nudge-body [item: int, ask_stalled: bool]: nothing -> string {
   let next = if $ask_stalled { "ask-stalled" } else { "next" }
   $"FACTORY-NUDGE v1 item ($item): not a new job. The sweep found this job quiet.\nDo: ($next)\n"
+}
+
+# The body of the mail that tells Home a health file waits for its ask.
+export def health-mail [pending: int]: nothing -> string {
+  $"FACTORY-HEALTH v1: not a job. Something waits for my owner.\nPending: ($pending)\n"
+}
+
+# The question and options of an ask that `health` raises on the `Factory health` item.
+# `item` is the job item the ask is about, or null.
+export def health-ask-form [code: string, item: any]: nothing -> record {
+  match $code {
+    "orphaned" => {question: $"Item ($item) lost its chat. Cancel it, or will you look?", options: [Cancel "I will look"]}
+    "unanswered" => {
+      question: $"Item ($item) is stalled and its chat did not answer two nudges. Cancel it, or will you look?"
+      options: [Cancel "I will look"]
+    }
+    "health" => {question: "Factory health check failed. Acknowledge?", options: [Acknowledged]}
+    _ => { error make {msg: $"There is no health ask code ($code)."} }
+  }
+}
+
+# What the owner reads above a health ask: the failing check's lines, or the job item and
+# why it is listed.
+export def health-body [health: record]: nothing -> string {
+  if $health.code == "health" {
+    let lines = $health.lines? | default [] | str join "\n"
+    return $"($lines)\n\nThis is raised again tomorrow while the check still fails.\n"
+  }
+  let reason = if $health.code == "orphaned" { "its chat is gone" } else {
+    "it is stalled, and its chat did not answer two nudges"
+  }
+  $"Item ($health.item): ($health.title)\nReason: ($reason).\n"
+}
+
+# The newest ask that `health` raised on the `Factory health` item for a file, by the file's
+# key, or for any file when `key` is null. Returns {code, key, about, answer, settled}, or
+# null when there is none: `about` is the job item or null, and `settled` says whether a
+# `FACTORY settled` comment with that key follows the answer.
+export def health-ask [state: record, key: any]: nothing -> any {
+  let raised = $state.asks | where {|ask| $ask.key != null and ($key == null or $ask.key == $key) } | last
+  if $raised == null { return null }
+  let is_settled = $raised.answer != null and ($state.settled | any {|entry|
+    $entry.key? == $raised.key and $entry.order > $raised.answer.order
+  })
+  let about = if ($raised.about | default none) =~ '^\d+$' { $raised.about | into int }
+  {code: $raised.code, key: $raised.key, about: $about, answer: $raised.answer, settled: $is_settled}
+}
+
+# What an answer to a health ask asks for: `done` (`Acknowledged`), `moved-on` (a label of an
+# item's ask whose file is gone or whose item `stalled` no longer lists for it), `park`
+# (`I will look`), `cancel` (`Cancel`), or `again` for any other words. `facts` is {filed,
+# listed}; `listed` is read only for a label of an item's ask.
+export def health-step [ask: record, facts: record]: nothing -> string {
+  let answer = $ask.answer.text | str trim
+  if $answer not-in (health-ask-form $ask.code $ask.about).options { return "again" }
+  if $ask.code == "health" { return "done" }
+  if not ($facts.filed and $facts.listed) { return "moved-on" }
+  if $answer == "Cancel" { "cancel" } else { "park" }
+}
+
+# How long a health file may wait for its ask, how long one that says it was asked may go
+# without an open ask before that is a failure, and how long Home may leave the answer on a
+# `Job did not start` item.
+const STANDING_CLOCKS = {unasked: 3day, unsettled: 24hr, failed_start: 24hr}
+
+# Doctor check 24, as findings {level, text}. `facts` is {home, rows, files, failed_starts,
+# now}: the id of the Home chat or null, the bot's open items as `item-rows` gives them, the
+# files under `<state>/health/` as {name, health} (`health` null when the file does not
+# parse), and each open `Job did not start` item whose ask has an answer, as {number,
+# answered_at}.
+export def standing-findings [facts: record]: nothing -> list<any> {
+  let owned = $facts.rows | where {|row| $facts.home != null and $row.chat_id == $facts.home }
+  let missing = $STANDING_TITLES | each {|title|
+    let other = $facts.rows | where title == $title | get -o 0
+    if ($owned | any {|row| $row.title == $title }) {
+      null
+    } else if $other == null {
+      {level: fail, text: $"no ($title) item: type 'Make your standing items.' in Home"}
+    } else {
+      {level: fail, text: $"the ($title) item ($other.number) belongs to another chat than Home"}
+    }
+  } | compact
+  let is_ask_open = $owned | any {|row| $row.title == $HEALTH_TITLE and $row.question != null }
+  let files = $facts.files | each {|file|
+    let at = try { $file.health.at | into datetime } catch { null }
+    let age = if $at != null { $facts.now - $at }
+    if $file.health == null or $at == null {
+      {level: warn, text: $"the health file ($file.name) does not parse"}
+    } else if $file.health.asked? != true and $age > $STANDING_CLOCKS.unasked {
+      {level: fail, text: $"the health file ($file.name) has waited over 3 days for its ask: Home did not act on the sweep's mail, or the ask was lost"}
+    } else if $file.health.asked? == true and not $is_ask_open {
+      let level = if $age < $STANDING_CLOCKS.unsettled { "warn" } else { "fail" }
+      {level: $level, text: $"the health file ($file.name) says it was asked, but the ($HEALTH_TITLE) item has no open ask: its ask ended unanswered or its answer was not carried out"}
+    }
+  } | compact
+  let starts = $facts.failed_starts | where {|start| ($facts.now - $start.answered_at) > $STANDING_CLOCKS.failed_start } | each {|start|
+    {level: fail, text: $"item ($start.number), ($FAILED_START_TITLE), has had my owner's answer for over 24 hours: Home did not act on it"}
+  }
+  $missing ++ $files ++ $starts
 }
 
 # The question of a merge ask, which names the head that the owner agrees to.
@@ -2726,16 +2835,29 @@ def event-record [event: any, bot_id: string]: nothing -> record {
 
 # The numbers of a bot's open items, 100 a page.
 export def list-open-items [orca: string, bot: string]: nothing -> list<int> {
-  mut numbers = []
+  list-open-rows $orca $bot | each {|row| $row.number }
+}
+
+# A bot's open items as `item-rows` gives them, 100 a page.
+export def list-open-rows [orca: string, bot: string]: nothing -> list<any> {
+  mut rows = []
   mut place = []
   loop {
     let page = orca-json $orca [bot item list "--bot" $bot "--limit" "100" ...$place]
-    $numbers = $numbers ++ (item-numbers $page)
+    $rows = $rows ++ (item-rows $page)
     let cursor = $page | get -o nextCursor
     if $cursor == null { break }
     $place = ["--cursor" $cursor]
   }
-  $numbers | uniq
+  $rows | uniq-by number
+}
+
+# The rows of a page of `orca bot item list`, each {number, title, chat_id, question}:
+# `question` is the event id of the item's open ask, or null.
+export def item-rows [result: any]: nothing -> list<any> {
+  $result | require-fields "item list" [items] | get items | require-each-fields "a listed item" [number] | each {|item|
+    {number: $item.number, title: $item.title?, chat_id: $item.chat?.id?, question: $item.question?.eventId?}
+  }
 }
 
 # The jobs of a bot that are not over, as the states of their items. With `--closed-since`,
@@ -2801,6 +2923,16 @@ export def list-linking-items [orca: string, bot: string, url: string]: nothing 
 # The ids of a bot's chats that can take mail.
 export def list-chats [orca: string, bot: string]: nothing -> list<string> {
   chat-ids (orca-json $orca [bot chats "--bot" $bot])
+}
+
+# The id of a bot's Home chat, or null when Orca lists none.
+export def list-home-chat [orca: string, bot: string]: nothing -> any {
+  home-chat-id (orca-json $orca [bot chats "--bot" $bot])
+}
+
+export def home-chat-id [result: any]: nothing -> any {
+  $result | require-fields "chat list" [chats] | get chats | require-each-fields "a chat" [id closed]
+  | where {|chat| $chat.home? == true and not $chat.closed } | get -o 0.id
 }
 
 export def chat-ids [result: any]: nothing -> list<string> {
