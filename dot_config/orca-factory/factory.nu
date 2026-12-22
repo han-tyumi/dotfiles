@@ -1298,8 +1298,7 @@ def "main land" [
     } else if $pr == null {
       {decision: refuse, reason: "no pull request is recorded"}
     } else {
-      let verified = $rows.landing == "auto" and (run-ext chezmoi [verify $context.policy]).exit_code == 0
-      land-decision $job $pr {policy: $rows, verified: $verified}
+      land-decision $job $pr {policy: $rows}
     }
     match $landing.decision {
       "refuse" => { stop 6 {refused: $landing.reason} $landing.reason }

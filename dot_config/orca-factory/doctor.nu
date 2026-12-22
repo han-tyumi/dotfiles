@@ -1,0 +1,335 @@
+#!/usr/bin/env nu
+
+# Checks, read-only, that the factory can run on this machine. Each check runs on its own:
+# one that fails or cannot run prints its line, and the rest still run. With `--repo` it
+# prints instead what a repo lacks before it joins.
+#
+# Exit codes:
+#   0   no failure line (warnings may stand)
+#   1   a failure line was printed, or a read of `--repo` failed
+
+use lib.nu *
+
+# The policy file beside the script, read when `--policy` is not given.
+const OWN_POLICY = path self policy.toml
+
+# The folder the factory's scripts are in.
+const CFG = path self .
+
+const SOUL_LIMIT = 2500
+
+def slashed []: string -> string { str replace --all '\' '/' }
+
+def one-line []: string -> string { str trim | str replace --all --regex '\s*\n\s*' ' ' }
+
+def failure [text: string]: nothing -> record { {level: fail, text: ($text | one-line)} }
+
+def warning [text: string]: nothing -> record { {level: warn, text: ($text | one-line)} }
+
+# Runs git without letting it wait on a prompt for credentials.
+def run-git [context: record, arguments: list<string>]: nothing -> record {
+  with-env {GIT_TERMINAL_PROMPT: "0"} { run-ext $context.git $arguments }
+}
+
+# The last line a command wrote on stderr, or its exit code when it wrote none.
+def last-words [run: record]: nothing -> string {
+  $run.stderr | str trim | lines | last | default $"exit ($run.exit_code)"
+}
+
+def require-policy [context: record]: nothing -> record {
+  if $context.policy == null { error make {msg: "the policy file does not load"} }
+  $context.policy
+}
+
+def bot-folder [context: record]: nothing -> string {
+  let slug = (require-policy $context).factory.bot | lowercase | str replace --all " " "-"
+  $"($context.home)/.orca/bots/($slug)"
+}
+
+# Every target chezmoi manages, with forward slashes.
+def managed-targets [context: record]: nothing -> list<string> {
+  let run = run-ext $context.chezmoi [managed "--path-style" absolute]
+  if $run.exit_code != 0 { error make {msg: $"chezmoi managed failed: (last-words $run)"} }
+  $run.stdout | lines | each { str trim | slashed } | where {|line| $line != "" }
+}
+
+# The repos of Orca's list that the policy does not exclude, as {repo, path}.
+def allowed-clones [context: record]: nothing -> list<any> {
+  let policy = require-policy $context
+  let login = gh-output $context.gh [api user "--jq" ".login"] | str trim
+  list-repos $context.orca | where {|clone|
+    not (policy-for $policy $clone.repo {login: $login, path: $clone.path, os: $nu.os-info.name}).excluded
+  }
+}
+
+# Runs one `gh api` read and keeps what it printed whatever the exit code.
+def api-read [context: record, arguments: list<string>]: nothing -> record {
+  run-ext $context.gh [api ...$arguments]
+}
+
+def check-version [context: record]: nothing -> list<any> {
+  let run = run-ext $context.orca ["--version"]
+  if $run.exit_code != 0 { return [(failure $"orca --version failed: (last-words $run)")] }
+  let version = $run.stdout | str trim
+  let tested = (require-policy $context).factory.tested_orca_version
+  if $version != $tested { [(warning $"Orca is ($version); the factory was tested on ($tested)")] } else { [] }
+}
+
+def check-gh-auth [context: record]: nothing -> list<any> {
+  let run = run-ext $context.gh [auth status]
+  if $run.exit_code != 0 { [(failure $"gh is not signed in: (last-words $run)")] } else { [] }
+}
+
+def check-managed [context: record]: nothing -> list<any> {
+  let bot = bot-folder $context
+  let targets = [
+    $"($bot)/SOUL.md" $"($bot)/skills" $"($bot)/.claude/settings.json" $"($bot)/.claude/settings.local.json"
+    $"($context.home)/.claude/skills/factory-worker" $context.cfg
+  ]
+  let managed = managed-targets $context
+  mut findings = []
+  for target in $targets {
+    if $target not-in $managed {
+      $findings = $findings | append (failure $"($target) is not managed")
+      continue
+    }
+    let verify = run-ext $context.chezmoi [verify $target]
+    if $verify.exit_code != 0 { $findings = $findings | append (failure $"($target) drifted: (last-words $verify)") }
+  }
+  $findings
+}
+
+def check-bot-folder [context: record]: nothing -> list<any> {
+  let bot = bot-folder $context
+  [
+    (if not ($"($bot)/bot.json" | path exists) { failure $"($bot)/bot.json is missing" })
+    (if ($"($bot)-2" | path exists) { failure $"($bot)-2 exists: Orca made a second bot folder" })
+  ] | compact
+}
+
+def check-soul [context: record]: nothing -> list<any> {
+  let file = $"(bot-folder $context)/SOUL.md"
+  if not ($file | path exists) { return [(failure $"($file) is missing")] }
+  let count = open --raw $file | into string | split chars | length
+  if $count > $SOUL_LIMIT { [(failure $"($file) has ($count) characters, over ($SOUL_LIMIT)")] } else { [] }
+}
+
+def check-source [context: record]: nothing -> list<any> {
+  let source = (require-policy $context).factory.source_dir | slashed
+  if not ($source | path exists) { return [(failure $"the dotfiles source ($source) is missing")] }
+  let remote = run-git $context ["-C" $source ls-remote origin refs/heads/main]
+  if $remote.exit_code != 0 { return [(warning $"the dotfiles source could not reach origin: (last-words $remote)")] }
+  let hash = $remote.stdout | str trim | split row "\t" | first
+  if $hash == "" { return [(warning "origin has no main branch to compare the dotfiles source with")] }
+  let behind = [(failure $"the dotfiles source in ($source) is behind origin/main: pull it")]
+  let known = run-git $context ["-C" $source cat-file "-e" $"($hash)^{commit}"]
+  if $known.exit_code != 0 { return $behind }
+  let ancestor = run-git $context ["-C" $source merge-base "--is-ancestor" $hash HEAD]
+  if $ancestor.exit_code == 0 { [] } else if $ancestor.exit_code == 1 { $behind } else {
+    [(failure $"git could not compare ($source) with origin/main: (last-words $ancestor)")]
+  }
+}
+
+def check-unmanaged [context: record]: nothing -> list<any> {
+  let skills = $"(bot-folder $context)/skills"
+  let roles = $"($context.home)/.claude/skills/factory-worker/roles"
+  let entries = (ls --full-paths $skills | where type == dir) ++ (ls --full-paths $roles | where type == file)
+  let managed = managed-targets $context
+  $entries | get name | each { slashed } | where {|entry| $entry not-in $managed } | each {|entry|
+    failure $"($entry) is not managed"
+  }
+}
+
+def check-policy [context: record]: nothing -> list<any> {
+  let policy = require-policy $context
+  let place = {login: "", path: null, os: $nu.os-info.name}
+  let owners = $policy.owners? | default {} | columns | where {|owner| not (is-valid-owner-row $policy $owner) }
+  let repos = $policy.repos? | default {} | columns | where {|repo|
+    (policy-for $policy $repo $place).reason == "invalid policy"
+  }
+  ($owners | each {|owner| failure $"the policy row of the owner ($owner) is invalid" }) ++ (
+    $repos | each {|repo| failure $"the policy row of ($repo) is invalid" }
+  )
+}
+
+def check-bash [context: record]: nothing -> list<any> {
+  if $nu.os-info.name != "windows" { return [] }
+  let run = run-git $context ["--exec-path"]
+  if $run.exit_code != 0 { return [(failure $"git --exec-path failed: (last-words $run)")] }
+  let missing = try { find-bash $run.stdout; null } catch {|problem| $problem.msg }
+  if $missing != null { [(failure $missing)] } else { [] }
+}
+
+def check-effort-settings [context: record]: nothing -> list<any> {
+  let file = $"($context.home)/.claude/settings.json"
+  let settings = if ($file | path exists) {
+    try { open --raw $file | from json } catch { error make {msg: $"($file) does not parse"} }
+  }
+  effort-setting-lines $env $settings (routing-models (require-policy $context))
+}
+
+def check-waiting-chats [context: record]: nothing -> list<any> {
+  let bot = (require-policy $context).factory.bot
+  let chats = orca-json $context.orca [bot chats "--bot" $bot] | require-fields "chat list" [chats] | get chats
+  mut agents = []
+  mut cut = []
+  for state in [waiting blocked] {
+    let listed = orca-json $context.orca [agent list "--state" $state] | require-fields "agent list" [agents]
+    $agents = $agents ++ $listed.agents
+    if $listed.truncated? == true { $cut = $cut | append $state }
+  }
+  let waiting = $agents | get -o orcaSessionId | compact | uniq
+  let lines = $chats | where {|chat| $chat.id? in $waiting } | each {|chat|
+    failure $"the chat '($chat.title? | default $chat.id)' of ($bot) waits on a person"
+  }
+  $lines ++ ($cut | each {|state| warning $"orca agent list --state ($state) was cut short: a chat that waits may not show" })
+}
+
+def check-protection [context: record]: nothing -> list<any> {
+  let read = try { {clones: (allowed-clones $context), error: null} } catch {|problem| {clones: [], error: $problem.msg} }
+  if $read.error != null { return [(warning $"branch protection was not read: ($read.error)")] }
+  mut findings = []
+  for clone in $read.clones {
+    let view = api-read $context [$"repos/($clone.repo)"]
+    let settings = try { $view.stdout | from json } catch { {} }
+    let branch = $settings.default_branch? | default null
+    if $view.exit_code != 0 or $branch == null {
+      $findings = $findings | append (warning $"($clone.repo): its default branch was not read: (last-words $view)")
+      continue
+    }
+    let rules = api-read $context [$"repos/($clone.repo)/rules/branches/($branch)"]
+    let classic = api-read $context [$"repos/($clone.repo)/branches/($branch)/protection"]
+    let protection = try {
+      branch-protection $rules $classic --private=($settings.private? == true)
+    } catch {|problem| {protected: false, error: $problem.msg} }
+    if $protection.error? != null {
+      $findings = $findings | append (warning $"($clone.repo): ($protection.error)")
+    } else if not $protection.protected {
+      $findings = $findings | append (warning $"($clone.repo): the default branch ($branch) is ($protection.words)")
+    }
+  }
+  $findings
+}
+
+def check-nul-ignored [context: record]: nothing -> list<any> {
+  mut findings = []
+  for clone in (allowed-clones $context) {
+    let run = run-git $context ["-C" $clone.path check-ignore "-q" NUL]
+    if $run.exit_code == 1 {
+      $findings = $findings | append (failure $"($clone.repo): git does not ignore a file named NUL in ($clone.path)")
+    } else if $run.exit_code != 0 {
+      $findings = $findings | append (failure $"($clone.repo): git could not read the clone at ($clone.path)")
+    }
+  }
+  $findings
+}
+
+# The checks, in order: each its number (with the step, for check 23), the command that
+# makes its lines, and whether it reads the policy.
+const CHECKS = [
+  [check name reads_policy];
+  ["1" check-version true] ["4" check-gh-auth false] ["5" check-managed true] ["6" check-bot-folder true]
+  ["7" check-soul true] ["8" check-source true] ["10" check-unmanaged true] ["13" check-policy true]
+  ["15" check-bash false] ["23d" check-effort-settings true] ["25" check-waiting-chats true]
+  ["26" check-protection true] ["27" check-nul-ignored true]
+]
+
+def run-check [name: string, context: record]: nothing -> list<any> {
+  match $name {
+    "check-version" => (check-version $context)
+    "check-gh-auth" => (check-gh-auth $context)
+    "check-managed" => (check-managed $context)
+    "check-bot-folder" => (check-bot-folder $context)
+    "check-soul" => (check-soul $context)
+    "check-source" => (check-source $context)
+    "check-unmanaged" => (check-unmanaged $context)
+    "check-policy" => (check-policy $context)
+    "check-bash" => (check-bash $context)
+    "check-effort-settings" => (check-effort-settings $context)
+    "check-waiting-chats" => (check-waiting-chats $context)
+    "check-protection" => (check-protection $context)
+    "check-nul-ignored" => (check-nul-ignored $context)
+  }
+}
+
+# A file of a repo's default branch, or null when GitHub has none.
+def repo-file [context: record, repo: string, name: string]: nothing -> any {
+  let run = api-read $context [$"repos/($repo)/contents/($name)" "-H" "Accept: application/vnd.github.raw"]
+  if $run.exit_code == 0 { return $run.stdout }
+  if (api-status $run) == "404" { return null }
+  error make {msg: $"($name) of ($repo) was not read: (last-words $run)"}
+}
+
+# What a repo lacks before it joins, one line each.
+def repo-lines [context: record, repo: string]: nothing -> list<string> {
+  let view_run = api-read $context [$"repos/($repo)"]
+  if $view_run.exit_code != 0 { error make {msg: $"($repo) was not read: (last-words $view_run)"} }
+  let view = $view_run.stdout | from json
+  let heads = read-heads $context.gh $repo
+  let branch = $heads.default_branch
+  let check_command = try {
+    let login = gh-output $context.gh [api user "--jq" ".login"] | str trim
+    (policy-for (require-policy $context) $repo {login: $login, path: null, os: $nu.os-info.name}).check_command?
+  } catch { null }
+  let rules = api-read $context [$"repos/($repo)/rules/branches/($branch)"]
+  let classic = api-read $context [$"repos/($repo)/branches/($branch)/protection"]
+  let is_private = $view.private? | default $heads.private
+  let protection = branch-protection $rules $classic --private=$is_private
+  let agents = repo-file $context $repo AGENTS.md
+  let contributing = repo-file $context $repo CONTRIBUTING.md
+  [
+    (if $heads.has_ci {
+      $"CI: runs on ($branch)"
+    } else if $check_command != null {
+      $"CI: none on ($branch); the policy's check_command stands in"
+    } else {
+      $"CI: none on ($branch), and no check_command"
+    })
+    $"AGENTS.md: (if $agents != null { 'present' } else { 'missing' })"
+    $"visibility: ($view.visibility? | default (if $is_private { 'private' } else { 'public' }))"
+    $"Dependabot alerts: (if $heads.alerts_enabled { 'enabled' } else { 'off' })"
+    $"squash merge commit: title ($view.squash_merge_commit_title?), message ($view.squash_merge_commit_message?)"
+    $"delete branch on merge: (if $view.delete_branch_on_merge? == true { 'on' } else { 'off' })"
+    $"default branch ($branch): ($protection.words)"
+  ] ++ (if $agents != null { push-lines AGENTS.md $agents } else { [] }) ++ (
+    if $contributing != null { push-lines CONTRIBUTING.md $contributing } else { [] }
+  )
+}
+
+def main [
+  --quiet
+  --repo: string
+  --home: path
+  --orca: path = "orca", --gh: path = "gh", --chezmoi: path = "chezmoi", --git: path = "git"
+  --policy: path
+] {
+  let policy_file = $policy | default $OWN_POLICY
+  let loaded = try { {policy: (load-policy $policy_file), error: null} } catch {|problem| {policy: null, error: $problem.msg} }
+  let context = {
+    home: ($home | default "~" | path expand | slashed)
+    cfg: ($CFG | path expand | slashed)
+    policy: $loaded.policy
+    orca: $orca, gh: $gh, chezmoi: $chezmoi, git: $git
+  }
+
+  if $repo != null {
+    try {
+      repo-lines $context ($repo | lowercase) | each { print $in } | ignore
+    } catch {|problem|
+      print --stderr ($problem.msg | one-line)
+      exit 1
+    }
+    return
+  }
+
+  # A policy that does not load is the cause of every check that reads it, so its line
+  # comes first and those checks do not run.
+  mut findings = if $loaded.error != null { [((failure $loaded.error) | insert check "13")] } else { [] }
+  let runnable = if $loaded.error != null { $CHECKS | where {|check| not $check.reads_policy } } else { $CHECKS }
+  for check in $runnable {
+    let lines = try { run-check $check.name $context } catch {|problem| [(failure $"could not run: ($problem.msg)")] }
+    $findings = $findings ++ ($lines | each {|line| $line | insert check $check.check })
+  }
+  doctor-lines $findings $quiet | each { print $in } | ignore
+  if ($findings | any {|finding| $finding.level == "fail" }) { exit 1 }
+}

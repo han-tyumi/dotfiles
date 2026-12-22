@@ -338,13 +338,17 @@ def policy-cases []: nothing -> list<any> {
       let policy = with-rows {repos: {"acme/tools": {}}} | update factory.owners [Acme]
       assert equal (policy-for $policy "acme/tools" $CONTEXT).reason null
     }}
-    {name: "policy-for: a local repo may not land by itself", run: {||
-      let reason = {|landing|
-        let policy = with-rows {repos: {$REPO: {landing: $landing}}} | update factory.local_repos [$REPO]
+    {name: "policy-for: landing auto is invalid policy for a fragment row and for a local row", run: {||
+      let reason = {|landing, local|
+        let policy = with-rows {repos: {$REPO: {landing: $landing}}} | update factory.local_repos $local
         (policy-for $policy $REPO $CONTEXT).reason
       }
-      assert equal (do $reason auto) "invalid policy"
-      assert equal (do $reason ask) null
+      for local in [[] [$REPO]] {
+        assert equal (do $reason auto $local) "invalid policy"
+        assert equal (do $reason ask $local) null
+      }
+      let owner_auto = with-rows {owners: {octo-dev: {landing: auto}}, repos: {$REPO: {}}}
+      assert equal (policy-for $owner_auto $REPO $CONTEXT).reason "invalid policy"
     }}
     {name: "policy-for: the defaults, the owner's row, then the repo's", run: {||
       let policy = with-rows {
@@ -1886,7 +1890,7 @@ def land-of [steps: list<any>, options: record = {}]: nothing -> record {
   let row = $options.row? | default {}
   let extra = links-with $steps ($options.sent? | default {})
   land-decision (build-state $steps --row $row --extra $extra) (build-pr ($options.pr? | default {})) {
-    policy: (repo-policy $row), verified: ($options.verified? | default true)
+    policy: (repo-policy $row)
   }
 }
 
@@ -1902,7 +1906,7 @@ def land-cases []: nothing -> list<any> {
     ["a pass that Orca holds nothing of" $PASSED {sent: {ctx_2: null}} "the newest verdict is not a pass"]
     ["a pass that names the implementer" [...$IMPLEMENTED "dispatch k=2 role=review row=deep" $"($PASS) dispatch=ctx_1"] {sent: {ctx_1: $clean_review}} "the newest verdict is not a pass"]
     ["a pass after its implementer was named a reviewer" [...$IMPLEMENTED "dispatch k=2 role=review row=deep dispatch=ctx_1" $"($PASS) dispatch=ctx_1"] {sent: {ctx_1: $clean_review}} $"($contradiction)dispatch ctx_1, recorded as k=1 role=implement and k=2 role=review"]
-    ["a pass of an implementer who was named a reviewer before the script named it" [$JOB "dispatch k=2 role=review row=deep dispatch=ctx_1" "dispatch k=1 role=implement row=standard" $PR $DONE $"($PASS) dispatch=ctx_1"] {row: {landing: auto}, sent: {ctx_1: $clean_review}} $"($contradiction)dispatch ctx_1, recorded as k=2 role=review and k=1 role=implement"]
+    ["a pass of an implementer who was named a reviewer before the script named it" [$JOB "dispatch k=2 role=review row=deep dispatch=ctx_1" "dispatch k=1 role=implement row=standard" $PR $DONE $"($PASS) dispatch=ctx_1"] {sent: {ctx_1: $clean_review}} $"($contradiction)dispatch ctx_1, recorded as k=2 role=review and k=1 role=implement"]
     ["another job written before the script's" ["job repo=octo-dev/widgets issue=none login=octo-dev previous=3 kind=change" ...$PASSED] {} $"($contradiction)2 job comments that differ"]
     ["another job written after the script's" [...$PASSED "job repo=octo-dev/widgets issue=none login=octo-dev previous=3 kind=change"] {} $"($contradiction)2 job comments that differ"]
     ["another pull request written before the script's" [$JOB $"pr url=($PR_URL) number=7 branch=fix-parser base=next" ...($PASSED | skip 1)] {} $"($contradiction)2 pr comments that differ"]
@@ -1928,29 +1932,15 @@ def land-cases []: nothing -> list<any> {
     assert equal (land-of $case.steps $case.options) {decision: refuse, reason: $case.reason}
   }
 
-  let risky_author = $PASSED | each {|step| if $step == $DONE { $"($step) risk=public-api" } else { $step } }
-  let risky_review = [...$REVIEWED $"($PASS) risk=auth"]
-  let auto = {landing: auto}
   let ask = $"sha=($SHA)"
   let merge_question = merge-question 7 $SHA
   let decided = [
     [name steps options decision];
-    ["auto merges" $PASSED {row: $auto} merge]
-    ["auto without checks" $PASSED {row: $auto, pr: {checks: none}} raise]
-    ["auto without a word of the implementer's" $PASSED {row: $auto, sent: {ctx_1: null}} raise]
-    ["auto when the implementer sent another risk" $PASSED {row: $auto, sent: {ctx_1: (job-report implement {Risk: auth})}} raise]
-    ["auto when the reviewer sent no risk" $PASSED {row: $auto, sent: {ctx_2: (job-report review {Risk: null, Findings: "0/0/0"})}} raise]
-    ["auto after a newer implementer named a risk and the first one's report was repeated" [...$PASSED "dispatch k=3 role=implement row=complex" "report k=3 role=implement risk=auth" $DONE] {row: $auto} raise]
-    ["auto without an implementer" [$JOB $PR "dispatch k=2 role=review row=deep" $PASS] {row: $auto} raise]
     ["Merge on a question that only ends with the script's" [...$PASSED {ask: merge, fields: $ask, question: $"Join the lists? ($merge_question)"} {answer: Merge}] {} raise]
     ["Merge on another question below the script's" [...$PASSED {ask: merge, fields: $ask, question: "Join the lists?", context: $merge_question} {answer: Merge}] {} raise]
     ["Merge on a question that names no pull request" [...$PASSED {ask: merge, fields: $ask, question: "Merge the two lists?"} {answer: Merge}] {} raise]
     ["Merge on a question that names another head" [...$PASSED {ask: merge, fields: $ask, question: "Merge PR #7 at 2222222?"} {answer: Merge}] {} raise]
     ["Merge on a question that names another pull request" [...$PASSED {ask: merge, fields: $ask, question: "Merge PR #17 at 1111111?"} {answer: Merge}] {} raise]
-    ["auto with a protected hit" $PASSED {row: $auto, pr: {protected_hits: ["AGENTS.md"]}} raise]
-    ["auto with a risk the implementer named" $risky_author {row: $auto} raise]
-    ["auto with a risk the reviewer named" $risky_review {row: $auto} raise]
-    ["auto with a policy file that differs" $PASSED {row: $auto, verified: false} raise]
     ["no ask" $PASSED {} raise]
     ["a waived line" [...$PASSED ...(asked dod "Land anyway" $"sha=($SHA) line=title")] $titled raise]
     ["an open ask" [...$PASSED {ask: merge, fields: $ask}] {} asked]
@@ -1966,12 +1956,6 @@ def land-cases []: nothing -> list<any> {
     ["Merge on an ended ask, after a later ask that ended too" [...$PASSED {ask: merge, fields: $ask} {ask: with-you} {moved: true} {answer: Merge, asks_ago: 1}] {} raise]
     ["an ask that another replaced" [...$PASSED {ask: merge, fields: $ask} {ask: with-you}] {} raise]
     ["an ask comment without an ask" [...$PASSED $"ask code=merge ($ask)" {note: Merge}] {} raise]
-    ["auto after a refusal and no merge ask" [...$PASSED ...(asked checks Stop)] {row: $auto} declined]
-    ["auto after a refusal of the merge ask" [...$PASSED ...(asked merge "Do not merge" $ask)] {row: $auto} declined]
-    ["auto after a refusal and a later merge ask" [...$PASSED ...(asked checks Stop) ...(asked merge Merge $ask)] {row: $auto} merge]
-    ["auto after a Stop that the bot wrote" [...$PASSED {ask: checks} {actor: bot, chat: $JOB_CHAT, text: Stop, answering: true} {moved: true}] {row: $auto} merge]
-    ["auto with another ask open" [...$PASSED {ask: checks}] {row: $auto} raise]
-    ["auto with the merge ask open" [...$PASSED {ask: merge, fields: $ask}] {row: $auto} asked]
     ["a refusal and no merge ask" [...$PASSED ...(asked checks Stop)] {} declined]
     ["Merge with another ask open" [...$PASSED ...(asked merge Merge $ask) ...(asked merge-refused "I will merge it") {ask: with-you}] {} raise]
     ["Merge with another chat's ask open" [...$PASSED ...(asked merge Merge $ask) {ask: null, chat: chat-run}] {} raise]
@@ -1980,7 +1964,6 @@ def land-cases []: nothing -> list<any> {
     ["Merge before a note" [...$PASSED ...(asked merge Merge $ask) $NOTE] {} raise]
     ["Merge after a note that no worker was sent" [...$PASSED {ask: merge, fields: $ask} $NOTE {answer: Merge}] {} raise]
     ["Merge after a note that a worker was sent" [...$PASSED $NOTE "followup n=1 kind=owner to=implement k=1" $DONE "followup n=2 kind=rereview to=review k=2" $PASS ...(asked merge Merge $ask)] {} merge]
-    ["auto with a note that no worker was sent" [...$PASSED $NOTE] {row: $auto} raise]
     ["Merge on an ask that was answered in other words" [...$PASSED ...(asked merge "Tell me more" $ask) {answer: Merge, asks_ago: 0}] {} raise]
   ] | each-case "land-decision" {|case|
     assert equal (land-of $case.steps $case.options) {decision: $case.decision, sha: $SHA}
@@ -2059,7 +2042,7 @@ def land-cases []: nothing -> list<any> {
       let item = build-item [...$PASSED {ask: merge, fields: $ask} {answer: Merge}]
       let events = $item.events | each {|event| if $event.answers != null { $event | update actor bot } else { $event } }
       let state = parse-state ($item | update events $events)
-      let decision = land-decision $state (build-pr) {policy: (repo-policy), verified: true}
+      let decision = land-decision $state (build-pr) {policy: (repo-policy)}
       assert equal $decision.decision raise
     }}
   ]
@@ -2333,10 +2316,10 @@ const STAND_IN = r#'def --wrapped main [...arguments: string] {
 '#
 
 # Writes the stand-in into a folder, under the name of each command.
-def write-stand-in [folder: string, answers: list<any>] {
+def write-stand-in [folder: string, answers: list<any>, --names: list<string> = [orca gh chezmoi]] {
   $STAND_IN | save ($folder | path join stand-in.nu)
   $answers | to json | save ($folder | path join answers.json)
-  for name in [orca gh chezmoi] {
+  for name in $names {
     if $nu.os-info.name == "windows" {
       $"@\"($nu.current-exe)\" --no-config-file \"%~dp0stand-in.nu\" ($name) %*\r\n@exit /b %ERRORLEVEL%\r\n"
       | save ($folder | path join $"($name).cmd")
@@ -2457,7 +2440,6 @@ def job-answers [item: record, pr: record]: nothing -> list<any> {
     ["gh pr checks" [$checks]]
     ["gh pr ready" [(reply "")]]
     ["gh pr merge" [(reply "")]]
-    ["chezmoi verify" [(reply "")]]
   ]
 }
 
@@ -5011,7 +4993,7 @@ def landing-cases []: nothing -> list<any> {
     let steps = [...$PASSED ...(asked $case.name "Merge it tomorrow")]
     let answered = run-factory $NEXT_ANSWERED {steps: $steps}
     assert equal $answered.printed {action: owner-answered, answer: "Merge it tomorrow", code: $case.name}
-    for landing in [ask auto] { assert equal (merges-of (run-land $steps {row: {landing: $landing}})) [] }
+    assert equal (merges-of (run-land $steps)) []
 
     # The lead puts the job in the owner's hands, or gives the words to the worker.
     let asked_again = run-factory [ask "--item" "12" "--code" with-you] {steps: $steps}
@@ -5038,12 +5020,9 @@ def landing-cases []: nothing -> list<any> {
     ["a refusal of a later ask" [...$AGREED ...(asked with-you Stop)] declined]
     ["a refusal of an ask before any merge ask" [...$PASSED ...(asked checks Stop)] declined]
   ] | each-case "land changes nothing on" {|case|
-    for landing in [ask auto] {
-      if $landing == "auto" and $case.decision == "asked" { continue }
-      let run = run-land $case.steps {row: {landing: $landing}}
-      assert-ended $run 0 {decision: $case.decision}
-      assert equal $run.changes []
-    }
+    let run = run-land $case.steps
+    assert-ended $run 0 {decision: $case.decision}
+    assert equal $run.changes []
   }
   let raises = [
     [name steps];
@@ -5120,18 +5099,16 @@ def landing-cases []: nothing -> list<any> {
         assert not ($run.changes.0 has "blocked.md")
       }
     }}
-    {name: "land: words on the merge ask that put it off never merge, whatever the repo's landing", run: {||
+    {name: "land: words on the merge ask that put it off never merge", run: {||
       let put_off = [...$PASSED $MERGE_ASK {answer: "Merge it tomorrow"}]
       let resumed = [...$put_off ...(asked with-you Resume)]
       assert-ended (run-factory $NEXT_ANSWERED {steps: $resumed}) 0 {action: land}
-      for landing in [ask auto] {
-        for steps in [$put_off $resumed] {
-          let run = run-land $steps {row: {landing: $landing}}
-          assert-ended $run 0 {decision: asked}
-          assert equal (merges-of $run) []
-        }
-        assert-ended (run-land [...$resumed $MERGE_ASK {answer: Merge}] {row: {landing: $landing}}) 0 {decision: merged}
+      for steps in [$put_off $resumed] {
+        let run = run-land $steps
+        assert-ended $run 0 {decision: asked}
+        assert equal (merges-of $run) []
       }
+      assert-ended (run-land [...$resumed $MERGE_ASK {answer: Merge}]) 0 {decision: merged}
     }}
     {name: "land: a merge ask at the same head says that the owner's last words changed nothing", run: {||
       let unchanged = "The worker changed nothing for your last note."
@@ -5221,11 +5198,9 @@ def landing-cases []: nothing -> list<any> {
         [steps sent];
         [$AGREED {ctx_2: null}] [$AGREED {ctx_2: (job-report review {Verdict: block})}] [$forged {}]
       ] {
-        for landing in [ask auto] {
-          let run = run-land $case.steps {extra: (links-with $case.steps $case.sent), row: {landing: $landing}}
-          assert-ended $run 6 {refused: "the newest verdict is not a pass"}
-          assert equal $run.changes []
-        }
+        let run = run-land $case.steps {extra: (links-with $case.steps $case.sent)}
+        assert-ended $run 6 {refused: "the newest verdict is not a pass"}
+        assert equal $run.changes []
       }
     }}
     {name: "land: nothing merges when a read fails", run: {||
@@ -5238,15 +5213,17 @@ def landing-cases []: nothing -> list<any> {
         assert-holds $run {exit_code: 1, stdout: "", changes: []}
       }
     }}
-    {name: "land: a repo that lands by itself merges only under the policy that chezmoi wrote", run: {||
-      let auto = {row: {landing: auto}}
-      let verified = run-land $PASSED $auto
-      assert-ended $verified 0 {decision: merged}
-      assert ($verified.calls | any {|call| ($call | str replace --all '\' '/') == $"chezmoi verify ($verified.folder)/policy.toml" })
-      let changed = run-land $PASSED ($auto | insert answers {"chezmoi verify": (reply "" 1)})
-      assert-ended $changed 0 {decision: asked}
-      assert equal (merges-of $changed) []
-      assert not ((run-land $PASSED).calls | any {|call| $call starts-with "chezmoi" })
+    {name: "land-decision: no policy reaches a merge without the owner's Merge", run: {||
+      let clean = $PASSED
+      for row in [{} {landing: auto} {landing: excluded}] {
+        for steps in [$clean [...$clean ...(asked checks Stop) ...(asked with-you Resume)] [...$clean {ask: merge, fields: $"sha=($SHA)"}]] {
+          assert ((land-of $steps {row: $row}).decision != merge) ($row | to json --raw)
+        }
+      }
+      let auto = run-land $PASSED {row: {landing: auto}}
+      assert-ended $auto 6 {refused: "the policy excludes the repo: invalid policy"}
+      assert equal (merges-of $auto) []
+      assert not ($auto.calls | any {|call| $call starts-with "chezmoi" })
     }}
   ]
 }
@@ -6113,11 +6090,9 @@ def definition-cases []: nothing -> list<any> {
     {name: "a missed line: two rounds, then the owner, and no merge without the owner's word", run: {||
       let merge = [$MERGE_ASK {answer: Merge}]
       let blocked = {|steps|
-        for landing in [ask auto] {
-          let run = run-land $steps {row: ($titled.row | insert landing $landing), pr: $titled.pr}
-          assert-ended $run 6 {refused: "the definition of done is missed: title"}
-          assert equal $run.changes []
-        }
+        let run = run-land $steps $titled
+        assert-ended $run 6 {refused: "the definition of done is missed: title"}
+        assert equal $run.changes []
       }
       mut steps = [...$PASSED ...$merge]
       for round in [1 2] {
@@ -6321,6 +6296,397 @@ def usage-cases []: nothing -> list<any> {
   ]
 }
 
+const DOCTOR = path self ../../dot_config/orca-factory/doctor.nu
+
+# The calls with which the doctor only reads. A `gh api` call is a read unless it names a
+# method or a field; the one GraphQL query of `read-heads` is a read too.
+const DOCTOR_READS = [
+  "orca --version" "orca bot chats" "orca agent list" "orca repo list" "gh auth status" "gh api " "gh run list"
+  "chezmoi managed" "chezmoi verify"
+]
+
+def assert-reads-only [run: record] {
+  for call in $run.calls {
+    assert ($DOCTOR_READS | any {|read| $call starts-with $read }) $call
+    let is_query = $call starts-with "gh api graphql -f query=query {"
+    assert ($is_query or not ($call =~ '\s(-X|--method|-f|-F|--field|--raw-field|--input)(\s|=|$)')) $call
+  }
+}
+
+def slashed-path []: string -> string { path expand | str replace --all '\' '/' }
+
+# The folder of the factory's scripts, as the doctor names it.
+def doctor-cfg []: nothing -> string { $DOCTOR | path dirname | slashed-path }
+
+# The files of a home that passes every check, by path under the home.
+const DOCTOR_HOME = {
+  ".orca/bots/munt-machine/bot.json": "{}"
+  ".orca/bots/munt-machine/SOUL.md": "Munt Machine runs the factory.\n"
+  ".orca/bots/munt-machine/skills/factory-lead/SKILL.md": "Lead.\n"
+  ".orca/bots/munt-machine/.claude/settings.json": "{}"
+  ".orca/bots/munt-machine/.claude/settings.local.json": "{}"
+  ".claude/skills/factory-worker/SKILL.md": "Worker.\n"
+  ".claude/skills/factory-worker/roles/implement.md": "Implement.\n"
+  ".claude/settings.json": "{}"
+}
+
+# What `chezmoi managed --path-style absolute` prints for that home.
+def doctor-managed [home: string]: nothing -> list<string> {
+  let bot = $"($home)/.orca/bots/munt-machine"
+  [
+    $"($bot)/.claude/settings.json" $"($bot)/.claude/settings.local.json" $"($bot)/SOUL.md" $"($bot)/skills"
+    $"($bot)/skills/factory-lead" $"($bot)/skills/factory-lead/SKILL.md" $"($home)/.claude/skills/factory-worker"
+    $"($home)/.claude/skills/factory-worker/roles/implement.md" (doctor-cfg)
+  ]
+}
+
+const RULESET = '[{"type":"deletion","ruleset_source_type":"Repository","ruleset_source":"octo-dev/widgets","ruleset_id":1},{"type":"non_fast_forward","ruleset_source_type":"Repository","ruleset_source":"octo-dev/widgets","ruleset_id":1}]'
+const CLASSIC = '{"url":"https://api.github.com/repos/octo-dev/widgets/branches/main/protection","allow_force_pushes":{"enabled":false},"allow_deletions":{"enabled":false}}'
+
+def github-refusal [status: int, message: string]: nothing -> record {
+  let body = {message: $message, documentation_url: "https://docs.github.com/rest", status: $"($status)"}
+  reply ($body | to json --raw) 1 $"gh: ($message) \(HTTP ($status)\)\n"
+}
+
+def not-protected []: nothing -> record { github-refusal 404 "Branch not protected" }
+
+def upgrade-plan []: nothing -> record {
+  github-refusal 403 "Upgrade to GitHub Pro or make this repository public to enable this feature."
+}
+
+# The two protection reads of the test repo's main branch.
+def protection-answers [rules: record, classic: record]: nothing -> list<any> {
+  [
+    {call: $"gh api repos/($REPO)/rules/branches/main", replies: [$rules]}
+    {call: $"gh api repos/($REPO)/branches/main/protection", replies: [$classic]}
+  ]
+}
+
+const REPO_VIEW = {
+  default_branch: main, visibility: private, private: true, delete_branch_on_merge: true
+  squash_merge_commit_title: COMMIT_OR_PR_TITLE, squash_merge_commit_message: COMMIT_MESSAGES
+}
+
+def agents-of [sessions: list<string>]: nothing -> record {
+  accepted {agents: ($sessions | each {|session| {orcaSessionId: $session, kind: claude, title: "An agent"} }), truncated: false}
+}
+
+# Runs `doctor.nu` against the stand-in, a home and a dotfiles source of its own, and real git.
+#
+# `options`, all optional: `answers`, the stand-in's replies as [{call, replies}], each taking
+# the place of a default one it begins like, with `<home>` for the home in a call; `files`, texts by path under the home, null
+# leaving a file out; `managed`, a closure from the default list of managed targets;
+# `rows`, policy tables for `with-rows`; `ignore`, the text of git's global ignore file;
+# `source`, `behind` for a dotfiles source behind its origin, `offline` for one whose
+# origin is gone or `missing` for none; `stand_in_git`, which makes `git` a stand-in too; `clone_path`, the path Orca lists for the test repo; `env`, variables
+# for the doctor; `policy_text`, the policy file in place of the shipped one with `rows`.
+#
+# The result holds the exit code, both outputs, the printed `lines`, the `calls` as
+# command lines, the `home`, the `bot` folder, the `source` and the `clone` paths.
+def run-doctor [arguments: list<string>, options: record = {}]: nothing -> record {
+  let folder = mktemp --tmpdir-path $env.CASE_FOLDERS --directory | str replace --all '\' '/'
+  let home = $"($folder)/home"
+  let git_config = $"($folder)/git-config"
+  $"[core]\n\texcludesFile = ($folder)/ignore\n" | save $git_config
+  $options.ignore? | default "NUL\n" | save $"($folder)/ignore"
+  for file in ($DOCTOR_HOME | merge ($options.files? | default {}) | transpose name text) {
+    if $file.text == null { continue }
+    mkdir ($"($home)/($file.name)" | path dirname)
+    $file.text | save $"($home)/($file.name)"
+  }
+
+  let clone = git-clone []
+  let source = $"($folder)/source"
+  with-env {GIT_CONFIG_GLOBAL: $git_config} {
+    let origin = git-clone []
+    ^git clone --quiet $origin.path $source
+    if $options.source? == behind { git-commit $origin.path | ignore }
+    if $options.source? == offline { ^git -C $source remote set-url origin $"($folder)/gone" }
+  }
+  if $options.source? == missing { rm --recursive $source }
+  let clone_path = $options.clone_path? | default $clone.path
+  let managed = if $options.managed? != null { do $options.managed (doctor-managed $home) } else { doctor-managed $home }
+  let defaults = [
+    {call: "orca --version", replies: [(reply "1.4.316\n")]}
+    {call: "gh auth status", replies: [(reply "github.com\n  Logged in to github.com account octo-dev (keyring)\n")]}
+    {call: "chezmoi managed", replies: [(reply ($managed | each { $in + "\n" } | str join))]}
+    {call: "chezmoi verify", replies: [(reply "")]}
+    {call: "orca bot chats", replies: [(reply (fixture "bot-chats.json" | to json))]}
+    {call: "orca agent list", replies: [(agents-of [])]}
+    {call: "orca repo list", replies: [(reply (fixture "repo-list.json" | update result.repos.0.path $clone_path | to json))]}
+    {call: "gh api user", replies: [(reply "octo-dev\n")]}
+    {call: "gh api graphql", replies: [(reply (open --raw ($SCRIPTS | path join fixtures read-heads.checked.json)))]}
+    {call: $"gh api repos/($REPO)/contents/AGENTS.md", replies: [(github-refusal 404 "Not Found")]}
+    {call: $"gh api repos/($REPO)/contents/CONTRIBUTING.md", replies: [(github-refusal 404 "Not Found")]}
+    ...(protection-answers (reply $RULESET) (not-protected))
+    {call: $"gh api repos/($REPO)", replies: [(reply ($REPO_VIEW | to json))]}
+  ]
+  let given = $options.answers? | default [] | each {|answer| $answer | update call { str replace "<home>" $home } }
+  let kept = $defaults | where {|answer| not ($given | any {|replacing| $answer.call starts-with $replacing.call }) }
+  let is_git_stood_in = $options.stand_in_git? | default false
+  write-stand-in $folder ($given ++ $kept) --names (if $is_git_stood_in { [orca gh chezmoi git] } else { [orca gh chezmoi] })
+  let rows = {repos: {$REPO: {}}} | merge ($options.rows? | default {})
+  let policy_text = $options.policy_text? | default (with-rows $rows | update factory.source_dir $source | to toml)
+  $policy_text | save $"($folder)/policy.toml"
+
+  let run = with-env ({GIT_CONFIG_GLOBAL: $git_config} | merge (path-first $folder)) {
+    let inherited = $env | columns | where {|name|
+      $name in [CLAUDE_CODE_EFFORT_LEVEL ANTHROPIC_MODEL CLAUDE_CODE_SUBAGENT_MODEL] or $name =~ '^ANTHROPIC_DEFAULT_\w+_MODEL$'
+    }
+    for name in $inherited { hide-env $name }
+    load-env ($options.env? | default {})
+    run-ext $nu.current-exe [
+      "--no-config-file" $DOCTOR ...$arguments "--policy" $"($folder)/policy.toml" "--home" $home
+      "--orca" (stand-in-path $folder orca) "--gh" (stand-in-path $folder gh) "--chezmoi" (stand-in-path $folder chezmoi)
+      ...(if $is_git_stood_in { ["--git" (stand-in-path $folder git)] } else { [] })
+    ]
+  }
+  $run | merge {
+    lines: ($run.stdout | lines)
+    calls: (calls-in $folder | each { str join " " | str replace --all '\' '/' })
+    home: $home
+    bot: $"($home)/.orca/bots/munt-machine"
+    source: $source
+    clone: $clone_path
+  }
+}
+
+# The options of `run-doctor` that break every check at once, each by its own fixture.
+def broken-options []: nothing -> record {
+  {
+    answers: [
+      {call: "orca --version", replies: [(reply "1.4.999\n")]}
+      {call: "gh auth status", replies: [(reply "" 1 "You are not logged into any GitHub hosts. To log in, run: gh auth login\n")]}
+      {call: $"chezmoi verify (doctor-cfg)", replies: [(reply "" 1 "chezmoi: policy.toml has changed since chezmoi last wrote it\n")]}
+      {call: "orca agent list --state waiting", replies: [(agents-of [chat-job])]}
+      ...(protection-answers (upgrade-plan) (upgrade-plan))
+    ]
+    files: {
+      ".orca/bots/munt-machine/bot.json": null
+      ".orca/bots/munt-machine-2/bot.json": "{}"
+      ".orca/bots/munt-machine/SOUL.md": (1..2501 | each { "x" } | str join)
+      ".orca/bots/munt-machine/skills/extra/SKILL.md": "Extra.\n"
+      ".claude/skills/factory-worker/roles/stray.md": "Stray.\n"
+      ".claude/settings.json": ({maxEffortLevel: high, availableModels: [opus], env: {CLAUDE_CODE_SUBAGENT_MODEL: sonnet}} | to json)
+    }
+    managed: {|targets| $targets | where {|target| not ($target ends-with "/SOUL.md") } }
+    rows: {repos: {$REPO: {}, "octo-dev/gadgets": {landing: auto}}, owners: {"octo-labs": {landing: auto}}}
+    ignore: ""
+    source: behind
+    env: {ANTHROPIC_MODEL: opus}
+  }
+}
+
+# The line each check prints in a run with `broken-options`.
+def broken-lines [run: record]: nothing -> list<string> {
+  let others = routing-models $env.SHIPPED_POLICY | where {|model| $model != "opus" }
+  let bot = $run.bot
+  [
+    "1. warning: Orca is 1.4.999; the factory was tested on 1.4.316"
+    "4. gh is not signed in: You are not logged into any GitHub hosts. To log in, run: gh auth login"
+    $"5. ($bot)/SOUL.md is not managed"
+    $"5. (doctor-cfg) drifted: chezmoi: policy.toml has changed since chezmoi last wrote it"
+    $"6. ($bot)/bot.json is missing"
+    $"6. ($bot)-2 exists: Orca made a second bot folder"
+    $"7. ($bot)/SOUL.md has 2501 characters, over 2500"
+    $"8. the dotfiles source in ($run.source) is behind origin/main: pull it"
+    $"10. ($bot)/skills/extra is not managed"
+    $"10. ($run.home)/.claude/skills/factory-worker/roles/stray.md is not managed"
+    "13. the policy row of the owner octo-labs is invalid"
+    "13. the policy row of octo-dev/gadgets is invalid"
+    "23d. ANTHROPIC_MODEL is set in the environment: it outranks the routing table"
+    "23d. maxEffortLevel in settings.json is high, below xhigh"
+    $"23d. availableModels in settings.json leaves out ($others | str join ', ')"
+    "23d. warning: CLAUDE_CODE_SUBAGENT_MODEL is set in settings.json"
+    "25. the chat 'Job: octo-dev/widgets' of Munt Machine waits on a person"
+    $"26. warning: ($REPO): the default branch main is unprotected: its plan offers no branch protection"
+    $"27. ($REPO): git does not ignore a file named NUL in ($run.clone)"
+  ]
+}
+
+def doctor-cases []: nothing -> list<any> {
+  [
+    {name: "doctor: each check prints its line from a fixture, and a failing one stops none of the rest", run: {||
+      let clean = run-doctor []
+      assert equal [$clean.exit_code $clean.stdout] [0 ""] $clean.stderr
+      let broken = run-doctor [] (broken-options)
+      assert equal $broken.lines (broken-lines $broken) $broken.stderr
+      assert equal $broken.exit_code 1
+    }}
+    {name: "doctor: a check that cannot run prints its line and the rest still run", run: {||
+      let down = run-doctor [] {answers: [{call: "", replies: [(reply "" 1 "down\n")]}]}
+      assert equal $down.lines [
+        "1. orca --version failed: down" "4. gh is not signed in: down" "5. could not run: chezmoi managed failed: down"
+        "10. could not run: chezmoi managed failed: down" "25. could not run: orca exited 1: down"
+        "26. warning: branch protection was not read: gh api user failed: down" "27. could not run: gh api user failed: down"
+      ] $down.stderr
+      assert equal $down.exit_code 1
+    }}
+    {name: "doctor: a policy that does not load prints its cause first and runs only the checks that do not read it", run: {||
+      let unread = run-doctor [] {policy_text: "[factory\n"}
+      assert equal [$unread.exit_code ($unread.lines | length)] [1 1] $unread.stdout
+      assert ($unread.lines.0 starts-with "13. The policy file ") $unread.lines.0
+      assert equal $unread.calls ["gh auth status"]
+      let signed_out = {call: "gh auth status", replies: [(reply "" 1 "not logged in\n")]}
+      let quiet = run-doctor ["--quiet"] {policy_text: "[factory\n", answers: [$signed_out]}
+      assert equal ($quiet.lines | length) 2 $quiet.stdout
+      assert ($quiet.lines.0 starts-with "13. The policy file ") $quiet.lines.0
+      assert equal $quiet.lines.1 "4. gh is not signed in: not logged in"
+    }}
+    {name: "doctor: a warning alone exits 0; any failure exits 1", run: {||
+      let newer = {call: "orca --version", replies: [(reply "1.4.999\n")]}
+      let warned = run-doctor [] {answers: [$newer], source: offline}
+      assert equal $warned.exit_code 0 $warned.stderr
+      assert equal ($warned.lines | length) 2 $warned.stdout
+      assert equal $warned.lines.0 "1. warning: Orca is 1.4.999; the factory was tested on 1.4.316"
+      assert ($warned.lines.1 starts-with "8. warning: the dotfiles source could not reach origin: ") $warned.lines.1
+      let refused = github-refusal 502 "Server Error" | update stderr { $in + "Try again later.\n" }
+      let unread = run-doctor [] {answers: (protection-answers $refused (not-protected))}
+      assert equal [$unread.exit_code $unread.lines] [0 [
+        $"26. warning: ($REPO): GitHub did not say how the branch is protected: gh: Server Error \(HTTP 502\) Try again later."
+      ]]
+      let missing = run-doctor [] {source: missing}
+      assert equal [$missing.exit_code $missing.lines] [1 [$"8. the dotfiles source ($missing.source) is missing"]]
+      let signed_out = {call: "gh auth status", replies: [(reply "" 1 "not logged in\n")]}
+      let failed = run-doctor [] {answers: [$newer $signed_out]}
+      assert equal [$failed.exit_code $failed.lines] [1 ["1. warning: Orca is 1.4.999; the factory was tested on 1.4.316" "4. gh is not signed in: not logged in"]]
+    }}
+    {name: "doctor --quiet: failures first, then warnings, cut at five with \"and <n> more\"", run: {||
+      let quiet = run-doctor ["--quiet"] (broken-options)
+      let expected = broken-lines $quiet
+      assert equal $quiet.exit_code 1
+      assert equal $quiet.lines [...($expected | slice 1..4) $"and (($expected | length) - 4) more: run doctor.nu"]
+      let newer = {call: "orca --version", replies: [(reply "1.4.999\n")]}
+      let signed_out = {call: "gh auth status", replies: [(reply "" 1 "not logged in\n")]}
+      let short = run-doctor ["--quiet"] {answers: [$newer $signed_out]}
+      assert equal $short.lines ["4. gh is not signed in: not logged in" "1. warning: Orca is 1.4.999; the factory was tested on 1.4.316"]
+      let findings = 1..5 | each {|check| {check: $"($check)", level: fail, text: "broken"} }
+      assert equal (doctor-lines $findings true | length) 5
+      assert equal (doctor-lines ($findings | append {check: "6", level: warn, text: "old"}) true | last) "and 2 more: run doctor.nu"
+    }}
+    {name: "doctor --repo: each line; protection by a ruleset, by classic protection, none (404), and a private plan (403)", run: {||
+      let agents_file = {call: $"gh api repos/($REPO)/contents/AGENTS.md", replies: [(reply "# Agents\n\nRun the tests.\nNever force-push; push a branch and open a PR.\n")]}
+      let ruleset = run-doctor ["--repo" $REPO] {answers: [$agents_file]}
+      assert equal $ruleset.exit_code 0 $ruleset.stderr
+      assert equal $ruleset.lines [
+        "CI: runs on main" "AGENTS.md: present" "visibility: private" "Dependabot alerts: off"
+        "squash merge commit: title COMMIT_OR_PR_TITLE, message COMMIT_MESSAGES" "delete branch on merge: on"
+        "default branch main: protected against force pushes and deletion by a ruleset"
+        "AGENTS.md:4: Never force-push; push a branch and open a PR."
+      ]
+      assert-reads-only $ruleset
+      let kinds = [
+        [rules classic words];
+        [(reply "[]") (reply $CLASSIC) "protected against force pushes and deletion by classic protection"]
+        [(reply "[]") (not-protected) "none set"]
+        [(upgrade-plan) (upgrade-plan) "unprotected: its plan offers no branch protection"]
+        [(reply "[]") (upgrade-plan) "unprotected: its plan offers no branch protection"]
+        [(reply '[{"type":"deletion"}]') (not-protected) "allows force pushes or deletion"]
+        [(reply "[]") (reply ($CLASSIC | str replace '"allow_deletions":{"enabled":false}' '"allow_deletions":{"enabled":true}')) "allows force pushes or deletion"]
+      ]
+      for kind in $kinds {
+        let run = run-doctor ["--repo" $REPO] {answers: (protection-answers $kind.rules $kind.classic)}
+        assert equal $run.exit_code 0 $run.stderr
+        assert equal ($run.lines | length) 7
+        assert equal [$run.lines.1 $run.lines.6] ["AGENTS.md: missing" $"default branch main: ($kind.words)"]
+      }
+      let unread = run-doctor ["--repo" $REPO] {answers: (protection-answers (github-refusal 502 "Server Error") (not-protected))}
+      assert equal [$unread.exit_code $unread.stdout] [1 ""]
+      assert ($unread.stderr has "GitHub did not say how the branch is protected: gh: Server Error (HTTP 502)") $unread.stderr
+      let public = run-doctor ["--repo" $REPO] {answers: [
+        ...(protection-answers (reply "[]") (upgrade-plan))
+        {call: $"gh api repos/($REPO)/contents", replies: [(github-refusal 404 "Not Found")]}
+        {call: $"gh api repos/($REPO)", replies: [(reply ($REPO_VIEW | merge {visibility: public, private: false} | to json))]}
+      ]}
+      assert equal [$public.exit_code $public.stdout] [1 ""]
+      assert ($public.stderr has "GitHub did not say how the branch is protected: gh: Upgrade to GitHub Pro") $public.stderr
+    }}
+    {name: "doctor: check 5 compares paths with / and names a missing and a drifted target", run: {||
+      let run = run-doctor [] {
+        managed: {|targets| $targets | where {|target| not ($target ends-with "/SOUL.md") } | str replace --all '/' '\' }
+        answers: [{call: "chezmoi verify <home>/.orca/bots/munt-machine/.claude/settings.json", replies: [(reply "" 1)]}]
+      }
+      assert equal $run.lines [
+        $"5. ($run.bot)/SOUL.md is not managed" $"5. ($run.bot)/.claude/settings.json drifted: exit 1"
+      ] $run.stderr
+      assert equal $run.exit_code 1
+      let verified = $run.calls | where {|call| $call starts-with "chezmoi verify " } | each { str replace "chezmoi verify " "" }
+      assert equal ($verified | length) 5
+    }}
+    {name: "doctor: check 25 names a bot chat that waits, and ignores other agents", run: {||
+      let run = run-doctor [] {answers: [
+        {call: "orca agent list --state waiting", replies: [(agents-of [other-session chat-job])]}
+        {call: "orca agent list --state blocked", replies: [(agents-of [chat-elsewhere])]}
+      ]}
+      assert equal $run.lines ["25. the chat 'Job: octo-dev/widgets' of Munt Machine waits on a person"] $run.stderr
+      let others = run-doctor [] {answers: [{call: "orca agent list", replies: [(agents-of [other-session chat-elsewhere])]}]}
+      assert equal [$others.exit_code $others.lines] [0 []] $others.stderr
+      assert equal ($others.calls | where {|call| $call starts-with "orca agent list" }) [
+        "orca agent list --state waiting --json" "orca agent list --state blocked --json"
+      ]
+      let blocked = run-doctor [] {answers: [{call: "orca agent list --state blocked", replies: [(agents-of [chat-home])]}]}
+      assert equal $blocked.lines ["25. the chat 'Home' of Munt Machine waits on a person"] $blocked.stderr
+      let cut = run-doctor [] {answers: [{call: "orca agent list --state waiting", replies: [(accepted {agents: [], truncated: true})]}]}
+      assert equal [$cut.exit_code $cut.lines] [0 ["25. warning: orca agent list --state waiting was cut short: a chat that waits may not show"]]
+    }}
+    {name: "doctor: check 15 names the path it searched for bash, and a git --exec-path that fails", run: {||
+      let exec_path = $"($env.CASE_FOLDERS | slashed-path)/no-git/mingw64/libexec/git-core"
+      let searched = run-doctor [] {stand_in_git: true, answers: [{call: "git --exec-path", replies: [(reply $"($exec_path)\n")]}]}
+      let failing = run-doctor [] {stand_in_git: true, answers: [{call: "git --exec-path", replies: [(reply "" 1 "git: broken\n")]}]}
+      let fifteen = {|run| $run.lines | where {|line| $line starts-with "15. " } }
+      if $nu.os-info.name == "windows" {
+        assert equal (do $fifteen $searched) [$"15. No bin/bash.exe in any folder above ($exec_path)."] $searched.stdout
+        assert equal (do $fifteen $failing) ["15. git --exec-path failed: git: broken"] $failing.stdout
+      } else {
+        assert equal [(do $fifteen $searched) (do $fifteen $failing)] [[] []]
+      }
+    }}
+    {name: "doctor: check 27 tells exit 1 from exit 128", run: {||
+      let not_ignored = run-doctor [] {ignore: ""}
+      assert equal $not_ignored.lines [$"27. ($REPO): git does not ignore a file named NUL in ($not_ignored.clone)"] $not_ignored.stderr
+      let gone = $"($env.CASE_FOLDERS | slashed-path)/no-such-clone"
+      let unread = run-doctor [] {clone_path: $gone}
+      assert equal $unread.lines [$"27. ($REPO): git could not read the clone at ($gone)"] $unread.stderr
+    }}
+    {name: "doctor: makes no write (the stand-in's calls hold reads only)", run: {||
+      let clean = run-doctor []
+      assert-reads-only $clean
+      for command in [orca gh chezmoi] { assert ($clean.calls | any {|call| $call starts-with $"($command) " }) $command }
+      let broken = run-doctor [] (broken-options)
+      assert-reads-only $broken
+      assert equal ($broken.calls | where {|call| $call starts-with "chezmoi " } | each { split row " " | first 2 } | uniq) [[chezmoi managed] [chezmoi verify]]
+    }}
+    {name: "doctor: check 23d takes the environment and settings.json, and warns of the other model variables", run: {||
+      let models = [opus sonnet]
+      assert equal (effort-setting-lines {} null $models) []
+      assert (is-model-allowed opus [claude-opus-5-5])
+      assert (is-model-allowed claude-haiku-5-5 [haiku])
+      assert not (is-model-allowed claude-haiku-5-5 [claude-haiku-4-5])
+      assert not (is-model-allowed sonnet [opus claude-opus-5-5])
+      assert equal (effort-setting-lines {} {availableModels: [claude-opus-5-5 sonnet]} $models) []
+      assert equal (effort-setting-lines {} {maxEffortLevel: xhigh, availableModels: [opus sonnet haiku]} $models) []
+      let lines = effort-setting-lines {CLAUDE_CODE_EFFORT_LEVEL: low, ANTHROPIC_DEFAULT_OPUS_MODEL: x} {
+        maxEffortLevel: max, env: {CLAUDE_CODE_EFFORT_LEVEL: low, ANTHROPIC_MODEL: opus}
+      } $models
+      assert equal $lines [
+        {level: fail, text: "CLAUDE_CODE_EFFORT_LEVEL is set in the environment and settings.json: it outranks the routing table"}
+        {level: fail, text: "ANTHROPIC_MODEL is set in settings.json: it outranks the routing table"}
+        {level: warn, text: "ANTHROPIC_DEFAULT_OPUS_MODEL is set in the environment"}
+      ]
+    }}
+    {name: "bash resolver: finds bin/bash.exe above git --exec-path, and names the path searched when it does not", run: {||
+      let root = mktemp --tmpdir-path $env.CASE_FOLDERS --directory | slashed-path
+      let exec_path = $"($root)/Git/mingw64/libexec/git-core"
+      mkdir $exec_path
+      assert equal (error-of { find-bash $exec_path }) $"No bin/bash.exe in any folder above ($exec_path)."
+      mkdir $"($root)/Git/bin"
+      "" | save $"($root)/Git/bin/bash.exe"
+      assert equal (find-bash ($exec_path | str replace --all '/' '\')) $"($root)/Git/bin/bash.exe"
+      assert equal (find-bash $"($exec_path)/") $"($root)/Git/bin/bash.exe"
+    }}
+  ]
+}
+
 def main [] {
   let folder = mktemp --tmpdir --directory | path expand
   let policy_file = $folder | path join policy.toml
@@ -6334,6 +6700,7 @@ def main [] {
     (brief-header-cases) (land-cases) (adapter-cases)
     (stand-in-cases) (refusal-cases) (upkeep-cases) (ownership-cases) (intake-cases) (record-cases) (next-cases) (worker-cases) (look-first-cases) (push-guard-cases) (followup-cases)
     (wait-cases) (second-job-cases) (owner-words-cases) (issue-cases) (definition-cases) (ask-cases) (landing-cases) (closing-cases) (answered-cases) (changed-output-cases) (dry-run-cases) (usage-cases)
+    (doctor-cases)
   ] | flatten
   let failures = $cases | par-each --keep-order {|case|
     try { do $case.run; null } catch {|problem| {name: $case.name, problem: ($problem.rendered? | default $problem.msg)} }

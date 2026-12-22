@@ -7,8 +7,8 @@
 
        repos.local.toml comes last. It is the owner's own file beside the rendered
        policy, outside git, and holds [repos."<owner>/<name>"] tables and one
-       [rates] table. The names of its repos are listed as local_repos, so the
-       scripts can tell them from the reviewed rows. */ -}}
+       [rates] table. The names of its repos are listed as local_repos, so a
+       reader of the rendered policy can tell them from the reviewed rows. */ -}}
 {{- $layerDirs := list -}}
 {{- range $layer := .layerList -}}
 {{-   $layerDirs = append $layerDirs (joinPath $.chezmoi.sourceDir "dot_config/nix-darwin/modules" $layer) -}}

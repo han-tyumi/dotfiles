@@ -18,7 +18,7 @@ const INCOMPLETE_LIST = "(file list incomplete)"
 
 # The values a policy row may give each key that has a fixed set of them.
 const POLICY_CHOICES = {
-  landing: [ask auto excluded]
+  landing: [ask excluded]
   intake: [true false]
   merge_method: [squash merge rebase]
   events: [auto off]
@@ -35,9 +35,6 @@ const REPO_ONLY_KEYS = [check_command changelog title_pattern lens_extra]
 
 # The owner's answers that refuse a merge the owner agreed to before.
 const REFUSALS = ["Do not merge" "Leave it open" "Stop" "Cancel"]
-
-# The options with which the owner lets a job go on.
-const GO_AHEADS = [Merge Resume Retry "Try again" "Allow one more round" "Review it" "Land anyway"]
 
 # Caps that no policy key sets.
 const FIXED_CAPS = {fix: 1, checks: 2, conflict: 2, escalation: 1, dod: 2, header: 1, nudge: 1}
@@ -165,12 +162,10 @@ export def policy-for [policy: record, repo: string, context: record]: nothing -
     | reduce --fold $policy.defaults {|row, merged| $merged | merge $row }
 
   let system = if $context.os == "macos" { "darwin" } else { $context.os }
-  let is_local = $name in ($policy.factory.local_repos | each { lowercase })
   let is_valid = (
     (has-known-keys $owner_row $OWNER_ROW_KEYS)
     and (has-known-keys $repo_row ($OWNER_ROW_KEYS ++ $REPO_ONLY_KEYS))
     and (has-known-values $merged)
-    and not ($is_local and $merged.landing == "auto")
   )
   let is_owned = (
     $owner in ($policy.factory.owners | append $context.login | each { lowercase })
@@ -1521,18 +1516,13 @@ export def unchanged-report [state: record, sha: string]: nothing -> any {
 # What `land` may do with a job's pull request: `refuse` (with a `reason`), `merge`,
 # `raise` (the merge ask), `asked` or `declined`, with the reviewed `sha`.
 #
-# `context` is {policy, verified}: the repo's policy, and whether the rendered policy
-# file is the one chezmoi would write.
+# `context` is {policy}: the repo's policy.
 #
 # A refusal by the owner holds until a merge ask at this head is raised after it. Nothing
 # merges while another ask is open, while a record is disputed or words of the owner wait for
 # a worker, or on a `Merge` that a newer start, follow-up, note or ask about a missed line has
 # left behind. An ask is a merge ask only when its question is the one that names the pull
 # request and the head.
-#
-# Without a `Merge`, Orca must hold `Risk: none` from the newest implementer and the newest
-# reviewer, and neither the newest ask nor the one at this head may have been answered in the
-# owner's own words.
 export def land-decision [state: record, pr: record, context: record]: nothing -> record {
   let verdict = newest-verdict $state
   let sha = $verdict.sha?
@@ -1567,26 +1557,7 @@ export def land-decision [state: record, pr: record, context: record]: nothing -
   let asked_at = $ask.order? | default (-1)
   if ($state.refusals | any {|refusal| $refusal.order > $asked_at }) { return {decision: declined, sha: $sha} }
 
-  let last_asked = $state.asks | where code != null | last
   let is_other_ask_open = $state.question != null and $state.question != $ask.id?
-  let risks = [implement review] | each {|role|
-    let worker = $state.dispatches | where role == $role | last
-    if $worker == null { "missing" } else { sent-value (sent-by $state.links $worker.dispatch) Risk }
-  }
-  if (
-    $context.policy.landing == "auto"
-    and $state.question == null
-    and $pr.checks == "pass"
-    and ($pr.protected_hits | is-empty)
-    and ($risks | all {|risk| $risk == "none" })
-    and ($state.undelivered_notes | is-empty)
-    and $context.verified
-    and $ask.answer?.text? in [null Merge]
-    and $last_asked.answer?.text? in [null ...$GO_AHEADS]
-  ) {
-    return {decision: merge, sha: $sha}
-  }
-
   let sent_since = $state.dispatches ++ $state.followups ++ $state.notes ++ ($state.asks | where code == "dod")
     | where {|comment| $comment.order > ($ask.answer?.order? | default $asked_at) }
   let is_outdated = $sent_since ++ $state.undelivered_notes | is-not-empty
@@ -2072,6 +2043,137 @@ export def gh-output [gh: string, arguments: list<string>]: nothing -> string {
   let run = run-ext $gh $arguments
   if $run.exit_code != 0 { error make {msg: $"gh ($arguments | first 2 | str join ' ') failed: ($run.stderr | str trim)"} }
   $run.stdout
+}
+
+# Git's own bash on Windows: `bin/bash.exe` under the first folder above `exec_path` (what
+# `git --exec-path` prints) that holds one. Raises, naming the path searched, when none does.
+export def find-bash [exec_path: string]: nothing -> any {
+  let start = $exec_path | str trim | str replace --all '\' '/' | str trim --right --char '/'
+  mut folder = $start
+  loop {
+    let candidate = $"($folder)/bin/bash.exe"
+    if ($candidate | path exists) { return $candidate }
+    let parent = $folder | path dirname | str replace --all '\' '/'
+    if $parent == $folder or $parent == "" { break }
+    $folder = $parent
+  }
+  error make {msg: $"No bin/bash.exe in any folder above ($start)."}
+}
+
+# The HTTP status GitHub gave a `gh api` call that failed, from the body `gh` printed, or null.
+export def api-status [run: record]: nothing -> any {
+  let body = try { $run.stdout | from json } catch { null }
+  if ($body | describe) starts-with "record" and $body.status? != null { $body.status | into string } else { null }
+}
+
+# Whether a default branch is protected against force pushes and deletion, from the two
+# reads of `gh api`: `rules` from `repos/<repo>/rules/branches/<branch>` (rulesets) and
+# `classic` from `repos/<repo>/branches/<branch>/protection`, each {exit_code, stdout,
+# stderr}. A 403 means the plan offers no protection only on a `--private` repo. Returns
+# {protected, words}; raises with GitHub's message when a read failed for another reason.
+export def branch-protection [rules: record, classic: record, --private]: nothing -> record {
+  let rule_types = if $rules.exit_code == 0 {
+    let listed = try { $rules.stdout | from json } catch { null }
+    if ($listed | describe) =~ '^(list|table)' { $listed | each {|rule| $rule.type? } } else { [] }
+  } else { [] }
+  let by_ruleset = "non_fast_forward" in $rule_types and "deletion" in $rule_types
+  let settings = if $classic.exit_code == 0 { try { $classic.stdout | from json } catch { {} } } else { {} }
+  let by_classic = (
+    $settings.allow_force_pushes?.enabled? == false and $settings.allow_deletions?.enabled? == false
+  )
+  let statuses = [(api-status $rules) (api-status $classic)]
+  let is_classic_read = $classic.exit_code == 0 or (api-status $classic) == "404"
+  if $by_ruleset {
+    {protected: true, words: "protected against force pushes and deletion by a ruleset"}
+  } else if $by_classic {
+    {protected: true, words: "protected against force pushes and deletion by classic protection"}
+  } else if $private and "403" in $statuses {
+    {protected: false, words: "unprotected: its plan offers no branch protection"}
+  } else if $rules.exit_code == 0 and $is_classic_read {
+    let is_set = ($rule_types | is-not-empty) or $classic.exit_code == 0
+    {protected: false, words: (if $is_set { "allows force pushes or deletion" } else { "none set" })}
+  } else {
+    let failed = if $rules.exit_code != 0 { $rules } else { $classic }
+    error make {msg: $"GitHub did not say how the branch is protected: ($failed.stderr | str trim)"}
+  }
+}
+
+# The family of a model: an alias as it is, and `opus` for a full id such as `claude-opus-5-5`.
+def model-family [model: string]: nothing -> string {
+  $model | parse --regex '^claude-(?<family>[a-z]+)-' | get -o 0.family | default $model
+}
+
+# Whether `availableModels` lets a model of the table run: its own name, or, when either
+# side is an alias, a name of the same family.
+export def is-model-allowed [model: string, allowed: list<string>]: nothing -> bool {
+  let is_alias = {|name| not ($name starts-with "claude-") }
+  $model in $allowed or ($allowed | any {|name|
+    (model-family $name) == (model-family $model) and ((do $is_alias $name) or (do $is_alias $model))
+  })
+}
+
+# Whether an `[owners]` row is valid on its own: its keys, and the values it gives the defaults.
+export def is-valid-owner-row [policy: record, owner: string]: nothing -> bool {
+  let row = table-row $policy.owners? ($owner | lowercase)
+  (has-known-keys $row $OWNER_ROW_KEYS) and (has-known-values ($policy.defaults | merge ($row | default {})))
+}
+
+# Every model the routing table, the lead and the runs name.
+export def routing-models [policy: record]: nothing -> list<string> {
+  let rows = $policy.routing? | default {} | values | each { values } | flatten
+  let models = $rows | each {|row| [$row.model? $row.fallback_model?] } | flatten
+  $models | append [$policy.lead?.model? $policy.runs?.model?] | compact | uniq
+}
+
+# The lines of doctor check 23 step d, each {level, text}: `environment` is the doctor's own,
+# `settings` the parsed `~/.claude/settings.json` or null, `models` those of `routing-models`.
+export def effort-setting-lines [environment: record, settings: any, models: list<string>]: nothing -> list<any> {
+  let settings_env = $settings.env? | default {}
+  let set_in = {|name|
+    [
+      (if ($environment | get -o $name) != null { "the environment" })
+      (if ($settings_env | get -o $name) != null { "settings.json" })
+    ] | compact
+  }
+  let outranking = [CLAUDE_CODE_EFFORT_LEVEL ANTHROPIC_MODEL] | each {|name|
+    let places = do $set_in $name
+    if ($places | is-not-empty) { {level: fail, text: $"($name) is set in ($places | str join ' and '): it outranks the routing table"} }
+  }
+  let efforts = [low medium high xhigh max]
+  let ceiling = $settings.maxEffortLevel? | default null
+  let low_ceiling = if $ceiling != null and ($efforts | enumerate | where item == $ceiling | get -o 0.index | default (-1)) < 3 {
+    {level: fail, text: $"maxEffortLevel in settings.json is ($ceiling), below xhigh"}
+  }
+  let allowed = $settings.availableModels? | default null
+  let left_out = if $allowed != null { $models | where {|model| not (is-model-allowed $model $allowed) } } else { [] }
+  let model_line = if ($left_out | is-not-empty) {
+    {level: fail, text: $"availableModels in settings.json leaves out ($left_out | str join ', ')"}
+  }
+  let names = ($environment | columns) ++ ($settings_env | columns) | uniq
+  let others = $names | where {|name| $name == "CLAUDE_CODE_SUBAGENT_MODEL" or ($name =~ '^ANTHROPIC_DEFAULT_\w+_MODEL$') } | sort
+  let other_lines = $others | each {|name| {level: warn, text: $"($name) is set in (do $set_in $name | str join ' and ')"} }
+  $outranking ++ [$low_ceiling $model_line] | compact | append $other_lines
+}
+
+# The lines a doctor run prints, from its findings {check, level, text} in check order. With
+# `quiet`, failures and then warnings, at most five lines.
+export def doctor-lines [findings: list<any>, quiet: bool]: nothing -> list<string> {
+  let shown = if $quiet {
+    ($findings | where level == fail) ++ ($findings | where level == warn)
+  } else { $findings }
+  let lines = $shown | each {|finding|
+    if $finding.level == "warn" { $"($finding.check). warning: ($finding.text)" } else { $"($finding.check). ($finding.text)" }
+  }
+  if $quiet and ($lines | length) > 5 {
+    $lines | first 4 | append $"and (($lines | length) - 4) more: run doctor.nu"
+  } else { $lines }
+}
+
+# The lines of a repo's file that mention pushing, as `<name>:<line number>: <text>`.
+export def push-lines [name: string, text: string]: nothing -> list<string> {
+  $text | lines | enumerate | where {|line| $line.item =~ '(?i)\bpush' } | each {|line|
+    $"($name):($line.index + 1): ($line.item | str trim)"
+  }
 }
 
 # Reads what an `orca --json` command printed, as {ok, result, error}. The exit code is
