@@ -2171,15 +2171,26 @@ def adapter-cases []: nothing -> list<any> {
     {name: "work-records: one record per dispatch, a missing idle is not idle", run: {||
       let result = fixture "work-list.json" | get result
       assert equal (work-records $result | sort-by dispatch) ([
-        [dispatch state idle];
-        [ctx_ce9762753db0 working true] [ctx_14e34fef4897 completed false] [ctx_05dfa06a30e1 completed false]
+        [dispatch state idle settled started_at];
+        [ctx_ce9762753db0 working true false 2026-12-20T02:37:17+00:00]
+        [ctx_14e34fef4897 completed false true 2026-12-20T02:37:12+00:00]
+        [ctx_05dfa06a30e1 completed false true 2026-12-19T23:42:04+00:00]
       ] | sort-by dispatch)
       assert-changed dispatchId {|| work-records ($result | reject items.0.dispatchId) }
       assert-changed items {|| work-records {} }
     }}
     {name: "work-records: idle when any of a dispatch's rows is", run: {||
       let result = {items: [{dispatchId: ctx_1, state: working} {dispatchId: ctx_1, state: working, idle: true}]}
-      assert equal (work-records $result) [[dispatch state idle]; [ctx_1 working true]]
+      assert equal (work-records $result) [[dispatch state idle settled started_at]; [ctx_1 working true false null]]
+    }}
+    {name: "work-records: settled when any row of a dispatch is, and started at its earliest row", run: {||
+      let result = {items: [
+        {dispatchId: ctx_1, state: working, startedAt: 1767603600000} {dispatchId: ctx_1, state: failed, startedAt: 1767600000000}
+      ]}
+      assert equal (work-records $result | select settled started_at) [[settled started_at]; [true 2026-01-05T08:00:00+00:00]]
+    }}
+    {name: "work-records: a stopped row is not settled", run: {||
+      assert equal (work-records {items: [{dispatchId: ctx_1, state: stopped}]} | get settled) [false]
     }}
     {name: "list-automations: a fired reminder is apart", run: {||
       let result = fixture "automations-list.json" | get result
@@ -6301,13 +6312,14 @@ const DOCTOR = path self ../../dot_config/orca-factory/doctor.nu
 # The calls with which the doctor only reads. A `gh api` call is a read unless it names a
 # method or a field; the one GraphQL query of `read-heads` is a read too.
 const DOCTOR_READS = [
-  "orca --version" "orca bot chats" "orca agent list" "orca repo list" "gh auth status" "gh api " "gh run list"
+  "orca --version" "orca bot chats" "orca agent list" "orca repo list" "orca bot work list" "orca bot item list"
+  "orca bot item show" "orca auth status" "orca automations trigger-options" "gh auth status" "gh api " "gh run list"
   "chezmoi managed" "chezmoi verify"
 ]
 
 def assert-reads-only [run: record] {
   for call in $run.calls {
-    assert ($DOCTOR_READS | any {|read| $call starts-with $read }) $call
+    assert (($call ends-with " --help") or ($DOCTOR_READS | any {|read| $call starts-with $read })) $call
     let is_query = $call starts-with "gh api graphql -f query=query {"
     assert ($is_query or not ($call =~ '\s(-X|--method|-f|-F|--field|--raw-field|--input)(\s|=|$)')) $call
   }
@@ -6352,6 +6364,42 @@ def not-protected []: nothing -> record { github-refusal 404 "Branch not protect
 
 def upgrade-plan []: nothing -> record {
   github-refusal 403 "Upgrade to GitHub Pro or make this repository public to enable this feature."
+}
+
+# A help of Orca that names these flags, and for `orchestration send` what it says of a status.
+def help-text [command: string, flags: list<string>]: nothing -> string {
+  let status = if $command == "orchestration send" {
+    "A status to the bot's own other chat is recorded on an item instead of delivered. Status never wakes.\n\n"
+  } else { "" }
+  let options = $flags | each {|flag| $"  ($flag) <value>\n" } | str join
+  $"Usage: orca ($command)\n\n($status)Options:\n($options)  --help\n"
+}
+
+def help-answer [command: string, flags: list<string>]: nothing -> record {
+  {call: $"orca ($command) --help", replies: [(reply (help-text $command $flags))]}
+}
+
+# What `orca automations trigger-options --source github` answers, with these connectors and
+# these events beside those Orca 1.4.316 lists, which name `ci_finished` in the guide alone.
+def trigger-options [connected: list<string>, added_events: list<string>]: nothing -> record {
+  let guide = "github: none of these start Munt Machine: github.ci_failed, github.ci_passed, github.ci_finished"
+  accepted {events: {github: ([issue_opened pr_opened pr_pushed pr_merged comment review_comment review mentioned review_requested assigned ci_failed] ++ $added_events)}, connected: $connected, guide: $guide}
+}
+
+# The day a row of `orca bot work list` started, as the doctor prints it.
+def started-on [row: record]: nothing -> string {
+  $row.startedAt * 1_000_000 | into datetime | format date '%Y-%m-%d'
+}
+
+# A row of `orca bot work list` for a dispatch, started this long ago.
+def work-row [dispatch: string, state: string, age: duration]: nothing -> record {
+  {dispatchId: $dispatch, state: $state, startedAt: (((date now) - $age | into int) // 1_000_000)}
+}
+
+# The stand-in's answers, as a list, for open items: item 3, which is no job, and these jobs.
+def open-job-items [jobs: list<int>]: nothing -> list<any> {
+  open-items ([{number: 3, steps: []}] ++ ($jobs | each {|number| {number: $number, steps: [$JOB]} }))
+  | items {|call, answer| {call: $call, replies: [$answer]} }
 }
 
 # The two protection reads of the test repo's main branch.
@@ -6406,8 +6454,13 @@ def run-doctor [arguments: list<string>, options: record = {}]: nothing -> recor
   if $options.source? == missing { rm --recursive $source }
   let clone_path = $options.clone_path? | default $clone.path
   let managed = if $options.managed? != null { do $options.managed (doctor-managed $home) } else { doctor-managed $home }
+  let heads = fixture read-heads.checked.json | update data.repository.hasVulnerabilityAlertsEnabled true
   let defaults = [
     {call: "orca --version", replies: [(reply "1.4.316\n")]}
+    {call: "orca bot work list", replies: [(accepted {items: [], botName: "Munt Machine", workspaces: []})]}
+    {call: "orca bot item list", replies: [(accepted {items: []})]}
+    {call: "orca auth status", replies: [(reply ({ok: true, result: {state: signed-in, storage: {kind: os-keychain}}} | to json))]}
+    {call: "orca automations trigger-options", replies: [(trigger-options [github webhook] [])]}
     {call: "gh auth status", replies: [(reply "github.com\n  Logged in to github.com account octo-dev (keyring)\n")]}
     {call: "chezmoi managed", replies: [(reply ($managed | each { $in + "\n" } | str join))]}
     {call: "chezmoi verify", replies: [(reply "")]}
@@ -6415,7 +6468,7 @@ def run-doctor [arguments: list<string>, options: record = {}]: nothing -> recor
     {call: "orca agent list", replies: [(agents-of [])]}
     {call: "orca repo list", replies: [(reply (fixture "repo-list.json" | update result.repos.0.path $clone_path | to json))]}
     {call: "gh api user", replies: [(reply "octo-dev\n")]}
-    {call: "gh api graphql", replies: [(reply (open --raw ($SCRIPTS | path join fixtures read-heads.checked.json)))]}
+    {call: "gh api graphql", replies: [(reply ($heads | to json))]}
     {call: $"gh api repos/($REPO)/contents/AGENTS.md", replies: [(github-refusal 404 "Not Found")]}
     {call: $"gh api repos/($REPO)/contents/CONTRIBUTING.md", replies: [(github-refusal 404 "Not Found")]}
     ...(protection-answers (reply $RULESET) (not-protected))
@@ -6423,8 +6476,15 @@ def run-doctor [arguments: list<string>, options: record = {}]: nothing -> recor
   ]
   let given = $options.answers? | default [] | each {|answer| $answer | update call { str replace "<home>" $home } }
   let kept = $defaults | where {|answer| not ($given | any {|replacing| $answer.call starts-with $replacing.call }) }
+
+  # A help call ends as no other does, so the helps come first and a given answer that
+  # begins like one leaves it alone; a given help takes the place of its default.
+  let given_helps = $given | where {|answer| $answer.call ends-with " --help" }
+  let replaced = $given_helps | each {|answer| $answer.call }
+  let helps = $HELP_FLAGS | each {|row| help-answer $row.command $row.flags } | where {|answer| $answer.call not-in $replaced }
+  let given_rest = $given | where {|answer| not ($answer.call ends-with " --help") }
   let is_git_stood_in = $options.stand_in_git? | default false
-  write-stand-in $folder ($given ++ $kept) --names (if $is_git_stood_in { [orca gh chezmoi git] } else { [orca gh chezmoi] })
+  write-stand-in $folder ($given_helps ++ $helps ++ $given_rest ++ $kept) --names (if $is_git_stood_in { [orca gh chezmoi git] } else { [orca gh chezmoi] })
   let rows = {repos: {$REPO: {}}} | merge ($options.rows? | default {})
   let policy_text = $options.policy_text? | default (with-rows $rows | update factory.source_dir $source | to toml)
   $policy_text | save $"($folder)/policy.toml"
@@ -6451,15 +6511,24 @@ def run-doctor [arguments: list<string>, options: record = {}]: nothing -> recor
   }
 }
 
-# The options of `run-doctor` that break every check at once, each by its own fixture.
+# The options of `run-doctor` that break every check at once, each by its own fixture, and
+# the `old_worker` row that breaks check 12.
 def broken-options []: nothing -> record {
+  let old_worker = work-row ctx_old working 8day
   {
+    old_worker: $old_worker
     answers: [
       {call: "orca --version", replies: [(reply "1.4.999\n")]}
       {call: "gh auth status", replies: [(reply "" 1 "You are not logged into any GitHub hosts. To log in, run: gh auth login\n")]}
       {call: $"chezmoi verify (doctor-cfg)", replies: [(reply "" 1 "chezmoi: policy.toml has changed since chezmoi last wrote it\n")]}
       {call: "orca agent list --state waiting", replies: [(agents-of [chat-job])]}
       ...(protection-answers (upgrade-plan) (upgrade-plan))
+      (help-answer "bot item set" [--ask --option --recommended --comment-file --note --done-means-file])
+      {call: "orca orchestration send --help", replies: [(reply (help-text "orchestration send" [--chat --item --type --body-file --thread-id] | str replace " Status never wakes." ""))]}
+      {call: "orca bot work list", replies: [(accepted {items: [$old_worker]})]}
+      ...(open-job-items [12] | update 2.replies { append (accepted {item: {number: 12}}) })
+      {call: "orca auth status", replies: [(reply ({ok: true, result: {state: signed-out}} | to json) 1)]}
+      {call: "gh api graphql", replies: [(reply (open --raw ($SCRIPTS | path join fixtures read-heads.checked.json)))]}
     ]
     files: {
       ".orca/bots/munt-machine/bot.json": null
@@ -6470,7 +6539,7 @@ def broken-options []: nothing -> record {
       ".claude/settings.json": ({maxEffortLevel: high, availableModels: [opus], env: {CLAUDE_CODE_SUBAGENT_MODEL: sonnet}} | to json)
     }
     managed: {|targets| $targets | where {|target| not ($target ends-with "/SOUL.md") } }
-    rows: {repos: {$REPO: {}, "octo-dev/gadgets": {landing: auto}}, owners: {"octo-labs": {landing: auto}}}
+    rows: {repos: {$REPO: {events: auto}, "octo-dev/gadgets": {landing: auto}}, owners: {"octo-labs": {landing: auto}}}
     ignore: ""
     source: behind
     env: {ANTHROPIC_MODEL: opus}
@@ -6478,11 +6547,12 @@ def broken-options []: nothing -> record {
 }
 
 # The line each check prints in a run with `broken-options`.
-def broken-lines [run: record]: nothing -> list<string> {
+def broken-lines [run: record, options: record]: nothing -> list<string> {
   let others = routing-models $env.SHIPPED_POLICY | where {|model| $model != "opus" }
   let bot = $run.bot
   [
     "1. warning: Orca is 1.4.999; the factory was tested on 1.4.316"
+    "2. orca bot item set --help lacks --force"
     "4. gh is not signed in: You are not logged into any GitHub hosts. To log in, run: gh auth login"
     $"5. ($bot)/SOUL.md is not managed"
     $"5. (doctor-cfg) drifted: chezmoi: policy.toml has changed since chezmoi last wrote it"
@@ -6492,8 +6562,14 @@ def broken-lines [run: record]: nothing -> list<string> {
     $"8. the dotfiles source in ($run.source) is behind origin/main: pull it"
     $"10. ($bot)/skills/extra is not managed"
     $"10. ($run.home)/.claude/skills/factory-worker/roles/stray.md is not managed"
+    $"12. the worker of ctx_old has been open since (started-on $options.old_worker)"
     "13. the policy row of the owner octo-labs is invalid"
     "13. the policy row of octo-dev/gadgets is invalid"
+    "14. factory.nu state --item 12 exited 10: Orca output changed: item show has no events."
+    $"18. warning: Dependabot alerts are off in ($REPO): the security detector is silent there"
+    "19. orca auth status reads signed-out, not signed-in"
+    "19. warning: Orca offers no github ci_finished event"
+    "20. warning: orca orchestration send --help no longer says 'Status never wakes'"
     "23d. ANTHROPIC_MODEL is set in the environment: it outranks the routing table"
     "23d. maxEffortLevel in settings.json is high, below xhigh"
     $"23d. availableModels in settings.json leaves out ($others | str join ', ')"
@@ -6509,15 +6585,18 @@ def doctor-cases []: nothing -> list<any> {
     {name: "doctor: each check prints its line from a fixture, and a failing one stops none of the rest", run: {||
       let clean = run-doctor []
       assert equal [$clean.exit_code $clean.stdout] [0 ""] $clean.stderr
-      let broken = run-doctor [] (broken-options)
-      assert equal $broken.lines (broken-lines $broken) $broken.stderr
+      let options = broken-options
+      let broken = run-doctor [] $options
+      assert equal $broken.lines (broken-lines $broken $options) $broken.stderr
       assert equal $broken.exit_code 1
     }}
     {name: "doctor: a check that cannot run prints its line and the rest still run", run: {||
       let down = run-doctor [] {answers: [{call: "", replies: [(reply "" 1 "down\n")]}]}
       assert equal $down.lines [
         "1. orca --version failed: down" "4. gh is not signed in: down" "5. could not run: chezmoi managed failed: down"
-        "10. could not run: chezmoi managed failed: down" "25. could not run: orca exited 1: down"
+        "10. could not run: chezmoi managed failed: down" "12. could not run: orca exited 1: down"
+        "14. could not run: orca exited 1: down" "18. could not run: gh api user failed: down"
+        "19. could not run: gh api user failed: down" "25. could not run: orca exited 1: down"
         "26. warning: branch protection was not read: gh api user failed: down" "27. could not run: gh api user failed: down"
       ] $down.stderr
       assert equal $down.exit_code 1
@@ -6526,7 +6605,8 @@ def doctor-cases []: nothing -> list<any> {
       let unread = run-doctor [] {policy_text: "[factory\n"}
       assert equal [$unread.exit_code ($unread.lines | length)] [1 1] $unread.stdout
       assert ($unread.lines.0 starts-with "13. The policy file ") $unread.lines.0
-      assert equal $unread.calls ["gh auth status"]
+      assert equal ($unread.calls | where {|call| not ($call ends-with " --help") }) ["gh auth status"]
+      assert equal ($unread.calls | length) (($HELP_FLAGS | length) + 2)
       let signed_out = {call: "gh auth status", replies: [(reply "" 1 "not logged in\n")]}
       let quiet = run-doctor ["--quiet"] {policy_text: "[factory\n", answers: [$signed_out]}
       assert equal ($quiet.lines | length) 2 $quiet.stdout
@@ -6552,8 +6632,9 @@ def doctor-cases []: nothing -> list<any> {
       assert equal [$failed.exit_code $failed.lines] [1 ["1. warning: Orca is 1.4.999; the factory was tested on 1.4.316" "4. gh is not signed in: not logged in"]]
     }}
     {name: "doctor --quiet: failures first, then warnings, cut at five with \"and <n> more\"", run: {||
-      let quiet = run-doctor ["--quiet"] (broken-options)
-      let expected = broken-lines $quiet
+      let options = broken-options
+      let quiet = run-doctor ["--quiet"] $options
+      let expected = broken-lines $quiet $options
       assert equal $quiet.exit_code 1
       assert equal $quiet.lines [...($expected | slice 1..4) $"and (($expected | length) - 4) more: run doctor.nu"]
       let newer = {call: "orca --version", replies: [(reply "1.4.999\n")]}
@@ -6569,7 +6650,7 @@ def doctor-cases []: nothing -> list<any> {
       let ruleset = run-doctor ["--repo" $REPO] {answers: [$agents_file]}
       assert equal $ruleset.exit_code 0 $ruleset.stderr
       assert equal $ruleset.lines [
-        "CI: runs on main" "AGENTS.md: present" "visibility: private" "Dependabot alerts: off"
+        "CI: runs on main" "AGENTS.md: present" "visibility: private" "Dependabot alerts: enabled"
         "squash merge commit: title COMMIT_OR_PR_TITLE, message COMMIT_MESSAGES" "delete branch on merge: on"
         "default branch main: protected against force pushes and deletion by a ruleset"
         "AGENTS.md:4: Never force-push; push a branch and open a PR."
@@ -6621,7 +6702,7 @@ def doctor-cases []: nothing -> list<any> {
       assert equal $run.lines ["25. the chat 'Job: octo-dev/widgets' of Munt Machine waits on a person"] $run.stderr
       let others = run-doctor [] {answers: [{call: "orca agent list", replies: [(agents-of [other-session chat-elsewhere])]}]}
       assert equal [$others.exit_code $others.lines] [0 []] $others.stderr
-      assert equal ($others.calls | where {|call| $call starts-with "orca agent list" }) [
+      assert equal ($others.calls | where {|call| $call starts-with "orca agent list --state" }) [
         "orca agent list --state waiting --json" "orca agent list --state blocked --json"
       ]
       let blocked = run-doctor [] {answers: [{call: "orca agent list --state blocked", replies: [(agents-of [chat-home])]}]}
@@ -6640,6 +6721,90 @@ def doctor-cases []: nothing -> list<any> {
       } else {
         assert equal [(do $fifteen $searched) (do $fifteen $failing)] [[] []]
       }
+    }}
+    {name: "doctor: check 2 names each flag a help lacks as a whole word, and a help that fails", run: {||
+      let start_flags = [--worktree --base-branch --item --agent --model --effort --keep-open --spec-file --task-title --retry-of]
+      let run = run-doctor [] {answers: [
+        {call: "orca orchestration worker-start --help", replies: [(reply (help-text "orchestration worker-start" ($start_flags | append "--task-id")))]}
+        {call: "orca bot list --help", replies: [(reply "" 1 "Unknown command: bot list\n")]}
+      ]}
+      assert equal $run.lines ["2. orca orchestration worker-start --help lacks --task" "2. orca bot list --help failed: Unknown command: bot list"] $run.stderr
+      assert equal $run.exit_code 1
+      assert equal ($run.calls | where {|call| $call ends-with " --help" } | length) (($HELP_FLAGS | length) + 1)
+      assert equal (missing-flags "  --task-id <id>\n  --item <n>" [--task --item --id]) [--task --id]
+    }}
+    {name: "doctor: check 12 fails a working row over 7 days; a settled, draft, recent or undated one does not count", run: {||
+      let old = work-row ctx_old working 8day
+      let rows = [
+        $old (work-row ctx_new working 1day) (work-row ctx_done completed 10day) (work-row ctx_draft draft 10day)
+        (work-row ctx_settled working 9day) (work-row ctx_settled completed 9day) {dispatchId: ctx_undated, state: working}
+      ]
+      let run = run-doctor [] {answers: [{call: "orca bot work list", replies: [(accepted {items: $rows})]}]}
+      assert equal $run.lines [$"12. the worker of ctx_old has been open since (started-on $old)"] $run.stderr
+      assert ($run.calls | any {|call| $call == "orca bot work list --bot Munt Machine --json" }) ($run.calls | str join "\n")
+    }}
+    {name: "doctor: check 14 runs factory.nu state on the newest open job item, and nothing when there is none", run: {||
+      let two = run-doctor [] {answers: (open-job-items [12 14])}
+      assert equal [$two.exit_code $two.lines] [0 []] $two.stderr
+      let shows = $two.calls | where {|call| $call starts-with "orca bot item show" and $call ends-with " --json" }
+      assert equal $shows [
+        "orca bot item show 3 --json" "orca bot item show 12 --json" "orca bot item show 14 --json" "orca bot item show 14 --json"
+      ]
+      let none = run-doctor [] {answers: (open-job-items [])}
+      assert equal [$none.exit_code $none.lines] [0 []] $none.stderr
+      assert equal ($none.calls | where {|call| $call starts-with "orca bot item show" and $call ends-with " --json" }) ["orca bot item show 3 --json"]
+    }}
+    {name: "doctor: check 18 prints one warning line for all repos whose alerts are off", run: {||
+      let off = fixture read-heads.checked.json
+      let options = {answers: [{call: "gh api graphql", replies: [(reply ($off | to json))]}], rows: {repos: {$REPO: {}, "octo-dev/dotfiles": {}}}}
+      let eighteen = {|run| $run.lines | where {|line| $line starts-with "18. " } }
+      let both = run-doctor [] $options
+      assert equal (do $eighteen $both) [
+        "18. warning: Dependabot alerts are off in octo-dev/widgets, octo-dev/dotfiles: the security detector is silent there"
+      ] $both.stdout
+      let one = run-doctor [] ($options | update rows.repos."octo-dev/dotfiles" {maintenance: off})
+      assert equal (do $eighteen $one) [$"18. warning: Dependabot alerts are off in ($REPO): the security detector is silent there"]
+      let excluded = run-doctor [] ($options | update rows.repos."octo-dev/dotfiles" {landing: excluded})
+      assert equal (do $eighteen $excluded) (do $eighteen $both) $excluded.stdout
+      let no_row = run-doctor [] ($options | update rows.repos { reject "octo-dev/dotfiles" })
+      assert equal (do $eighteen $no_row) [$"18. warning: Dependabot alerts are off in ($REPO): the security detector is silent there"]
+    }}
+    {name: "doctor: check 19 runs only when a repo has events auto; signed out fails", run: {||
+      let quiet = run-doctor []
+      let reads = $quiet.calls | where {|call| not ($call ends-with " --help") }
+      assert (not ($reads | any {|call| $call starts-with "orca auth status" or $call starts-with "orca automations" }))
+      let auto = {rows: {repos: {$REPO: {events: auto}}}}
+      let excluded = run-doctor [] {rows: {repos: {$REPO: {events: auto, landing: excluded}}}}
+      assert equal [$excluded.exit_code $excluded.lines] [0 []] $excluded.stderr
+      assert (not ($excluded.calls | any {|call| $call == "orca auth status --json" }))
+      let ready = run-doctor [] $auto
+      assert equal [$ready.exit_code $ready.lines] [0 ["19. warning: Orca offers no github ci_finished event"]] $ready.stderr
+      let offered = {call: "orca automations trigger-options", replies: [(trigger-options [github] [ci_finished])]}
+      let complete = run-doctor [] ($auto | insert answers [$offered])
+      assert equal [$complete.exit_code $complete.lines] [0 []] $complete.stderr
+      let garbled = run-doctor [] ($auto | insert answers [{call: "orca auth status", replies: [(reply "Signed out\n" 1)]}])
+      assert equal $garbled.lines ["19. orca auth status reads nothing it could parse, not signed-in" "19. warning: Orca offers no github ci_finished event"]
+      assert ("orca auth status --json" in $ready.calls)
+      assert ("orca automations trigger-options --bot Munt Machine --source github --json" in $ready.calls)
+      let signed_out = {call: "orca auth status", replies: [(reply ({ok: true, result: {state: signed-out}} | to json) 1)]}
+      let unconnected = {call: "orca automations trigger-options", replies: [(trigger-options [webhook] [])]}
+      let public = fixture read-heads.checked.json | update data.repository.isPrivate false | update data.repository.hasVulnerabilityAlertsEnabled true
+      let failing = run-doctor [] ($auto | insert answers [$signed_out $unconnected {call: "gh api graphql", replies: [(reply ($public | to json))]}])
+      assert equal $failing.lines [
+        "19. orca auth status reads signed-out, not signed-in" "19. GitHub is not connected to the automations of Munt Machine"
+        "19. warning: Orca offers no github ci_finished event"
+        $"19. ($REPO) has events auto but is public: Orca's GitHub app reaches private repos only"
+      ] $failing.stderr
+      assert equal $failing.exit_code 1
+    }}
+    {name: "doctor: check 20 warns of a changed orchestration send help", run: {||
+      let help = help-text "orchestration send" [--chat --item --type --body-file --thread-id] | str replace "recorded on an item instead of delivered" "kept"
+      let run = run-doctor [] {answers: [{call: "orca orchestration send --help", replies: [(reply $help)]}]}
+      assert equal [$run.exit_code $run.lines] [0 ["20. warning: orca orchestration send --help no longer says 'recorded on an item instead of delivered'"]] $run.stderr
+      let failing = run-doctor [] {answers: [{call: "orca orchestration send --help", replies: [(reply "" 1 "Unknown command\n")]}]}
+      assert equal [$failing.exit_code ($failing.lines | where {|line| $line starts-with "20. " })] [
+        1 ["20. warning: orca orchestration send --help failed: Unknown command"]
+      ] $failing.stderr
     }}
     {name: "doctor: check 27 tells exit 1 from exit 128", run: {||
       let not_ignored = run-doctor [] {ignore: ""}

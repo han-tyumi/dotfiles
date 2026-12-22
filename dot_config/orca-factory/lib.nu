@@ -2045,6 +2045,56 @@ export def gh-output [gh: string, arguments: list<string>]: nothing -> string {
   $run.stdout
 }
 
+# The commands of Orca the factory runs, each with the flags it gives them. Doctor check 2
+# reads the help of each for its flags.
+export const HELP_FLAGS = [
+  [command flags];
+  ["orchestration send" [--chat --item --type --body-file --thread-id]]
+  ["orchestration reply" [--id --body-file]]
+  ["orchestration ask" []]
+  ["orchestration deny" [--prompt --reason]]
+  ["orchestration worker-start" [
+    --worktree --base-branch --item --agent --model --effort --keep-open --spec-file --task-title --retry-of --task
+  ]]
+  ["orchestration worker-show" [--dispatch]]
+  ["orchestration worker-release" [--dispatch]]
+  ["orchestration worker-stop" [--dispatch]]
+  ["bot item add" [--done-means-file --description-file --link]]
+  ["bot item set" [--ask --option --recommended --comment-file --note --force --done-means-file]]
+  ["bot item comment" [--text --text-file --file]]
+  ["bot item done" []]
+  ["bot item cancel" [--reason --force]]
+  ["bot item link" []]
+  ["bot item reassign" [--chat]]
+  ["bot item list" [--bot --link --all --status --limit --cursor]]
+  ["bot item show" [--after]]
+  ["bot work list" [--bot]]
+  ["bot chats" [--bot]]
+  ["bot list" []]
+  ["bot set" []]
+  ["bot look-around set" []]
+  ["automations create" [--once --by --on --precheck --results-to --runs-in --item]]
+  ["automations edit" [--precheck --results-to --runs-in --missed-run-grace-minutes --enabled --disabled]]
+  ["automations list" []]
+  ["automations show" []]
+  ["automations runs" [--limit]]
+  ["automations remove" []]
+  ["automations trigger-options" [--bot --source]]
+  ["auth status" []]
+  ["worktree list" [--limit]]
+  ["worktree rm" [--worktree --delete-branch]]
+  ["repo list" []]
+  ["orchestration run-use" [--id]]
+  ["agent list" [--state]]
+  ["agent send" []]
+  ["agent read" []]
+]
+
+# The flags a help text does not name as whole words: `--task` is not found in `--task-id`.
+export def missing-flags [help: string, flags: list<string>]: nothing -> list<string> {
+  $flags | where {|flag| not ($help =~ ('(^|[^\w-])' + $flag + '([^\w-]|$)')) }
+}
+
 # Git's own bash on Windows: `bin/bash.exe` under the first folder above `exec_path` (what
 # `git --exec-path` prints) that holds one. Raises, naming the path searched, when none does.
 export def find-bash [exec_path: string]: nothing -> any {
@@ -2334,8 +2384,10 @@ export def chat-ids [result: any]: nothing -> list<string> {
   | where {|chat| not $chat.closed } | each { get id }
 }
 
-# The bot's dispatches whose worktree still exists, as [{dispatch, state, idle}]. Orca
-# may list a dispatch twice: it is idle when any of its rows says so.
+# The bot's dispatches whose worktree still exists, as [{dispatch, state, idle, settled,
+# started_at}]. Orca may list a dispatch twice: it is idle when any of its rows says so,
+# settled when any reads `completed` or `failed`, and started at its earliest `startedAt`
+# (null when no row has one).
 export def list-work [orca: string, bot: string]: nothing -> list<any> {
   work-records (orca-json $orca [bot work list "--bot" $bot])
 }
@@ -2344,7 +2396,14 @@ export def work-records [result: any]: nothing -> list<any> {
   let rows = $result | require-fields "work list" [items] | get items | require-each-fields "a work row" [dispatchId state]
   $rows | get dispatchId | uniq | each {|dispatch|
     let own = $rows | where dispatchId == $dispatch
-    {dispatch: $dispatch, state: $own.0.state, idle: ($own | any {|row| $row.idle? == true })}
+    let starts = $own | each {|row| $row.startedAt? } | compact
+    {
+      dispatch: $dispatch
+      state: $own.0.state
+      idle: ($own | any {|row| $row.idle? == true })
+      settled: ($own | any {|row| $row.state in [completed failed] })
+      started_at: (if ($starts | is-empty) { null } else { $starts | math min | from-milliseconds })
+    }
   }
 }
 

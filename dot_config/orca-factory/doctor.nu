@@ -18,6 +18,9 @@ const CFG = path self .
 
 const SOUL_LIMIT = 2500
 
+# What `orca orchestration send --help` says of a status that the lead's rules rely on.
+const SEND_HELP_PHRASES = ["recorded on an item instead of delivered" "Status never wakes"]
+
 def slashed []: string -> string { str replace --all '\' '/' }
 
 def one-line []: string -> string { str trim | str replace --all --regex '\s*\n\s*' ' ' }
@@ -53,13 +56,18 @@ def managed-targets [context: record]: nothing -> list<string> {
   $run.stdout | lines | each { str trim | slashed } | where {|line| $line != "" }
 }
 
-# The repos of Orca's list that the policy does not exclude, as {repo, path}.
-def allowed-clones [context: record]: nothing -> list<any> {
+# The repos of Orca's list, as {repo, path, policy}, with what `policy-for` returns for each.
+def listed-clones [context: record]: nothing -> list<any> {
   let policy = require-policy $context
   let login = gh-output $context.gh [api user "--jq" ".login"] | str trim
-  list-repos $context.orca | where {|clone|
-    not (policy-for $policy $clone.repo {login: $login, path: $clone.path, os: $nu.os-info.name}).excluded
+  list-repos $context.orca | each {|clone|
+    $clone | insert policy (policy-for $policy $clone.repo {login: $login, path: $clone.path, os: $nu.os-info.name})
   }
+}
+
+# The repos of Orca's list that the policy does not exclude.
+def allowed-clones [context: record]: nothing -> list<any> {
+  listed-clones $context | where {|clone| not $clone.policy.excluded }
 }
 
 # Runs one `gh api` read and keeps what it printed whatever the exit code.
@@ -73,6 +81,18 @@ def check-version [context: record]: nothing -> list<any> {
   let version = $run.stdout | str trim
   let tested = (require-policy $context).factory.tested_orca_version
   if $version != $tested { [(warning $"Orca is ($version); the factory was tested on ($tested)")] } else { [] }
+}
+
+def check-help [context: record]: nothing -> list<any> {
+  $HELP_FLAGS | par-each --keep-order {|row|
+    let run = run-ext $context.orca [...($row.command | split row " ") "--help"]
+    let missing = missing-flags $run.stdout $row.flags
+    if $run.exit_code != 0 {
+      failure $"orca ($row.command) --help failed: (last-words $run)"
+    } else if ($missing | is-not-empty) {
+      failure $"orca ($row.command) --help lacks ($missing | str join ', ')"
+    }
+  } | compact
 }
 
 def check-gh-auth [context: record]: nothing -> list<any> {
@@ -137,6 +157,75 @@ def check-unmanaged [context: record]: nothing -> list<any> {
   let managed = managed-targets $context
   $entries | get name | each { slashed } | where {|entry| $entry not-in $managed } | each {|entry|
     failure $"($entry) is not managed"
+  }
+}
+
+def check-open-workers [context: record]: nothing -> list<any> {
+  let since = (date now) - 7day
+  list-work $context.orca (require-policy $context).factory.bot | where {|work|
+    $work.state == "working" and not $work.settled and $work.started_at != null and $work.started_at < $since
+  } | each {|work|
+    failure $"the worker of ($work.dispatch) has been open since ($work.started_at | format date '%Y-%m-%d')"
+  }
+}
+
+def check-adapters [context: record]: nothing -> list<any> {
+  let jobs = list-job-items $context.orca (require-policy $context).factory.bot
+  if ($jobs | is-empty) { return [] }
+  let newest = $jobs | get item | math max
+  let run = run-ext $nu.current-exe [
+    "--no-config-file" $"($context.cfg)/factory.nu" state "--item" $"($newest)"
+    "--orca" $context.orca "--gh" $context.gh "--policy" $context.policy_file
+  ]
+  if $run.exit_code == 0 { [] } else {
+    [(failure $"factory.nu state --item ($newest) exited ($run.exit_code): (last-words $run)")]
+  }
+}
+
+# The repos upkeep reads, excluded ones too: all but those with no row, not owned or with
+# an invalid row, and those whose merged `maintenance` is `off`.
+def check-alerts [context: record]: nothing -> list<any> {
+  let watched = listed-clones $context | where {|clone|
+    $clone.policy.reason not-in ["no row" "not owned" "invalid policy"] and $clone.policy.maintenance != "off"
+  }
+  mut silent = []
+  for clone in $watched {
+    if not (read-heads $context.gh $clone.repo).alerts_enabled { $silent = $silent | append $clone.repo }
+  }
+  if ($silent | is-empty) { return [] }
+  [(warning $"Dependabot alerts are off in ($silent | str join ', '): the security detector is silent there")]
+}
+
+def check-events [context: record]: nothing -> list<any> {
+  let evented = allowed-clones $context | where {|clone| $clone.policy.events == "auto" }
+  if ($evented | is-empty) { return [] }
+  let bot = (require-policy $context).factory.bot
+  let auth = run-ext $context.orca [auth status "--json"]
+  let auth_state = try { $auth.stdout | from json | get result.state } catch { null }
+  let options = orca-json $context.orca [automations trigger-options "--bot" $bot "--source" github]
+  mut findings = []
+  if $auth_state != "signed-in" {
+    $findings = $findings | append (failure $"orca auth status reads ($auth_state | default 'nothing it could parse'), not signed-in")
+  }
+  if "github" not-in ($options.connected? | default []) {
+    $findings = $findings | append (failure $"GitHub is not connected to the automations of ($bot)")
+  }
+  if "ci_finished" not-in ($options.events?.github? | default []) {
+    $findings = $findings | append (warning "Orca offers no github ci_finished event")
+  }
+  for clone in $evented {
+    if not (read-heads $context.gh $clone.repo).private {
+      $findings = $findings | append (failure $"($clone.repo) has events auto but is public: Orca's GitHub app reaches private repos only")
+    }
+  }
+  $findings
+}
+
+def check-send-help [context: record]: nothing -> list<any> {
+  let run = run-ext $context.orca [orchestration send "--help"]
+  if $run.exit_code != 0 { return [(warning $"orca orchestration send --help failed: (last-words $run)")] }
+  $SEND_HELP_PHRASES | where {|phrase| not ($run.stdout | str contains $phrase) } | each {|phrase|
+    warning $"orca orchestration send --help no longer says '($phrase)'"
   }
 }
 
@@ -228,23 +317,31 @@ def check-nul-ignored [context: record]: nothing -> list<any> {
 # makes its lines, and whether it reads the policy.
 const CHECKS = [
   [check name reads_policy];
-  ["1" check-version true] ["4" check-gh-auth false] ["5" check-managed true] ["6" check-bot-folder true]
-  ["7" check-soul true] ["8" check-source true] ["10" check-unmanaged true] ["13" check-policy true]
-  ["15" check-bash false] ["23d" check-effort-settings true] ["25" check-waiting-chats true]
-  ["26" check-protection true] ["27" check-nul-ignored true]
+  ["1" check-version true] ["2" check-help false] ["4" check-gh-auth false] ["5" check-managed true]
+  ["6" check-bot-folder true] ["7" check-soul true] ["8" check-source true] ["10" check-unmanaged true]
+  ["12" check-open-workers true] ["13" check-policy true] ["14" check-adapters true] ["15" check-bash false]
+  ["18" check-alerts true] ["19" check-events true] ["20" check-send-help false]
+  ["23d" check-effort-settings true] ["25" check-waiting-chats true] ["26" check-protection true]
+  ["27" check-nul-ignored true]
 ]
 
 def run-check [name: string, context: record]: nothing -> list<any> {
   match $name {
     "check-version" => (check-version $context)
+    "check-help" => (check-help $context)
     "check-gh-auth" => (check-gh-auth $context)
     "check-managed" => (check-managed $context)
     "check-bot-folder" => (check-bot-folder $context)
     "check-soul" => (check-soul $context)
     "check-source" => (check-source $context)
     "check-unmanaged" => (check-unmanaged $context)
+    "check-open-workers" => (check-open-workers $context)
     "check-policy" => (check-policy $context)
+    "check-adapters" => (check-adapters $context)
     "check-bash" => (check-bash $context)
+    "check-alerts" => (check-alerts $context)
+    "check-events" => (check-events $context)
+    "check-send-help" => (check-send-help $context)
     "check-effort-settings" => (check-effort-settings $context)
     "check-waiting-chats" => (check-waiting-chats $context)
     "check-protection" => (check-protection $context)
@@ -309,6 +406,7 @@ def main [
     home: ($home | default "~" | path expand | slashed)
     cfg: ($CFG | path expand | slashed)
     policy: $loaded.policy
+    policy_file: ($policy_file | path expand | slashed)
     orca: $orca, gh: $gh, chezmoi: $chezmoi, git: $git
   }
 
