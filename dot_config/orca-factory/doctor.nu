@@ -56,13 +56,8 @@ def managed-targets [context: record]: nothing -> list<string> {
   $run.stdout | lines | each { str trim | slashed } | where {|line| $line != "" }
 }
 
-# The repos of Orca's list, as {repo, path, policy}, with what `policy-for` returns for each.
 def listed-clones [context: record]: nothing -> list<any> {
-  let policy = require-policy $context
-  let login = gh-output $context.gh [api user "--jq" ".login"] | str trim
-  list-repos $context.orca | each {|clone|
-    $clone | insert policy (policy-for $policy $clone.repo {login: $login, path: $clone.path, os: $nu.os-info.name})
-  }
+  listed-repos $context.orca $context.gh (require-policy $context)
 }
 
 # The repos of Orca's list that the policy does not exclude.
@@ -73,6 +68,20 @@ def allowed-clones [context: record]: nothing -> list<any> {
 # Runs one `gh api` read and keeps what it printed whatever the exit code.
 def api-read [context: record, arguments: list<string>]: nothing -> record {
   run-ext $context.gh [api ...$arguments]
+}
+
+# The factory's bot as Orca lists it, {id, name}.
+def factory-bot [context: record]: nothing -> record {
+  let bot = (require-policy $context).factory.bot
+  let found = list-bots $context.orca | where {|entry| $entry.name == $bot }
+  if ($found | is-empty) { error make {msg: $"Orca has no bot named ($bot): run provision.nu"} }
+  $found.0
+}
+
+# The automations of the factory's bot, the reminders that have just run left out.
+def bot-automations [context: record]: nothing -> list<any> {
+  let bot = factory-bot $context
+  list-automations $context.orca | get automations | where {|entry| $entry.bot_id == $bot.id }
 }
 
 def check-version [context: record]: nothing -> list<any> {
@@ -221,6 +230,74 @@ def check-events [context: record]: nothing -> list<any> {
   $findings
 }
 
+# The four scheduled automations match what `provision.nu` writes, and the rest are
+# reminders of open items, one for each. An automation with event rules is a line: the
+# factory's carry none.
+def check-automations [context: record]: nothing -> list<any> {
+  let policy = require-policy $context
+  let listed = bot-automations $context
+  let places = machine-places {
+    nu: $context.nushell, cfg: $context.cfg, orca: $context.orca, gh: $context.gh
+    mise: $context.mise, git: $context.git, claude: $context.claude, usage: $context.usage
+  }
+  let wanted = factory-automations $policy $places
+  mut findings = []
+  for row in $wanted {
+    let named = $listed | where {|entry| $entry.name == $row.name }
+    if ($named | is-empty) {
+      $findings = $findings | append (failure $"($row.name) is missing: run provision.nu")
+    } else if ($named | length) > 1 {
+      $findings = $findings | append (failure $"($named | length) automations are named ($row.name)")
+    } else {
+      let drift = automation-drift $named.0.settings $row.settings
+      if ($drift | is-not-empty) {
+        $findings = $findings | append (failure $"($row.name) differs in ($drift | str join ', '): run provision.nu")
+      }
+    }
+  }
+  let waits = $listed | where {|entry| $entry.name =~ '^Checks item \d+$' }
+  let open = if ($waits | is-empty) { [] } else { list-open-items $context.orca $policy.factory.bot }
+  for name in ($waits | get name | uniq) {
+    let item = $name | str replace "Checks item " "" | into int
+    let count = $waits | where {|entry| $entry.name == $name } | length
+    if $item not-in $open { $findings = $findings | append (failure $"($name) waits on an item that is not open") }
+    if $count > 1 { $findings = $findings | append (failure $"($count) automations are named ($name)") }
+  }
+  let known = ($wanted | get name) ++ ($waits | get name)
+  for entry in ($listed | where {|entry| $entry.name not-in $known }) {
+    $findings = $findings | append (failure $"the automation '($entry.name)' is not the factory's")
+  }
+  for entry in ($listed | where {|entry| $entry.rules > 0 }) {
+    $findings = $findings | append (failure $"($entry.name) has ($entry.rules) event rules; the factory's automations have none")
+  }
+  $findings
+}
+
+# No run of a `Factory` automation has been unfinished for more than 15 minutes. A status
+# Orca 1.4.316 did not have is a warning.
+def check-stuck-runs [context: record]: nothing -> list<any> {
+  let since = (date now) - 15min
+  mut findings = []
+  for entry in (bot-automations $context | where {|entry| $entry.name starts-with "Factory " }) {
+    for run in (list-runs $context.orca $entry.id) {
+      let is_old = $run.started_at != null and $run.started_at < $since
+      if $run.status in $UNFINISHED_RUNS and $is_old {
+        $findings = $findings | append (failure $"($entry.name) run ($run.number) is still ($run.status) after 15 minutes")
+      } else if $run.status not-in ($UNFINISHED_RUNS ++ $FINISHED_RUNS) {
+        $findings = $findings | append (warning $"($entry.name) run ($run.number) has the status ($run.status), unknown to the doctor")
+      }
+    }
+  }
+  $findings
+}
+
+# The machine's automations, the reminders that have just run left out, hold fewer than 80
+# event rules in all: Orca lists the first 100 to its cloud.
+def check-event-rules [context: record]: nothing -> list<any> {
+  let total = (list-automations $context.orca).automations | reduce --fold 0 {|entry, sum| $sum + $entry.rules }
+  if $total >= 80 { [(failure $"the machine's automations hold ($total) event rules, 80 or more")] } else { [] }
+}
+
 def check-send-help [context: record]: nothing -> list<any> {
   let run = run-ext $context.orca [orchestration send "--help"]
   if $run.exit_code != 0 { return [(warning $"orca orchestration send --help failed: (last-words $run)")] }
@@ -257,6 +334,14 @@ def check-effort-settings [context: record]: nothing -> list<any> {
   effort-setting-lines $env $settings (routing-models (require-policy $context))
 }
 
+def check-lead-pair [context: record]: nothing -> list<any> {
+  let lead = (require-policy $context).lead
+  let saved = read-lead-pair $context.state
+  if $saved == {model: $lead.model, effort: $lead.effort} { return [] }
+  let held = if $saved == null { "missing" } else { $"($saved.model) ($saved.effort)" }
+  [(failure $"the lead pair in ($context.state)/lead.json is ($held), not ($lead.model) ($lead.effort): run provision.nu")]
+}
+
 def check-waiting-chats [context: record]: nothing -> list<any> {
   let bot = (require-policy $context).factory.bot
   let chats = orca-json $context.orca [bot chats "--bot" $bot] | require-fields "chat list" [chats] | get chats
@@ -279,22 +364,11 @@ def check-protection [context: record]: nothing -> list<any> {
   if $read.error != null { return [(warning $"branch protection was not read: ($read.error)")] }
   mut findings = []
   for clone in $read.clones {
-    let view = api-read $context [$"repos/($clone.repo)"]
-    let settings = try { $view.stdout | from json } catch { {} }
-    let branch = $settings.default_branch? | default null
-    if $view.exit_code != 0 or $branch == null {
-      $findings = $findings | append (warning $"($clone.repo): its default branch was not read: (last-words $view)")
-      continue
-    }
-    let rules = api-read $context [$"repos/($clone.repo)/rules/branches/($branch)"]
-    let classic = api-read $context [$"repos/($clone.repo)/branches/($branch)/protection"]
-    let protection = try {
-      branch-protection $rules $classic --private=($settings.private? == true)
-    } catch {|problem| {protected: false, error: $problem.msg} }
+    let protection = try { read-protection $context.gh $clone.repo } catch {|problem| {error: $problem.msg} }
     if $protection.error? != null {
       $findings = $findings | append (warning $"($clone.repo): ($protection.error)")
     } else if not $protection.protected {
-      $findings = $findings | append (warning $"($clone.repo): the default branch ($branch) is ($protection.words)")
+      $findings = $findings | append (warning $"($clone.repo): the default branch ($protection.branch) is ($protection.words)")
     }
   }
   $findings
@@ -319,9 +393,11 @@ const CHECKS = [
   [check name reads_policy];
   ["1" check-version true] ["2" check-help false] ["4" check-gh-auth false] ["5" check-managed true]
   ["6" check-bot-folder true] ["7" check-soul true] ["8" check-source true] ["10" check-unmanaged true]
-  ["12" check-open-workers true] ["13" check-policy true] ["14" check-adapters true] ["15" check-bash false]
+  ["11" check-automations true] ["12" check-open-workers true] ["13" check-policy true]
+  ["14" check-adapters true] ["15" check-bash false] ["16" check-stuck-runs true] ["17" check-event-rules false]
   ["18" check-alerts true] ["19" check-events true] ["20" check-send-help false]
-  ["23d" check-effort-settings true] ["25" check-waiting-chats true] ["26" check-protection true]
+  ["23d" check-effort-settings true] ["23e" check-lead-pair true] ["25" check-waiting-chats true]
+  ["26" check-protection true]
   ["27" check-nul-ignored true]
 ]
 
@@ -335,6 +411,10 @@ def run-check [name: string, context: record]: nothing -> list<any> {
     "check-soul" => (check-soul $context)
     "check-source" => (check-source $context)
     "check-unmanaged" => (check-unmanaged $context)
+    "check-automations" => (check-automations $context)
+    "check-stuck-runs" => (check-stuck-runs $context)
+    "check-event-rules" => (check-event-rules $context)
+    "check-lead-pair" => (check-lead-pair $context)
     "check-open-workers" => (check-open-workers $context)
     "check-policy" => (check-policy $context)
     "check-adapters" => (check-adapters $context)
@@ -397,7 +477,10 @@ def main [
   --quiet
   --repo: string
   --home: path
+  --state: path
   --orca: path = "orca", --gh: path = "gh", --chezmoi: path = "chezmoi", --git: path = "git"
+  --nushell: path = "nu", --mise: path = "mise", --claude: path = "claude"
+  --usage: path
   --policy: path
 ] {
   let policy_file = $policy | default $OWN_POLICY
@@ -407,7 +490,9 @@ def main [
     cfg: ($CFG | path expand | slashed)
     policy: $loaded.policy
     policy_file: ($policy_file | path expand | slashed)
+    state: ($state | default "~/.local/state/orca-factory" | path expand | slashed)
     orca: $orca, gh: $gh, chezmoi: $chezmoi, git: $git
+    nushell: $nushell, mise: $mise, claude: $claude, usage: ($usage | default (default-usage-path))
   }
 
   if $repo != null {

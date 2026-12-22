@@ -2071,13 +2071,19 @@ export const HELP_FLAGS = [
   ["bot work list" [--bot]]
   ["bot chats" [--bot]]
   ["bot list" []]
-  ["bot set" []]
-  ["bot look-around set" []]
-  ["automations create" [--once --by --on --precheck --results-to --runs-in --item]]
-  ["automations edit" [--precheck --results-to --runs-in --missed-run-grace-minutes --enabled --disabled]]
+  ["bot set" [--bot --model --effort]]
+  ["bot look-around set" [--bot --off]]
+  ["automations create" [
+    --name --bot --trigger --day --time --agent --model --effort --once --by --on --precheck --precheck-timeout
+    --prompt --results-to --runs-in --missed-run-grace-minutes --item --disabled
+  ]]
+  ["automations edit" [
+    --trigger --day --time --agent --model --effort --precheck --precheck-timeout --prompt --results-to --runs-in
+    --missed-run-grace-minutes --enabled --disabled
+  ]]
   ["automations list" []]
   ["automations show" []]
-  ["automations runs" [--limit]]
+  ["automations runs" [--id --limit]]
   ["automations remove" []]
   ["automations trigger-options" [--bot --source]]
   ["auth status" []]
@@ -2098,16 +2104,33 @@ export def missing-flags [help: string, flags: list<string>]: nothing -> list<st
 # Git's own bash on Windows: `bin/bash.exe` under the first folder above `exec_path` (what
 # `git --exec-path` prints) that holds one. Raises, naming the path searched, when none does.
 export def find-bash [exec_path: string]: nothing -> any {
+  find-in-git $exec_path bin/bash.exe
+}
+
+# The file at `relative` under the first folder above `exec_path` that holds it.
+def find-in-git [exec_path: string, relative: string]: nothing -> any {
   let start = $exec_path | str trim | str replace --all '\' '/' | str trim --right --char '/'
   mut folder = $start
   loop {
-    let candidate = $"($folder)/bin/bash.exe"
+    let candidate = $"($folder)/($relative)"
     if ($candidate | path exists) { return $candidate }
     let parent = $folder | path dirname | str replace --all '\' '/'
     if $parent == $folder or $parent == "" { break }
     $folder = $parent
   }
-  error make {msg: $"No bin/bash.exe in any folder above ($start)."}
+  error make {msg: $"No ($relative) in any folder above ($start)."}
+}
+
+# The git a precheck runs. On Windows it is `cmd/git.exe` above `git --exec-path`, the
+# same whichever shell's git `git` names; elsewhere the path of `git`.
+export def git-path [git: string]: nothing -> string {
+  let found = command-path $git
+  if $nu.os-info.name != "windows" { return $found }
+  let run = run-ext $found ["--exec-path"]
+  if $run.exit_code != 0 {
+    error make {msg: $"git --exec-path failed: ($run.stderr | str trim | lines | last | default $'exit ($run.exit_code)')"}
+  }
+  find-in-git $run.stdout cmd/git.exe
 }
 
 # The HTTP status GitHub gave a `gh api` call that failed, from the body `gh` printed, or null.
@@ -2120,7 +2143,7 @@ export def api-status [run: record]: nothing -> any {
 # reads of `gh api`: `rules` from `repos/<repo>/rules/branches/<branch>` (rulesets) and
 # `classic` from `repos/<repo>/branches/<branch>/protection`, each {exit_code, stdout,
 # stderr}. A 403 means the plan offers no protection only on a `--private` repo. Returns
-# {protected, words}; raises with GitHub's message when a read failed for another reason.
+# {protected, kind, words}, `kind` one of ruleset, classic, no-plan, allows and none; raises with GitHub's message when a read failed for another reason.
 export def branch-protection [rules: record, classic: record, --private]: nothing -> record {
   let rule_types = if $rules.exit_code == 0 {
     let listed = try { $rules.stdout | from json } catch { null }
@@ -2134,14 +2157,18 @@ export def branch-protection [rules: record, classic: record, --private]: nothin
   let statuses = [(api-status $rules) (api-status $classic)]
   let is_classic_read = $classic.exit_code == 0 or (api-status $classic) == "404"
   if $by_ruleset {
-    {protected: true, words: "protected against force pushes and deletion by a ruleset"}
+    {protected: true, kind: ruleset, words: "protected against force pushes and deletion by a ruleset"}
   } else if $by_classic {
-    {protected: true, words: "protected against force pushes and deletion by classic protection"}
+    {protected: true, kind: classic, words: "protected against force pushes and deletion by classic protection"}
   } else if $private and "403" in $statuses {
-    {protected: false, words: "unprotected: its plan offers no branch protection"}
+    {protected: false, kind: no-plan, words: "unprotected: its plan offers no branch protection"}
   } else if $rules.exit_code == 0 and $is_classic_read {
     let is_set = ($rule_types | is-not-empty) or $classic.exit_code == 0
-    {protected: false, words: (if $is_set { "allows force pushes or deletion" } else { "none set" })}
+    if $is_set {
+      {protected: false, kind: allows, words: "allows force pushes or deletion"}
+    } else {
+      {protected: false, kind: none, words: "none set"}
+    }
   } else {
     let failed = if $rules.exit_code != 0 { $rules } else { $classic }
     error make {msg: $"GitHub did not say how the branch is protected: ($failed.stderr | str trim)"}
@@ -2256,6 +2283,29 @@ export def load-policy [path: path]: nothing -> record {
   }
 }
 
+# The repos of Orca's list, each with what `policy-for` returns for it under `policy`.
+export def listed-repos [orca: string, gh: string, policy: record]: nothing -> list<any> {
+  let login = gh-output $gh [api user "--jq" ".login"] | str trim
+  list-repos $orca | each {|clone|
+    $clone | insert policy (policy-for $policy $clone.repo {login: $login, path: $clone.path, os: $nu.os-info.name})
+  }
+}
+
+# How a repo's default branch is protected, as {branch, protected, words} (those of
+# `branch-protection`), from three reads of `gh api`. Raises with what went wrong.
+export def read-protection [gh: string, repo: string]: nothing -> record {
+  let view = run-ext $gh [api $"repos/($repo)"]
+  let settings = try { $view.stdout | from json } catch { {} }
+  let branch = $settings.default_branch? | default null
+  if $view.exit_code != 0 or $branch == null {
+    let said = $view.stderr | str trim | lines | last | default $"exit ($view.exit_code)"
+    error make {msg: $"its default branch was not read: ($said)"}
+  }
+  let rules = run-ext $gh [api $"repos/($repo)/rules/branches/($branch)"]
+  let classic = run-ext $gh [api $"repos/($repo)/branches/($branch)/protection"]
+  {branch: $branch} | merge (branch-protection $rules $classic --private=($settings.private? == true))
+}
+
 # The repos Orca knows that live on GitHub, as [{repo, id, path}].
 export def list-repos [orca: string]: nothing -> list<any> {
   repo-records (orca-json $orca [repo list])
@@ -2349,8 +2399,8 @@ def event-record [event: any, bot_id: string]: nothing -> record {
   }
 }
 
-# The jobs of a bot that are not over, as the states of their items.
-export def list-job-items [orca: string, bot: string]: nothing -> list<any> {
+# The numbers of a bot's open items, 100 a page.
+export def list-open-items [orca: string, bot: string]: nothing -> list<int> {
   mut numbers = []
   mut place = []
   loop {
@@ -2360,9 +2410,24 @@ export def list-job-items [orca: string, bot: string]: nothing -> list<any> {
     if $cursor == null { break }
     $place = ["--cursor" $cursor]
   }
+  $numbers | uniq
+}
+
+# The jobs of a bot that are not over, as the states of their items.
+export def list-job-items [orca: string, bot: string]: nothing -> list<any> {
   mut jobs = []
-  for number in ($numbers | uniq) { $jobs = $jobs | append (parse-state (read-item $orca $number)) }
+  for number in (list-open-items $orca $bot) { $jobs = $jobs | append (parse-state (read-item $orca $number)) }
   $jobs | where {|job| $job.has_job and not $job.closed }
+}
+
+# The bots Orca can reach, as [{id, name}].
+export def list-bots [orca: string]: nothing -> list<any> {
+  bot-records (orca-json $orca [bot list])
+}
+
+export def bot-records [result: any]: nothing -> list<any> {
+  $result | require-fields "bot list" [bots] | get bots | require-each-fields "a bot" [id name]
+  | each {|bot| {id: $bot.id, name: $bot.name} }
 }
 
 export def item-numbers [result: any]: nothing -> list<int> {
@@ -2407,8 +2472,10 @@ export def work-records [result: any]: nothing -> list<any> {
   }
 }
 
-# The automations Orca lists, as {automations, fired}, each a list of {id, name, bot_id}.
-# A one-time reminder that has run stays listed for up to a minute, and is under `fired`.
+# The automations Orca lists, as {automations, fired}, each a list of {id, name, bot_id,
+# rules, settings}: `rules` counts the event rules of its `on` list (none without one),
+# and `settings` is what `automation-settings` reads. A one-time reminder that has run
+# stays listed for up to a minute, and is under `fired`.
 export def list-automations [orca: string]: nothing -> record {
   automation-records (orca-json $orca [automations list])
 }
@@ -2418,8 +2485,152 @@ export def automation-records [result: any]: nothing -> record {
   let fired = $result.firedWaits? | default []
   let entries = $result | require-fields "automations list" [automations] | get automations
     | require-each-fields "an automation" [id name]
-    | each {|entry| {id: $entry.id, name: $entry.name, bot_id: $entry.bot?.botId?} }
+    | each {|entry|
+      {
+        id: $entry.id, name: $entry.name, bot_id: $entry.bot?.botId?
+        rules: ($entry.on? | default [] | length), settings: (automation-settings $entry)
+      }
+    }
   {automations: ($entries | where id not-in $fired), fired: ($entries | where id in $fired)}
+}
+
+# The statuses of an automation's run in Orca 1.4.316: those of a run still on its way, and
+# those of one that is over. A run of a bot's automation reads `completed` once its chat
+# has started.
+export const UNFINISHED_RUNS = [pending dispatching dispatched]
+export const FINISHED_RUNS = [
+  completed dispatch_failed skipped_precheck skipped_missed skipped_unavailable skipped_needs_interactive_auth
+]
+
+# The newest 100 runs of an automation, as [{number, status, started_at}]: one page, newest
+# first, since without `--limit` Orca reads the whole history.
+export def list-runs [orca: string, id: string]: nothing -> list<any> {
+  run-records (orca-json $orca [automations runs "--id" $id "--limit" "100"])
+}
+
+# The adapter for that page. A run is started at its `startedAt`, else when it was made.
+export def run-records [result: any]: nothing -> list<any> {
+  $result | require-fields "automation runs" [runs] | get runs | require-each-fields "a run" [status]
+  | each {|run|
+    let started = $run.startedAt? | default $run.createdAt?
+    {
+      number: $run.runNumber?
+      status: $run.status
+      started_at: (if $started == null { null } else { $started | from-milliseconds })
+    }
+  }
+}
+
+# What an automation of the list holds of the fields `provision.nu` writes.
+export def automation-settings [entry: record]: nothing -> record {
+  let setup = $entry.bot?.agentSetup?
+  {
+    rrule: $entry.rrule?
+    prompt: $entry.prompt?
+    precheck: $entry.precheck?.command?
+    precheck_timeout: $entry.precheck?.timeoutSeconds?
+    runs_in: $entry.bot?.runsIn?
+    results_to: $entry.bot?.resultsTo?
+    agent: $setup.agent?
+    model: $setup.launch?.model?
+    effort: $setup.launch?.options?.effort?
+    grace: $entry.missedRunGraceMinutes?
+  }
+}
+
+# The fields of `settings` (what `automation-settings` returns) that differ from those an
+# automation of `factory-automations` wants. A wanted null is any value.
+export def automation-drift [settings: record, wanted: record]: nothing -> list<string> {
+  $wanted | columns | where {|field|
+    ($wanted | get $field) != null and ($settings | get -o $field) != ($wanted | get $field)
+  }
+}
+
+# The lead's pair `provision.nu` last set, as {model, effort} from `<state>/lead.json`, or
+# null when the file is missing or does not parse.
+export def read-lead-pair [state: string]: nothing -> any {
+  let file = $"($state)/lead.json"
+  if not ($file | path exists) { return null }
+  try { open --raw $file | from json | select model effort } catch { null }
+}
+
+# The minute from 0 to 29 at which this machine's schedules tick, from its hostname's hash,
+# so that two machines do not tick together.
+export def tick-minute [hostname: string]: nothing -> int {
+  ($hostname | hash sha256 | str substring 0..<7 | into int --radix 16) mod 30
+}
+
+# The absolute path of a command, with forward slashes: a value with a slash as it is,
+# a bare name from `which`.
+export def command-path [command: string]: nothing -> string {
+  if ($command =~ '[\\/]') { return ($command | path expand --no-symlink | str replace --all '\' '/') }
+  let found = which $command | where {|entry| $entry.type == "external" } | get -o 0.path
+  if $found == null { error make {msg: $"($command) is not on the search path"} }
+  $found | str replace --all '\' '/'
+}
+
+# The absolute paths and the tick minute the factory's automations are built from. `flags`
+# is {nu, cfg, orca, gh, mise, git, claude, usage}, each a command name or a path.
+export def machine-places [flags: record]: nothing -> record {
+  mut commands = {}
+  for name in [nu orca gh mise claude] { $commands = $commands | insert $name (command-path ($flags | get $name)) }
+  $commands | merge {
+    git: (git-path $flags.git)
+    cfg: ($flags.cfg | path expand --no-symlink | str replace --all '\' '/')
+    usage: ($flags.usage | path expand --no-symlink | str replace --all '\' '/')
+    minute: (tick-minute (sys host | get hostname))
+  }
+}
+
+# The four scheduled automations of the factory, each {name, flags, settings}: the flags
+# that `orca automations create` takes after `--name` and `--bot` and that `edit` takes
+# alike, and the settings the list then holds (those of `automation-settings`). `places`
+# is what `machine-places` returns.
+export def factory-automations [policy: record, places: record]: nothing -> list<any> {
+  let reads = $'--orca "($places.orca)" --gh "($places.gh)" --usage "($places.usage)"'
+  let script = {|name| $'"($places.nu)" "($places.cfg)/($name)"' }
+  let minute = $places.minute
+  let digest = $policy.factory.digest_time | parse "{hour}:{minute}" | first
+  let tools = $'--mise "($places.mise)" --git "($places.git)" --claude "($places.claude)"'
+  let rows = [
+    {
+      name: "Factory intake", trigger: [$"($minute),($minute + 30) * * * *"], rrule: $"($minute),($minute + 30) * * * *"
+      grace: 5, precheck: $"(do $script intake.nu) check ($reads)", timeout: 120
+      prompt: "Scheduled intake run. Use your intake skill, section Scheduled run."
+    }
+    {
+      name: "Factory sweep", trigger: [$"($minute + 10) * * * *"], rrule: $"($minute + 10) * * * *"
+      grace: 30, precheck: $"(do $script factory.nu) sweep --check ($reads)", timeout: 180
+      prompt: "Scheduled sweep. Use your sweep skill."
+    }
+    {
+      name: "Factory upkeep", trigger: [weekly "--day" "1" "--time" "07:30"], rrule: "FREQ=WEEKLY;BYDAY=MO;BYHOUR=7;BYMINUTE=30"
+      grace: null, precheck: $"(do $script upkeep.nu) detect --check ($reads) ($tools)", timeout: 300
+      prompt: "Scheduled upkeep. Use your upkeep skill, section Upkeep run."
+    }
+    {
+      name: "Factory digest", trigger: [weekdays "--time" $policy.factory.digest_time]
+      rrule: $"FREQ=WEEKLY;BYDAY=MO,TU,WE,TH,FR;BYHOUR=($digest.hour | into int);BYMINUTE=($digest.minute | into int)"
+      grace: null, precheck: $"(do $script upkeep.nu) digest --check ($reads)", timeout: 180
+      prompt: "Scheduled digest. Use your upkeep skill, section Digest run."
+    }
+  ]
+  $rows | each {|row|
+    let grace = if $row.grace != null { ["--missed-run-grace-minutes" $"($row.grace)"] } else { [] }
+    {
+      name: $row.name
+      flags: [
+        "--trigger" ...$row.trigger "--runs-in" new "--agent" claude
+        "--model" $policy.runs.model "--effort" $policy.runs.effort "--results-to" none ...$grace
+        "--precheck" $row.precheck "--precheck-timeout" $"($row.timeout)" "--prompt" $row.prompt
+      ]
+      settings: {
+        rrule: $row.rrule, prompt: $row.prompt, precheck: $row.precheck, precheck_timeout: $row.timeout
+        runs_in: new, results_to: none, agent: claude, model: $policy.runs.model, effort: $policy.runs.effort
+        grace: $row.grace
+      }
+    }
+  }
 }
 
 # A pull request as it is on GitHub now, with its protected hits, tags and checks.

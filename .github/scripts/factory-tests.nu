@@ -2196,13 +2196,29 @@ def adapter-cases []: nothing -> list<any> {
       let result = fixture "automations-list.json" | get result
       let fired = {id: "00000000-0000-4000-8000-000000000041", name: "Checks item 12", bot_id: bot-1}
       let live = {id: "00000000-0000-4000-8000-000000000043", name: "Checks item 1", bot_id: bot-1}
-      assert equal (automation-records $result) {automations: [$live], fired: [$fired]}
-      assert equal (automation-records ($result | reject firedWaits)) {automations: [$fired $live], fired: []}
+      let named = {|records| {automations: ($records.automations | select id name bot_id), fired: ($records.fired | select id name bot_id)} }
+      assert equal (do $named (automation-records $result)) {automations: [$live], fired: [$fired]}
+      assert equal (do $named (automation-records ($result | reject firedWaits))) {automations: [$fired $live], fired: []}
       assert equal (automation-records {automations: [], items: [], orphanCount: 0}) {automations: [], fired: []}
       let of_a_project = automation-records ($result | reject automations.1.bot)
-      assert equal $of_a_project.automations [($live | update bot_id null)]
+      assert equal ($of_a_project.automations | select id name bot_id) [($live | update bot_id null)]
+      let settings = (automation-records $result).automations.0
+      assert equal [$settings.rules $settings.settings.runs_in $settings.settings.prompt $settings.settings.grace] [0 chat "Checks reminder for item 1." 720]
+      let ruled = automation-records ($result | reject firedWaits | upsert automations.0.on [{source: github} {source: github}])
+      assert equal ($ruled.automations | get rules) [2 0]
       assert-changed automations {|| automation-records {firedWaits: []} }
       assert-changed name {|| automation-records ($result | reject automations.0.name) }
+    }}
+    {name: "run-records: a run's status and start, from startedAt or else createdAt", run: {||
+      let result = {runs: [
+        {runNumber: 2, status: completed, startedAt: 1767603600000, createdAt: 1767603500000}
+        {runNumber: 1, status: skipped_precheck, createdAt: 1767600000000} {runNumber: 0, status: pending}
+      ]}
+      assert equal (run-records $result) [
+        [number status started_at]; [2 completed 2026-01-05T09:00:00+00:00] [1 skipped_precheck 2026-01-05T08:00:00+00:00] [0 pending null]
+      ]
+      assert-changed runs {|| run-records {} }
+      assert-changed status {|| run-records {runs: [{runNumber: 1}]} }
     }}
     {name: "check-records: each way checks come back", run: {||
       let runs = fixture "pr-checks.json"
@@ -2311,6 +2327,7 @@ const STAND_IN = r#'def --wrapped main [...arguments: string] {
   let calls_file = $folder | path join calls.jsonl
   let earlier = if ($calls_file | path exists) { open --raw $calls_file | lines | each { from json } } else { [] }
   $"($arguments | to json --raw)\n" | save --append $calls_file
+  $"({session: $env.ORCA_AGENT_SESSION_ID?} | to json --raw)\n" | save --append ($folder | path join sessions.jsonl)
 
   let begins = {|call, answer| ($call | str join " ") starts-with $answer.call }
   let answer = open ($folder | path join answers.json) | where {|answer| do $begins $arguments $answer } | get -o 0
@@ -6313,7 +6330,8 @@ const DOCTOR = path self ../../dot_config/orca-factory/doctor.nu
 # method or a field; the one GraphQL query of `read-heads` is a read too.
 const DOCTOR_READS = [
   "orca --version" "orca bot chats" "orca agent list" "orca repo list" "orca bot work list" "orca bot item list"
-  "orca bot item show" "orca auth status" "orca automations trigger-options" "gh auth status" "gh api " "gh run list"
+  "orca bot item show" "orca auth status" "orca automations trigger-options" "orca bot list" "orca automations list"
+  "orca automations runs" "gh auth status" "gh api " "gh run list"
   "chezmoi managed" "chezmoi verify"
 ]
 
@@ -6419,6 +6437,50 @@ def agents-of [sessions: list<string>]: nothing -> record {
   accepted {agents: ($sessions | each {|session| {orcaSessionId: $session, kind: claude, title: "An agent"} }), truncated: false}
 }
 
+# The bot list of Orca with the factory's bot, `bot-1`.
+const BOT_LIST = {bots: [{id: bot-1, name: "Munt Machine", agent: claude, paused: false, linked: true}]}
+
+# An automation of the factory's bot as `orca automations list` holds it, for a row of
+# `factory-automations`.
+def scheduled-entry [id: string, row: record]: nothing -> record {
+  let settings = $row.settings
+  {
+    id: $id, name: $row.name, prompt: $settings.prompt, rrule: $settings.rrule, enabled: false
+    precheck: {command: $settings.precheck, timeoutSeconds: $settings.precheck_timeout}
+    missedRunGraceMinutes: ($settings.grace | default 720)
+    bot: {
+      botId: bot-1, runsIn: $settings.runs_in, resultsTo: $settings.results_to
+      agentSetup: {agent: $settings.agent, launch: {model: $settings.model, options: {effort: $settings.effort}}}
+    }
+  }
+}
+
+# An automation of the list that is not the factory's, with these event rules.
+def other-entry [id: string, bot: string, rules: int]: nothing -> record {
+  let rules_list = if $rules == 0 { [] } else { 1..$rules | each { {source: github, event: issue_opened} } }
+  {id: $id, name: $"Other ($id)", prompt: "Other.", rrule: "0 9 * * *", bot: {botId: $bot}, on: $rules_list}
+}
+
+# The flags that give a run of the doctor or of `provision.nu` in this folder its places:
+# made-up absolute paths for mise and claude, and a usage file in the folder.
+def place-flags [folder: string]: nothing -> list<string> {
+  ["--nushell" $nu.current-exe "--mise" $"($folder)/tools/mise" "--claude" $"($folder)/tools/claude" "--usage" $"($folder)/usage.json"]
+}
+
+# The places those flags and this git give, as `machine-places` returns them.
+def test-places [folder: string, git: string]: nothing -> record {
+  machine-places {
+    nu: $nu.current-exe, cfg: (doctor-cfg), orca: (stand-in-path $folder orca), gh: (stand-in-path $folder gh)
+    mise: $"($folder)/tools/mise", git: $git, claude: $"($folder)/tools/claude", usage: $"($folder)/usage.json"
+  }
+}
+
+# The four automations `provision.nu` writes with these places, as Orca lists them, each with
+# the id `auto-<intake|sweep|upkeep|digest>`.
+def factory-entries [policy: record, places: record]: nothing -> list<any> {
+  factory-automations $policy $places | each {|row| scheduled-entry ($row.name | str replace "Factory " "auto-") $row }
+}
+
 # Runs `doctor.nu` against the stand-in, a home and a dotfiles source of its own, and real git.
 #
 # `options`, all optional: `answers`, the stand-in's replies as [{call, replies}], each taking
@@ -6427,10 +6489,14 @@ def agents-of [sessions: list<string>]: nothing -> record {
 # `rows`, policy tables for `with-rows`; `ignore`, the text of git's global ignore file;
 # `source`, `behind` for a dotfiles source behind its origin, `offline` for one whose
 # origin is gone or `missing` for none; `stand_in_git`, which makes `git` a stand-in too; `clone_path`, the path Orca lists for the test repo; `env`, variables
-# for the doctor; `policy_text`, the policy file in place of the shipped one with `rows`.
+# for the doctor; `policy_text`, the policy file in place of the shipped one with `rows`;
+# `automations`, a closure from the four the factory's bot holds to the list Orca answers
+# (`firedWaits` beside it from `fired`); `lead`, what `<state>/lead.json` holds, null for
+# no file.
 #
 # The result holds the exit code, both outputs, the printed `lines`, the `calls` as
-# command lines, the `home`, the `bot` folder, the `source` and the `clone` paths.
+# command lines, the `home`, the `bot` folder, the `source`, the `clone` and the `state`
+# paths.
 def run-doctor [arguments: list<string>, options: record = {}]: nothing -> record {
   let folder = mktemp --tmpdir-path $env.CASE_FOLDERS --directory | str replace --all '\' '/'
   let home = $"($folder)/home"
@@ -6455,7 +6521,18 @@ def run-doctor [arguments: list<string>, options: record = {}]: nothing -> recor
   let clone_path = $options.clone_path? | default $clone.path
   let managed = if $options.managed? != null { do $options.managed (doctor-managed $home) } else { doctor-managed $home }
   let heads = fixture read-heads.checked.json | update data.repository.hasVulnerabilityAlertsEnabled true
+  let rows = {repos: {$REPO: {}}} | merge ($options.rows? | default {})
+  let is_git_stood_in = $options.stand_in_git? | default false
+  let places = try { test-places $folder (if $is_git_stood_in { stand-in-path $folder git } else { "git" }) } catch { {} }
+  let entries = try { factory-entries (with-rows $rows) $places } catch { [] }
+  let listed = if $options.automations? != null { do $options.automations $entries } else { $entries }
+  let state = $"($folder)/state"
+  let lead = if "lead" in $options { $options.lead } else { $env.SHIPPED_POLICY.lead | select model effort }
+  if $lead != null { mkdir $state; $lead | to json | save $"($state)/lead.json" }
   let defaults = [
+    {call: "orca bot list", replies: [(accepted $BOT_LIST)]}
+    {call: "orca automations list", replies: [(accepted {automations: $listed, firedWaits: ($options.fired? | default [])})]}
+    {call: "orca automations runs", replies: [(accepted {runs: []})]}
     {call: "orca --version", replies: [(reply "1.4.316\n")]}
     {call: "orca bot work list", replies: [(accepted {items: [], botName: "Munt Machine", workspaces: []})]}
     {call: "orca bot item list", replies: [(accepted {items: []})]}
@@ -6483,9 +6560,7 @@ def run-doctor [arguments: list<string>, options: record = {}]: nothing -> recor
   let replaced = $given_helps | each {|answer| $answer.call }
   let helps = $HELP_FLAGS | each {|row| help-answer $row.command $row.flags } | where {|answer| $answer.call not-in $replaced }
   let given_rest = $given | where {|answer| not ($answer.call ends-with " --help") }
-  let is_git_stood_in = $options.stand_in_git? | default false
   write-stand-in $folder ($given_helps ++ $helps ++ $given_rest ++ $kept) --names (if $is_git_stood_in { [orca gh chezmoi git] } else { [orca gh chezmoi] })
-  let rows = {repos: {$REPO: {}}} | merge ($options.rows? | default {})
   let policy_text = $options.policy_text? | default (with-rows $rows | update factory.source_dir $source | to toml)
   $policy_text | save $"($folder)/policy.toml"
 
@@ -6499,6 +6574,7 @@ def run-doctor [arguments: list<string>, options: record = {}]: nothing -> recor
       "--no-config-file" $DOCTOR ...$arguments "--policy" $"($folder)/policy.toml" "--home" $home
       "--orca" (stand-in-path $folder orca) "--gh" (stand-in-path $folder gh) "--chezmoi" (stand-in-path $folder chezmoi)
       ...(if $is_git_stood_in { ["--git" (stand-in-path $folder git)] } else { [] })
+      "--state" $state ...(place-flags $folder)
     ]
   }
   $run | merge {
@@ -6508,6 +6584,7 @@ def run-doctor [arguments: list<string>, options: record = {}]: nothing -> recor
     bot: $"($home)/.orca/bots/munt-machine"
     source: $source
     clone: $clone_path
+    state: $state
   }
 }
 
@@ -6515,9 +6592,13 @@ def run-doctor [arguments: list<string>, options: record = {}]: nothing -> recor
 # the `old_worker` row that breaks check 12.
 def broken-options []: nothing -> record {
   let old_worker = work-row ctx_old working 8day
+  let stuck_run = {runNumber: 4, status: pending, startedAt: (((date now) - 16min | into int) // 1_000_000)}
   {
     old_worker: $old_worker
+    automations: {|entries| $entries | update 0.bot.runsIn chat | append (other-entry stray bot-1 80) }
+    lead: {model: sonnet, effort: low}
     answers: [
+      {call: "orca automations runs --id auto-sweep", replies: [(accepted {runs: [$stuck_run]})]}
       {call: "orca --version", replies: [(reply "1.4.999\n")]}
       {call: "gh auth status", replies: [(reply "" 1 "You are not logged into any GitHub hosts. To log in, run: gh auth login\n")]}
       {call: $"chezmoi verify (doctor-cfg)", replies: [(reply "" 1 "chezmoi: policy.toml has changed since chezmoi last wrote it\n")]}
@@ -6562,10 +6643,15 @@ def broken-lines [run: record, options: record]: nothing -> list<string> {
     $"8. the dotfiles source in ($run.source) is behind origin/main: pull it"
     $"10. ($bot)/skills/extra is not managed"
     $"10. ($run.home)/.claude/skills/factory-worker/roles/stray.md is not managed"
+    "11. Factory intake differs in runs_in: run provision.nu"
+    "11. the automation 'Other stray' is not the factory's"
+    "11. Other stray has 80 event rules; the factory's automations have none"
     $"12. the worker of ctx_old has been open since (started-on $options.old_worker)"
     "13. the policy row of the owner octo-labs is invalid"
     "13. the policy row of octo-dev/gadgets is invalid"
     "14. factory.nu state --item 12 exited 10: Orca output changed: item show has no events."
+    "16. Factory sweep run 4 is still pending after 15 minutes"
+    "17. the machine's automations hold 80 event rules, 80 or more"
     $"18. warning: Dependabot alerts are off in ($REPO): the security detector is silent there"
     "19. orca auth status reads signed-out, not signed-in"
     "19. warning: Orca offers no github ci_finished event"
@@ -6574,6 +6660,7 @@ def broken-lines [run: record, options: record]: nothing -> list<string> {
     "23d. maxEffortLevel in settings.json is high, below xhigh"
     $"23d. availableModels in settings.json leaves out ($others | str join ', ')"
     "23d. warning: CLAUDE_CODE_SUBAGENT_MODEL is set in settings.json"
+    $"23e. the lead pair in ($run.state)/lead.json is sonnet low, not opus medium: run provision.nu"
     "25. the chat 'Job: octo-dev/widgets' of Munt Machine waits on a person"
     $"26. warning: ($REPO): the default branch main is unprotected: its plan offers no branch protection"
     $"27. ($REPO): git does not ignore a file named NUL in ($run.clone)"
@@ -6594,8 +6681,10 @@ def doctor-cases []: nothing -> list<any> {
       let down = run-doctor [] {answers: [{call: "", replies: [(reply "" 1 "down\n")]}]}
       assert equal $down.lines [
         "1. orca --version failed: down" "4. gh is not signed in: down" "5. could not run: chezmoi managed failed: down"
-        "10. could not run: chezmoi managed failed: down" "12. could not run: orca exited 1: down"
-        "14. could not run: orca exited 1: down" "18. could not run: gh api user failed: down"
+        "10. could not run: chezmoi managed failed: down" "11. could not run: orca exited 1: down"
+        "12. could not run: orca exited 1: down" "14. could not run: orca exited 1: down"
+        "16. could not run: orca exited 1: down" "17. could not run: orca exited 1: down"
+        "18. could not run: gh api user failed: down"
         "19. could not run: gh api user failed: down" "25. could not run: orca exited 1: down"
         "26. warning: branch protection was not read: gh api user failed: down" "27. could not run: gh api user failed: down"
       ] $down.stderr
@@ -6605,8 +6694,8 @@ def doctor-cases []: nothing -> list<any> {
       let unread = run-doctor [] {policy_text: "[factory\n"}
       assert equal [$unread.exit_code ($unread.lines | length)] [1 1] $unread.stdout
       assert ($unread.lines.0 starts-with "13. The policy file ") $unread.lines.0
-      assert equal ($unread.calls | where {|call| not ($call ends-with " --help") }) ["gh auth status"]
-      assert equal ($unread.calls | length) (($HELP_FLAGS | length) + 2)
+      assert equal ($unread.calls | where {|call| not ($call ends-with " --help") }) ["gh auth status" "orca automations list --json"]
+      assert equal ($unread.calls | length) (($HELP_FLAGS | length) + 3)
       let signed_out = {call: "gh auth status", replies: [(reply "" 1 "not logged in\n")]}
       let quiet = run-doctor ["--quiet"] {policy_text: "[factory\n", answers: [$signed_out]}
       assert equal ($quiet.lines | length) 2 $quiet.stdout
@@ -6733,6 +6822,85 @@ def doctor-cases []: nothing -> list<any> {
       assert equal ($run.calls | where {|call| $call ends-with " --help" } | length) (($HELP_FLAGS | length) + 1)
       assert equal (missing-flags "  --task-id <id>\n  --item <n>" [--task --item --id]) [--task --id]
     }}
+    {name: "doctor: check 11 fails an automation that is not the factory's, and leaves other bots' alone", run: {||
+      let run = run-doctor [] {automations: {|entries|
+        $entries | append [(other-entry extra bot-1 0) (other-entry elsewhere bot-2 0)]
+      }}
+      assert equal [$run.exit_code $run.lines] [1 ["11. the automation 'Other extra' is not the factory's"]] $run.stderr
+      assert-reads-only $run
+    }}
+    {name: "doctor: check 11 fails two reminders for one item and one for an item not open; a fired one is left out", run: {||
+      let waits = [
+        (automation-entry wait-1 "Checks item 3") (automation-entry wait-2 "Checks item 3") (automation-entry fired-1 "Checks item 3")
+        (automation-entry wait-3 "Checks item 7") (automation-entry fired-2 "Checks item 9")
+      ]
+      let run = run-doctor [] {automations: {|entries| $entries ++ $waits }, fired: [fired-1 fired-2], answers: (open-job-items [])}
+      assert equal $run.lines [
+        "11. 2 automations are named Checks item 3" "11. Checks item 7 waits on an item that is not open"
+      ] $run.stderr
+      assert ("orca bot item list --bot Munt Machine --limit 100 --json" in $run.calls) ($run.calls | str join "\n")
+      let one = run-doctor [] {automations: {|entries| $entries | append (automation-entry wait-1 "Checks item 3") }, answers: (open-job-items [])}
+      assert equal [$one.exit_code $one.lines] [0 []] $one.stderr
+    }}
+    {name: "doctor: check 11 fails a scheduled automation that is missing, doubled or differs from what provision.nu writes", run: {||
+      let run = run-doctor [] {automations: {|entries|
+        let sweep = $entries.1 | update bot.runsIn chat
+        [$entries.0 ($entries.0 | update id auto-intake-2) $sweep $entries.2]
+      }}
+      assert equal $run.lines [
+        "11. 2 automations are named Factory intake" "11. Factory sweep differs in runs_in: run provision.nu"
+        "11. Factory digest is missing: run provision.nu"
+      ] $run.stderr
+      let moved = run-doctor [] {automations: {|entries|
+        $entries | update 3.rrule "FREQ=WEEKLY;BYDAY=MO,TU,WE,TH,FR;BYHOUR=9;BYMINUTE=0" | update 3.bot.resultsTo chat
+        | update 0.precheck.command { str replace " --usage " " " } | update 0.missedRunGraceMinutes 720
+      }}
+      assert equal $moved.lines [
+        "11. Factory intake differs in precheck, grace: run provision.nu" "11. Factory digest differs in rrule, results_to: run provision.nu"
+      ] $moved.stderr
+      let other_settings = run-doctor [] {automations: {|entries| $entries | update 2.missedRunGraceMinutes 60 | update 2.enabled true }}
+      assert equal [$other_settings.exit_code $other_settings.lines] [0 []] $other_settings.stderr
+      let no_bot = run-doctor [] {answers: [{call: "orca bot list", replies: [(accepted {bots: []})]}]}
+      assert equal ($no_bot.lines | where {|line| $line starts-with "11. " }) ["11. could not run: Orca has no bot named Munt Machine: run provision.nu"]
+    }}
+    {name: "doctor: check 16 fails a run of a Factory automation unfinished for over 15 minutes", run: {||
+      let ago = {|age| ((date now) - $age | into int) // 1_000_000 }
+      let intake_runs = [
+        {runNumber: 9, status: pending, startedAt: (do $ago 16min)} {runNumber: 8, status: dispatching, startedAt: (do $ago 14min)}
+        {runNumber: 7, status: completed, startedAt: (do $ago 1hr)} {runNumber: 6, status: skipped_precheck, createdAt: (do $ago 2hr)}
+        {runNumber: 5, status: skipped_missed, createdAt: (do $ago 3hr)} {runNumber: 4, status: dispatch_failed, createdAt: (do $ago 4hr)}
+        {runNumber: 3, status: pending}
+      ]
+      let digest_runs = [
+        {runNumber: 2, status: dispatched, createdAt: (do $ago 1day)} {runNumber: 1, status: wandering, createdAt: (do $ago 2day)}
+      ]
+      let run = run-doctor [] {answers: [
+        {call: "orca automations runs --id auto-intake", replies: [(accepted {runs: $intake_runs})]}
+        {call: "orca automations runs --id auto-digest", replies: [(accepted {runs: $digest_runs})]}
+      ]}
+      assert equal $run.lines [
+        "16. Factory intake run 9 is still pending after 15 minutes" "16. Factory digest run 2 is still dispatched after 15 minutes"
+        "16. warning: Factory digest run 1 has the status wandering, unknown to the doctor"
+      ] $run.stderr
+      assert equal $run.exit_code 1
+      assert equal ($run.calls | where {|call| $call starts-with "orca automations runs --id" }) (
+        [intake sweep upkeep digest] | each {|name| $"orca automations runs --id auto-($name) --limit 100 --json" }
+      )
+      assert-reads-only $run
+    }}
+    {name: "doctor: check 17 fails 80 event rules on the machine and passes 79", run: {||
+      let eighty = run-doctor [] {automations: {|entries| $entries | append [(other-entry first bot-2 40) (other-entry second bot-3 40)] }}
+      assert equal [$eighty.exit_code $eighty.lines] [1 ["17. the machine's automations hold 80 event rules, 80 or more"]] $eighty.stderr
+      let fewer = run-doctor [] {automations: {|entries| $entries | append [(other-entry first bot-2 40) (other-entry second bot-3 39)] }}
+      assert equal [$fewer.exit_code $fewer.lines] [0 []] $fewer.stderr
+    }}
+    {name: "doctor: check 23e fails a missing or different lead.json with the provision line", run: {||
+      let missing = run-doctor [] {lead: null}
+      assert equal $missing.lines [$"23e. the lead pair in ($missing.state)/lead.json is missing, not opus medium: run provision.nu"]
+      assert equal $missing.exit_code 1
+      let other = run-doctor [] {lead: {model: opus, effort: high}}
+      assert equal $other.lines [$"23e. the lead pair in ($other.state)/lead.json is opus high, not opus medium: run provision.nu"]
+    }}
     {name: "doctor: check 12 fails a working row over 7 days; a settled, draft, recent or undated one does not count", run: {||
       let old = work-row ctx_old working 8day
       let rows = [
@@ -6772,7 +6940,7 @@ def doctor-cases []: nothing -> list<any> {
     {name: "doctor: check 19 runs only when a repo has events auto; signed out fails", run: {||
       let quiet = run-doctor []
       let reads = $quiet.calls | where {|call| not ($call ends-with " --help") }
-      assert (not ($reads | any {|call| $call starts-with "orca auth status" or $call starts-with "orca automations" }))
+      assert (not ($reads | any {|call| $call starts-with "orca auth status" or $call starts-with "orca automations trigger-options" }))
       let auto = {rows: {repos: {$REPO: {events: auto}}}}
       let excluded = run-doctor [] {rows: {repos: {$REPO: {events: auto, landing: excluded}}}}
       assert equal [$excluded.exit_code $excluded.lines] [0 []] $excluded.stderr
@@ -6852,6 +7020,257 @@ def doctor-cases []: nothing -> list<any> {
   ]
 }
 
+const PROVISION = path self ../../dot_config/orca-factory/provision.nu
+
+# The calls of `provision.nu` that change something.
+# The line `provision.nu --check` always prints.
+const LOOK_AROUND = "look-around is set off on every run: Orca has no read of it"
+
+const PROVISION_WRITES = ["orca bot set" "orca bot look-around set" "orca automations create" "orca automations edit" "gh label create"]
+
+def writes-of [run: record]: nothing -> list<string> {
+  $run.calls | where {|call| $PROVISION_WRITES | any {|write| $call starts-with $write } }
+}
+
+# Runs `provision.nu` against the stand-in, with a home and a state folder of its own.
+#
+# `options`, all optional: `answers`, the stand-in's replies as [{call, replies}], each taking
+# the place of a default one it begins like; `automations`, a closure from the four the
+# factory's bot should hold to the list Orca answers (none by default); `lead`, what
+# `<state>/lead.json` holds (no file by default); `receipt`, the pair `orca bot set` answers
+# (the shipped [lead] by default); `files`, texts by path under the home; `env`, variables
+# for the script.
+#
+# The result holds the exit code, both outputs, the printed `lines`, the `calls` as command
+# lines and as `arguments`, the `sessions` each call saw in `ORCA_AGENT_SESSION_ID`, the
+# `state` folder, the `places` and the `policy`.
+def run-provision [arguments: list<string>, options: record = {}]: nothing -> record {
+  let folder = mktemp --tmpdir-path $env.CASE_FOLDERS --directory | str replace --all '\' '/'
+  let home = $"($folder)/home"
+  mkdir $home
+  for file in ($options.files? | default {} | transpose name text) {
+    mkdir ($"($home)/($file.name)" | path dirname)
+    $file.text | save $"($home)/($file.name)"
+  }
+  let state = $"($folder)/state"
+  if $options.lead? != null { mkdir $state; $options.lead | to json | save $"($state)/lead.json" }
+  let policy = with-rows {repos: {$REPO: {}}}
+  $policy | to toml | save $"($folder)/policy.toml"
+  let places = test-places $folder git
+  let entries = factory-entries $policy $places
+  let listed = if $options.automations? != null { do $options.automations $entries } else { [] }
+  let receipt = $options.receipt? | default ($policy.lead | select model effort)
+  let defaults = [
+    {call: "orca bot list", replies: [(accepted $BOT_LIST)]}
+    {call: "orca automations list", replies: [(accepted {automations: $listed})]}
+    {call: "orca bot set", replies: [(accepted {bot: {id: bot-1, name: "Munt Machine", launch: {model: $receipt.model, options: {effort: $receipt.effort}}}})]}
+    {call: "orca bot look-around set", replies: [(accepted {bot: {id: bot-1, name: "Munt Machine"}})]}
+    {call: "orca automations create", replies: [(accepted {automation: {id: auto-new}})]}
+    {call: "orca automations edit", replies: [(accepted {automation: {id: auto-edited}})]}
+    {call: "orca repo list", replies: [(reply (fixture "repo-list.json" | to json))]}
+    {call: "gh api user", replies: [(reply "octo-dev\n")]}
+    ...(protection-answers (reply $RULESET) (not-protected))
+    {call: $"gh api repos/($REPO)", replies: [(reply ($REPO_VIEW | to json))]}
+    {call: "gh label create", replies: [(reply "")]}
+  ]
+  let given = $options.answers? | default []
+  let kept = $defaults | where {|answer| not ($given | any {|replacing| $answer.call starts-with $replacing.call }) }
+  write-stand-in $folder ($given ++ $kept)
+  let orca = stand-in-path $folder orca
+  let gh = stand-in-path $folder gh
+  let flags = if ($arguments | first) == labels {
+    ["--gh" $gh "--policy" $"($folder)/policy.toml"]
+  } else {
+    ["--policy" $"($folder)/policy.toml" "--home" $home "--state" $state "--orca" $orca "--gh" $gh ...(place-flags $folder)]
+  }
+  let run = with-env (path-first $folder | merge ($options.env? | default {})) {
+    run-ext $nu.current-exe ["--no-config-file" $PROVISION ...$arguments ...$flags]
+  }
+  let raw = calls-in $folder
+  let sessions_file = $"($folder)/sessions.jsonl"
+  let sessions = if ($sessions_file | path exists) { open --raw $sessions_file | lines | each { from json } | get session } else { [] }
+  $run | merge {
+    lines: ($run.stdout | lines)
+    arguments: $raw
+    calls: ($raw | each { str join " " | str replace --all '\' '/' })
+    sessions: $sessions
+    state: $state
+    places: $places
+    policy: $policy
+  }
+}
+
+# The flags 7.4's table gives each automation after `--name` and `--bot`, written out.
+def table-flags [run: record]: nothing -> record {
+  let places = $run.places
+  let minute = $places.minute
+  let reads = $'--orca "($places.orca)" --gh "($places.gh)" --usage "($places.usage)"'
+  let model = ["--model" $run.policy.runs.model "--effort" $run.policy.runs.effort]
+  let cfg = doctor-cfg
+  {
+    "Factory intake": [
+      "--trigger" $"($minute),($minute + 30) * * * *" "--runs-in" new "--agent" claude ...$model "--results-to" none
+      "--missed-run-grace-minutes" "5" "--precheck" $'"($places.nu)" "($cfg)/intake.nu" check ($reads)' "--precheck-timeout" "120"
+      "--prompt" "Scheduled intake run. Use your intake skill, section Scheduled run."
+    ]
+    "Factory sweep": [
+      "--trigger" $"($minute + 10) * * * *" "--runs-in" new "--agent" claude ...$model "--results-to" none
+      "--missed-run-grace-minutes" "30" "--precheck" $'"($places.nu)" "($cfg)/factory.nu" sweep --check ($reads)'
+      "--precheck-timeout" "180" "--prompt" "Scheduled sweep. Use your sweep skill."
+    ]
+    "Factory upkeep": [
+      "--trigger" weekly "--day" "1" "--time" "07:30" "--runs-in" new "--agent" claude ...$model "--results-to" none
+      "--precheck" $'"($places.nu)" "($cfg)/upkeep.nu" detect --check ($reads) --mise "($places.mise)" --git "($places.git)" --claude "($places.claude)"'
+      "--precheck-timeout" "300" "--prompt" "Scheduled upkeep. Use your upkeep skill, section Upkeep run."
+    ]
+    "Factory digest": [
+      "--trigger" weekdays "--time" $run.policy.factory.digest_time "--runs-in" new "--agent" claude ...$model "--results-to" none
+      "--precheck" $'"($places.nu)" "($cfg)/upkeep.nu" digest --check ($reads)' "--precheck-timeout" "180"
+      "--prompt" "Scheduled digest. Use your upkeep skill, section Digest run."
+    ]
+  }
+}
+
+def provision-cases []: nothing -> list<any> {
+  [
+    {name: "provision: exit 2 without the bot, and with munt-machine-2", run: {||
+      let no_bot = run-provision [] {answers: [{call: "orca bot list", replies: [(accepted {bots: [{id: bot-2, name: "Other"}]})]}]}
+      assert equal [$no_bot.exit_code ($no_bot.stderr | str trim)] [2 "Create the bot named Munt Machine in Orca first"]
+      assert equal $no_bot.calls ["orca bot list --json"]
+      let second = run-provision [] {files: {".orca/bots/munt-machine-2/bot.json": "{}"}}
+      assert equal $second.exit_code 2 $second.stderr
+      assert ($second.stderr has "munt-machine-2 exists: Orca made a second folder for the bot") $second.stderr
+      assert equal (writes-of $second) []
+    }}
+    {name: "provision: bot set passes both flags and writes lead.json from the receipt", run: {||
+      let run = run-provision [] {receipt: {model: opus, effort: high}}
+      assert equal $run.exit_code 0 $run.stderr
+      assert ([orca bot set "--bot" "Munt Machine" "--model" opus "--effort" medium "--json"] in $run.arguments) ($run.calls | str join "\n")
+      assert equal (open --raw $"($run.state)/lead.json" | from json) {model: opus, effort: high}
+      assert equal $run.lines.0 "set the lead pair to opus high"
+      assert ([orca bot look-around set "--bot" "Munt Machine" "--off" "--json"] in $run.arguments)
+    }}
+    {name: "provision: each automation is created --disabled with every flag of 7.4's table, and every precheck quotes absolute paths and --usage", run: {||
+      let run = run-provision []
+      assert equal $run.exit_code 0 $run.stderr
+      let table = table-flags $run
+      let creates = $run.arguments | where {|call| ($call | take 3) == [orca automations create] }
+      assert equal $creates ($table | items {|name, flags|
+        [orca automations create "--name" $name "--bot" "Munt Machine" ...$flags "--disabled" "--json"]
+      })
+      assert equal ($run.lines | slice 1..4) ($table | columns | each {|name| $"created ($name), disabled" })
+      for call in $creates {
+        let precheck = $call | get (($call | enumerate | where item == "--precheck" | first | get index) + 1)
+        let quoted = $precheck | parse --regex '"(?<value>[^"]*)"' | get value
+        assert (($quoted | length) >= 5) $precheck
+        for value in $quoted { assert equal ($value | path expand | str replace --all '\' '/') $value }
+        assert ($precheck has $'--usage "($run.places.usage)"') $precheck
+        assert ($precheck =~ '^"[^"]+" "[^"]+/(intake|factory|upkeep)\.nu" ') $precheck
+      }
+    }}
+    {name: "provision: <m> is the same on every run and within 0 to 29 (a made-up hostname)", run: {||
+      let minute = tick-minute "build-box-7"
+      assert equal (tick-minute "build-box-7") $minute
+      assert ($minute >= 0 and $minute <= 29)
+      let minutes = 1..200 | each {|number| tick-minute $"host-($number)" }
+      assert ($minutes | all {|value| $value >= 0 and $value <= 29 })
+      assert (($minutes | uniq | length) > 20)
+      let first = run-provision ["--check"]
+      let second = run-provision ["--check"]
+      assert equal $first.places.minute $second.places.minute
+      assert equal $first.places.minute (tick-minute (sys host | get hostname))
+    }}
+    {name: "provision: a present automation is edited without --bot, --name, --enabled or --disabled", run: {||
+      let run = run-provision [] {
+        lead: {model: opus, effort: medium}
+        automations: {|entries| $entries | update 1.bot.runsIn chat | update 1.enabled true }
+      }
+      assert equal $run.exit_code 0 $run.stderr
+      assert equal ($run.lines | first) "edited Factory sweep: runs_in"
+      let edits = $run.arguments | where {|call| ($call | take 3) == [orca automations edit] }
+      assert equal $edits [[orca automations edit auto-sweep ...((table-flags $run) | get "Factory sweep") "--json"]]
+      for flag in [--bot --name --enabled --disabled] { assert ($flag not-in $edits.0) $flag }
+      assert equal (writes-of $run | where {|call| $call starts-with "orca automations create" }) []
+      let doubled = run-provision [] {automations: {|entries| $entries | append ($entries.0 | update id auto-intake-2) }}
+      assert equal $doubled.exit_code 1
+      assert equal ($doubled.stderr | str trim) "2 automations are named Factory intake: remove all but one"
+      assert equal (writes-of $doubled | where {|call| $call starts-with "orca automations" }) []
+    }}
+    {name: "provision --check: prints the changes and calls nothing that writes; a second run changes nothing", run: {||
+      let fresh = run-provision ["--check"]
+      assert equal $fresh.exit_code 0 $fresh.stderr
+      assert equal $fresh.lines [
+        "would set the lead pair to opus medium" "would create Factory intake, disabled" "would create Factory sweep, disabled"
+        "would create Factory upkeep, disabled" "would create Factory digest, disabled" $LOOK_AROUND
+      ]
+      assert equal (writes-of $fresh) []
+      let drifted = run-provision ["--check"] {lead: {model: opus, effort: medium}, automations: {|entries| $entries | update 3.prompt "Old." }}
+      assert equal [$drifted.lines (writes-of $drifted)] [["would edit Factory digest: prompt" $LOOK_AROUND] []]
+      let settled = {lead: {model: opus, effort: medium}, automations: {|entries| $entries }}
+      let again = run-provision [] $settled
+      assert equal [$again.exit_code $again.lines] [0 ["nothing to change"]] $again.stderr
+      assert equal (writes-of $again) ["orca bot look-around set --bot Munt Machine --off --json"]
+      let checked = run-provision ["--check"] $settled
+      assert equal [$checked.lines (writes-of $checked)] [["nothing to change" $LOOK_AROUND] []]
+    }}
+    {name: "provision: a failure prints the changes made before it", run: {||
+      let run = run-provision [] {answers: [
+        {call: "orca automations create", replies: [(accepted {automation: {id: auto-new}}) (declined invalid_argument)]}
+      ]}
+      assert equal [$run.exit_code $run.lines] [1 ["set the lead pair to opus medium" "created Factory intake, disabled"]]
+      assert equal ($run.stderr | str trim) "orca: invalid_argument: Orca says invalid_argument"
+    }}
+    {name: "provision: Orca never sees the chat's ORCA_AGENT_SESSION_ID", run: {||
+      let session = {ORCA_AGENT_SESSION_ID: chat-home}
+      let run = run-provision [] {env: $session}
+      assert equal $run.exit_code 0 $run.stderr
+      assert (($run.sessions | length) > 3)
+      assert ($run.sessions | all {|session| $session == null }) ($run.sessions | to nuon)
+      let labels = run-provision [labels "octo-dev/scratch"] {env: $session}
+      assert equal $labels.sessions [chat-home chat-home]
+    }}
+    {name: "git-path: on Windows git's cmd/git.exe above --exec-path, whichever git is named", run: {||
+      let folder = mktemp --tmpdir-path $env.CASE_FOLDERS --directory | slashed-path
+      let git = $"($folder)/Git/cmd/git.exe"
+      if $nu.os-info.name != "windows" {
+        assert equal (git-path git) (which git | get 0.path)
+        return
+      }
+      mkdir ($git | path dirname)
+      "" | save $git
+      write-stand-in $folder [{call: "git --exec-path", replies: [(reply $"($folder)/Git/mingw64/libexec/git-core\n")]}] --names [git]
+      assert equal (git-path (stand-in-path $folder git)) $git
+      let real = git-path git
+      assert ($real ends-with "/cmd/git.exe") $real
+      assert equal (git-path (^git --exec-path | str trim | path dirname | path dirname | path dirname | path join bin/git.exe)) $real
+      rm $git
+      assert equal (error-of { git-path (stand-in-path $folder git) }) $"No cmd/git.exe in any folder above ($folder)/Git/mingw64/libexec/git-core."
+    }}
+    {name: "provision: names each allowed repo whose default branch is not protected, and changes no repo setting", run: {||
+      let unset = run-provision ["--check"] {answers: (protection-answers (reply "[]") (not-protected))}
+      assert equal ($unset.lines | last) $"($REPO): main is not protected against force pushes and deletion"
+      let plan = run-provision ["--check"] {answers: (protection-answers (upgrade-plan) (upgrade-plan))}
+      assert equal ($plan.lines | last) $"($REPO): unprotected, and its plan offers no branch protection"
+      let refused = run-provision ["--check"] {answers: (protection-answers (github-refusal 502 "Server Error") (not-protected))}
+      assert (($refused.lines | last) starts-with $"($REPO): GitHub did not say how the branch is protected") ($refused.lines | last)
+      assert equal $refused.exit_code 0
+      for run in [$unset $plan $refused] {
+        assert ($run.calls | where {|call| $call starts-with "gh " } | all {|call| $call starts-with "gh api " and not ($call has " -X ") })
+      }
+    }}
+    {name: "provision labels: both labels with --force", run: {||
+      let run = run-provision [labels "octo-dev/scratch"]
+      assert equal $run.exit_code 0 $run.stderr
+      assert equal $run.arguments [
+        [gh label create factory "-R" "octo-dev/scratch" "--force"] [gh label create factory-claimed "-R" "octo-dev/scratch" "--force"]
+      ]
+      assert equal $run.lines ["octo-dev/scratch: label factory" "octo-dev/scratch: label factory-claimed"]
+      let refused = run-provision [labels "octo-dev/scratch"] {answers: [{call: "gh label create", replies: [(reply "" 1 "HTTP 404: Not Found\n")]}]}
+      assert equal [$refused.exit_code ($refused.stderr | str trim)] [1 "gh label create factory failed: HTTP 404: Not Found"]
+    }}
+  ]
+}
+
 def main [] {
   let folder = mktemp --tmpdir --directory | path expand
   let policy_file = $folder | path join policy.toml
@@ -6865,7 +7284,7 @@ def main [] {
     (brief-header-cases) (land-cases) (adapter-cases)
     (stand-in-cases) (refusal-cases) (upkeep-cases) (ownership-cases) (intake-cases) (record-cases) (next-cases) (worker-cases) (look-first-cases) (push-guard-cases) (followup-cases)
     (wait-cases) (second-job-cases) (owner-words-cases) (issue-cases) (definition-cases) (ask-cases) (landing-cases) (closing-cases) (answered-cases) (changed-output-cases) (dry-run-cases) (usage-cases)
-    (doctor-cases)
+    (doctor-cases) (provision-cases)
   ] | flatten
   let failures = $cases | par-each --keep-order {|case|
     try { do $case.run; null } catch {|problem| {name: $case.name, problem: ($problem.rendered? | default $problem.msg)} }
