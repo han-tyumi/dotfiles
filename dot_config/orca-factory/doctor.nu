@@ -104,6 +104,37 @@ def check-help [context: record]: nothing -> list<any> {
   } | compact
 }
 
+# The checks that read Orca's models or the Snapshot, which a run reads once for all of them.
+const SHARED_READERS = [check-models check-routing-lint check-model-efforts check-ran-off-row]
+
+def shared-reads [context: record]: nothing -> record {
+  {
+    models: (try { {value: (list-models $context.orca), error: null} } catch {|problem| {value: null, error: $problem.msg} })
+    snapshot: (try {
+      {value: (read-snapshot $"($context.cfg)/routing.md"), error: null}
+    } catch {|problem| {value: null, error: $problem.msg} })
+  }
+}
+
+def shared-value [context: record, name: string]: nothing -> any {
+  let read = $context.shared | get $name
+  if $read.error != null { error make {msg: $read.error} }
+  $read.value
+}
+
+def snapshot-of [context: record]: nothing -> record { shared-value $context snapshot }
+
+def offered-of [context: record]: nothing -> list<any> { shared-value $context models }
+
+# Every model the policy names is offered, as an id or as what an alias resolves to.
+def check-models [context: record]: nothing -> list<any> {
+  let offered = offered-of $context
+  let names = ($offered | get id) ++ ($offered | get resolved)
+  routing-models (require-policy $context) | where {|model| $model not-in $names } | each {|model|
+    failure $"orca agent models lists no ($model)"
+  }
+}
+
 def check-gh-auth [context: record]: nothing -> list<any> {
   let run = run-ext $context.gh [auth status]
   if $run.exit_code != 0 { [(failure $"gh is not signed in: (last-words $run)")] } else { [] }
@@ -342,6 +373,132 @@ def check-lead-pair [context: record]: nothing -> list<any> {
   [(failure $"the lead pair in ($context.state)/lead.json is ($held), not ($lead.model) ($lead.effort): run provision.nu")]
 }
 
+def check-routing-lint [context: record]: nothing -> list<any> {
+  routing-lint (require-policy $context) (snapshot-of $context) | each {|line|
+    if $line.level == "warn" { warning $line.text } else { failure $line.text }
+  }
+}
+
+# Each pair of the table is offered with its effort; an alias that resolves to another id
+# than the Snapshot's is a warning. A model Orca does not offer at all is check 3's.
+def check-model-efforts [context: record]: nothing -> list<any> {
+  let snapshot = snapshot-of $context
+  let offered = offered-of $context
+  let pairs = routing-rows (require-policy $context) | each {|row|
+    [{model: $row.model, effort: $row.effort} {model: $row.fallback_model, effort: $row.fallback_effort}]
+  } | flatten | where {|pair| $pair.model != null } | uniq
+  mut findings = []
+  for pair in $pairs {
+    let entry = $offered | where {|model| $model.id == $pair.model } | get -o 0
+    if $entry == null {
+      if ($offered | any {|model| $model.resolved == $pair.model }) {
+        $findings = $findings | append (failure $"orca agent models has no entry of its own for ($pair.model), so its efforts are unknown")
+      }
+    } else if $pair.effort not-in $entry.efforts {
+      $findings = $findings | append (failure $"orca agent models lists no ($pair.effort) for ($pair.model)")
+    }
+  }
+  let aliases = $snapshot.aliases? | default {}
+  for alias in ($aliases | columns) {
+    let entry = $offered | where {|model| $model.id == $alias } | get -o 0
+    let pinned = $aliases | get $alias
+    if $entry != null and $entry.resolved != $pinned {
+      $findings = $findings | append (warning $"($alias) resolves to ($entry.resolved), not the Snapshot's ($pinned)")
+    }
+  }
+  $findings | uniq
+}
+
+# The names a model goes by: itself, what Orca resolves it to and the Snapshot's id for it.
+def model-names [model: string, offered: list<any>, snapshot: record]: nothing -> list<string> {
+  let resolved = $offered | where {|entry| $entry.id == $model } | get -o 0.resolved
+  [$model $resolved ($snapshot.aliases? | default {} | get -o $model)] | compact | uniq
+}
+
+# The newest dispatch of each row, on the bot's open items and those closed in the last 7
+# days, ran as its `FACTORY dispatch` says: what Orca was asked for, what it launched and,
+# when a report names the session, the first response of its main transcript. A dispatch
+# comment that lacks a field is left out, with one warning for all of them.
+def check-ran-off-row [context: record]: nothing -> list<any> {
+  let policy = require-policy $context
+  let jobs = list-job-items $context.orca $policy.factory.bot --closed-since ((date now) - 7day)
+  let snapshot = snapshot-of $context
+  let offered = offered-of $context
+  let fields = [role row model effort dispatch]
+  let started = $jobs | each {|job|
+    $job.dispatches | each {|dispatch|
+      let report = $job.reports ++ $job.unconfirmed | where {|report| $report.dispatch? == $dispatch.dispatch? and ($report.session? | default none) != "none" }
+      {
+        item: $job.item, k: $dispatch.k?, role: $dispatch.role?, row: $dispatch.row?, model: $dispatch.model?
+        effort: $dispatch.effort?, dispatch: $dispatch.dispatch?, at: $dispatch.at, session: ($report | get -o 0.session)
+      }
+    }
+  } | flatten
+  let lacking = $started | each {|dispatch|
+    let missing = $fields | where {|field| ($dispatch | get $field) == null }
+    if ($missing | is-not-empty) { $"item ($dispatch.item) k=($dispatch.k | default none) lacks ($missing | str join ', ')" }
+  }
+  let complete = $started | where {|dispatch| $fields | all {|field| ($dispatch | get $field) != null } }
+  let newest = $complete | group-by {|dispatch| $"($dispatch.role) ($dispatch.row)" } | values | each {|group| $group | sort-by at | last }
+  let is_same = {|wanted, seen|
+    $seen != null and $seen.effort? == $wanted.effort and ($seen.model? in (model-names $wanted.model $offered $snapshot))
+  }
+  mut findings = if ($lacking | is-empty) { [] } else {
+    [(warning $"dispatch comments left out for a missing field: ($lacking | str join '; ')")]
+  }
+  let launches = $newest | par-each --keep-order --threads 6 {|dispatch|
+    try { read-launch $context.orca $dispatch.dispatch } catch {|problem| {error: $problem.msg} }
+  }
+  for read in ($newest | zip $launches) {
+    let dispatch = $read.0
+    let launch = $read.1
+    if $launch.error? != null {
+      $findings = $findings | append (warning $"the launch of ($dispatch.dispatch) was not read: ($launch.error)")
+      continue
+    }
+    let first = if $dispatch.session != null {
+      read-transcripts $"($context.home)/.claude/projects" [$dispatch.session] | where {|row| $row.kind == "main" } | get -o 0
+    }
+    let seen = [
+      {where: requested, pair: $launch.requested} {where: launched, pair: $launch.effective}
+      (if $first != null { {where: "first response", pair: $first} })
+    ] | compact
+    let off = $seen | where {|entry| not (do $is_same $dispatch $entry.pair) } | get -o 0
+    if $off != null {
+      let what = $"($off.where) ($off.pair.model? | default none) ($off.pair.effort? | default none)"
+      $findings = $findings | append (failure $"($dispatch.role) ($dispatch.row) ran off-row: ($what)")
+    }
+  }
+  $findings
+}
+
+# The plumbing proof names the installed versions and leaves no pair unproven.
+def check-proof [context: record]: nothing -> list<any> {
+  let file = $"($context.state)/routing-proof.json"
+  if not ($file | path exists) { return [(warning $"plumbing proof is missing from ($file): run it")] }
+  let proof = try { open --raw $file | from json } catch { null }
+  if not (($proof | describe) starts-with "record") { return [(warning $"plumbing proof ($file) does not parse: run it again")] }
+  let orca = run-ext $context.orca ["--version"]
+  let claude = run-ext $context.claude ["--version"]
+  if $orca.exit_code != 0 { error make {msg: $"orca --version failed: (last-words $orca)"} }
+  if $claude.exit_code != 0 { error make {msg: $"claude --version failed: (last-words $claude)"} }
+  let versions = $"($orca.stdout | str trim) and ($claude.stdout | str trim)"
+  let unproven = $proof.unproven? | default []
+  [
+    (if $proof.orca? != ($orca.stdout | str trim) or $proof.claude? != ($claude.stdout | str trim) {
+      warning $"plumbing proof is for ($proof.orca?) and ($proof.claude?), not ($versions): run it again"
+    })
+    (if ($unproven | is-not-empty) { warning $"plumbing proof lacks ($unproven | str join ', '): run it for them" })
+  ] | compact
+}
+
+def check-gate-reading [context: record]: nothing -> list<any> {
+  let reading = read-usage $context.usage (date now)
+  let since = (date now) - 2hr
+  let is_fresh = [$reading.weekly $reading.fable_weekly] | all {|series| $series != null and $series.at >= $since }
+  if $is_fresh { [] } else { [(warning "gate reading stale: Fable rows are running on their fallback")] }
+}
+
 def check-waiting-chats [context: record]: nothing -> list<any> {
   let bot = (require-policy $context).factory.bot
   let chats = orca-json $context.orca [bot chats "--bot" $bot] | require-fields "chat list" [chats] | get chats
@@ -391,12 +548,13 @@ def check-nul-ignored [context: record]: nothing -> list<any> {
 # makes its lines, and whether it reads the policy.
 const CHECKS = [
   [check name reads_policy];
-  ["1" check-version true] ["2" check-help false] ["4" check-gh-auth false] ["5" check-managed true]
+  ["1" check-version true] ["2" check-help false] ["3" check-models true] ["4" check-gh-auth false] ["5" check-managed true]
   ["6" check-bot-folder true] ["7" check-soul true] ["8" check-source true] ["10" check-unmanaged true]
   ["11" check-automations true] ["12" check-open-workers true] ["13" check-policy true]
   ["14" check-adapters true] ["15" check-bash false] ["16" check-stuck-runs true] ["17" check-event-rules false]
   ["18" check-alerts true] ["19" check-events true] ["20" check-send-help false]
-  ["23d" check-effort-settings true] ["23e" check-lead-pair true] ["25" check-waiting-chats true]
+  ["23a" check-routing-lint true] ["23b" check-model-efforts true] ["23d" check-effort-settings true]
+  ["23e" check-lead-pair true] ["23f" check-ran-off-row true] ["23g" check-proof false] ["23h" check-gate-reading false] ["25" check-waiting-chats true]
   ["26" check-protection true]
   ["27" check-nul-ignored true]
 ]
@@ -405,6 +563,12 @@ def run-check [name: string, context: record]: nothing -> list<any> {
   match $name {
     "check-version" => (check-version $context)
     "check-help" => (check-help $context)
+    "check-models" => (check-models $context)
+    "check-routing-lint" => (check-routing-lint $context)
+    "check-model-efforts" => (check-model-efforts $context)
+    "check-ran-off-row" => (check-ran-off-row $context)
+    "check-proof" => (check-proof $context)
+    "check-gate-reading" => (check-gate-reading $context)
     "check-gh-auth" => (check-gh-auth $context)
     "check-managed" => (check-managed $context)
     "check-bot-folder" => (check-bot-folder $context)
@@ -509,8 +673,11 @@ def main [
   # comes first and those checks do not run.
   mut findings = if $loaded.error != null { [((failure $loaded.error) | insert check "13")] } else { [] }
   let runnable = if $loaded.error != null { $CHECKS | where {|check| not $check.reads_policy } } else { $CHECKS }
+  mut shared: any = null
   for check in $runnable {
-    let lines = try { run-check $check.name $context } catch {|problem| [(failure $"could not run: ($problem.msg)")] }
+    if $check.name in $SHARED_READERS and $shared == null { $shared = shared-reads $context }
+    let checked = $context | insert shared $shared
+    let lines = try { run-check $check.name $checked } catch {|problem| [(failure $"could not run: ($problem.msg)")] }
     $findings = $findings ++ ($lines | each {|line| $line | insert check $check.check })
   }
   doctor-lines $findings $quiet | each { print $in } | ignore

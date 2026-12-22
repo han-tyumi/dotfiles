@@ -2056,7 +2056,7 @@ export const HELP_FLAGS = [
   ["orchestration worker-start" [
     --worktree --base-branch --item --agent --model --effort --keep-open --spec-file --task-title --retry-of --task
   ]]
-  ["orchestration worker-show" [--dispatch]]
+  ["orchestration worker-show" [--dispatch --full]]
   ["orchestration worker-release" [--dispatch]]
   ["orchestration worker-stop" [--dispatch]]
   ["bot item add" [--done-means-file --description-file --link]]
@@ -2094,6 +2094,7 @@ export const HELP_FLAGS = [
   ["agent list" [--state]]
   ["agent send" []]
   ["agent read" []]
+  ["agent models" [--agent]]
 ]
 
 # The flags a help text does not name as whole words: `--task` is not found in `--task-id`.
@@ -2200,6 +2201,185 @@ export def routing-models [policy: record]: nothing -> list<string> {
   let rows = $policy.routing? | default {} | values | each { values } | flatten
   let models = $rows | each {|row| [$row.model? $row.fallback_model?] } | flatten
   $models | append [$policy.lead?.model? $policy.runs?.model?] | compact | uniq
+}
+
+# The Snapshot of `routing.md`: its first fenced `toml` block, parsed. Raises when the text
+# has none or it does not parse.
+export def snapshot-record [text: string]: nothing -> record {
+  let block = $text | parse --regex '(?s)```toml\r?\n(?<body>.*?)```' | get -o 0.body
+  if $block == null { error make {msg: "routing.md has no toml Snapshot block"} }
+  try { $block | from toml } catch {|problem|
+    error make {msg: $"the Snapshot block of routing.md does not parse: ($problem.msg)"}
+  }
+}
+
+export def read-snapshot [path: string]: nothing -> record {
+  let text = try { open --raw $path | into string } catch { error make {msg: $"($path) cannot be read"} }
+  snapshot-record $text
+}
+
+const EFFORT_LEVELS = [low medium high xhigh max]
+
+# Every row of the routing table, then `[lead]` and `[runs]`, each {name, model, effort,
+# fallback_model, fallback_effort, worker}: `name` as `<role>.<row>`, `worker` true for a
+# row of the table.
+export def routing-rows [policy: record]: nothing -> list<any> {
+  mut rows = []
+  let table = $policy.routing? | default {}
+  for role in ($table | columns) {
+    let role_rows = $table | get $role
+    for name in ($role_rows | columns) {
+      let row = $role_rows | get $name
+      $rows = $rows | append {
+        name: $"($role).($name)", model: $row.model?, effort: $row.effort?
+        fallback_model: $row.fallback_model?, fallback_effort: $row.fallback_effort?, worker: true
+      }
+    }
+  }
+  for name in [lead runs] {
+    let row = $policy | get -o $name
+    if $row != null {
+      $rows = $rows | append {
+        name: $name, model: $row.model?, effort: $row.effort?, fallback_model: null, fallback_effort: null, worker: false
+      }
+    }
+  }
+  $rows
+}
+
+# The broken rules of the routing table, each {level, text}, empty for a valid table.
+# `snapshot` is the parsed Snapshot of `routing.md`.
+export def routing-lint [policy: record, snapshot: record]: nothing -> list<any> {
+  let known = [fable opus sonnet] ++ ($snapshot.ids? | default [])
+  let haiku_id = $snapshot.aliases?.haiku? | default "a Snapshot id"
+  mut lines = []
+  for row in (routing-rows $policy) {
+    let pairs = [{key: model, model: $row.model, effort: $row.effort, is_fallback: false}] ++ (
+      if $row.fallback_model != null or $row.fallback_effort != null {
+        [{key: fallback_model, model: $row.fallback_model, effort: $row.fallback_effort, is_fallback: true}]
+      } else { [] }
+    )
+    for pair in $pairs {
+      if $pair.is_fallback and $pair.model == null {
+      } else if $pair.model == "haiku" {
+        $lines = $lines | append {level: fail, text: $"($row.name): the alias haiku takes no effort in Orca; name ($haiku_id)"}
+      } else if $pair.model not-in $known {
+        $lines = $lines | append {level: fail, text: $"($row.name): ($pair.key) ($pair.model | default nothing) is not fable, opus, sonnet or a Snapshot id"}
+      }
+      let effort_key = if $pair.is_fallback { "fallback_effort" } else { "effort" }
+      if $pair.is_fallback and $pair.effort == null {
+      } else if $pair.effort not-in $EFFORT_LEVELS {
+        $lines = $lines | append {level: fail, text: $"($row.name): ($effort_key) ($pair.effort | default nothing) is not low, medium, high or xhigh"}
+      } else if $pair.effort == "max" {
+        $lines = $lines | append {level: fail, text: $"($row.name): ($effort_key) is max, which no row uses"}
+      } else if $pair.effort == "xhigh" and not ($row.name == "plan.epic" and $pair.is_fallback) {
+        $lines = $lines | append {level: fail, text: $"($row.name): ($effort_key) is xhigh, which only plan.epic's fallback_effort may be"}
+      }
+    }
+    let has_both_fallbacks = $row.fallback_model != null and $row.fallback_effort != null
+    if $row.worker and $row.model == "fable" and not $has_both_fallbacks {
+      $lines = $lines | append {level: fail, text: $"($row.name): a fable row needs fallback_model and fallback_effort"}
+    } else if not $has_both_fallbacks and ($row.fallback_model != null or $row.fallback_effort != null) {
+      $lines = $lines | append {level: fail, text: $"($row.name): fallback_model and fallback_effort go together"}
+    }
+    if not $row.worker and $row.model == "fable" {
+      $lines = $lines | append {level: fail, text: $"($row.name): [($row.name)] may not be fable"}
+    }
+    if $row.worker and $row.effort == "low" {
+      $lines = $lines | append {level: warn, text: $"($row.name): a worker row at low"}
+    }
+  }
+  $lines
+}
+
+# The models Orca offers for claude, as [{id, resolved, efforts}].
+export def list-models [orca: string]: nothing -> list<any> {
+  model-records (orca-json $orca [agent models "--agent" claude])
+}
+
+export def model-records [result: any]: nothing -> list<any> {
+  $result | require-fields "agent models" [models] | get models | require-each-fields "a model" [id]
+  | each {|model|
+    let efforts = $model.efforts? | default [] | each {|effort| $effort.value? } | compact
+    {id: $model.id, resolved: ($model.resolvedModel? | default $model.id), efforts: $efforts}
+  }
+}
+
+# What Orca launched for a dispatch, {requested, effective}, each {model, effort} or null.
+export def read-launch [orca: string, dispatch: string]: nothing -> record {
+  launch-record (orca-json $orca [orchestration worker-show "--dispatch" $dispatch "--full"])
+}
+
+export def launch-record [result: any]: nothing -> record {
+  let launch = $result | require-fields "worker show" [worker] | get worker.startOptions?.launch?
+  let pair = {|side| if $side != null { {model: $side.model?, effort: $side.effort?} } }
+  {requested: (do $pair $launch.requested?), effective: (do $pair $launch.effective?)}
+}
+
+const SESSION_ID = '^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$'
+
+# The responses of some sessions in Claude Code's transcripts under `projects`, each
+# {session, kind, model, effort, id, request, timestamp, usage}, in file order: `kind` is
+# `main` for `*/<session>.jsonl` and `nested` for each `agent-*.jsonl` under
+# `*/<session>/subagents/` at any depth. A compaction is two rows of
+# `subagents/model-calls/calls.jsonl.record`, one that sent and one that came back; it
+# counts once, as a `main` row of its session, from the row that came back. A session id
+# that is not a UUID, and a line that does not parse, are left out.
+export def read-transcripts [projects: string, sessions: list<string>]: nothing -> list<any> {
+  let root = $projects | str replace --all '\' '/' | str trim --right --char '/'
+  mut rows = []
+  for session in ($sessions | where {|session| $session =~ $SESSION_ID }) {
+    let files = (glob $"($root)/*/($session).jsonl" | each {|file| {file: $file, kind: main} }) ++ (
+      glob $"($root)/*/($session)/subagents/**/agent-*.jsonl" | each {|file| {file: $file, kind: nested} }
+    )
+    for entry in $files {
+      $rows = $rows ++ (transcript-rows (json-lines $entry.file) $session $entry.kind)
+    }
+    for record in (glob $"($root)/*/($session)/subagents/model-calls/calls.jsonl.record") {
+      $rows = $rows ++ (compaction-rows (json-lines $record) $session)
+    }
+  }
+  $rows
+}
+
+def json-lines [file: string]: nothing -> list<any> {
+  let text = try { open --raw $file | into string } catch { "" }
+  mut parsed = []
+  for line in ($text | lines) {
+    let value = try { $line | from json } catch { null }
+    if ($value | describe) starts-with "record" { $parsed = $parsed | append $value }
+  }
+  $parsed
+}
+
+# The responses among the rows of one transcript file.
+export def transcript-rows [rows: list<any>, session: string, kind: string]: nothing -> list<any> {
+  $rows | where {|row|
+    $row.type? == "assistant" and $row.message?.usage? != null and ($row.message?.model? | default "<synthetic>") != "<synthetic>"
+  } | each {|row|
+    {
+      session: $session, kind: $kind, model: $row.message.model, effort: $row.effort?
+      id: $row.message.id?, request: $row.requestId?, timestamp: $row.timestamp?, usage: $row.message.usage
+    }
+  }
+}
+
+# The compactions among the rows of a session's model-calls record.
+export def compaction-rows [rows: list<any>, session: string]: nothing -> list<any> {
+  mut sent: any = null
+  mut found = []
+  for row in $rows {
+    let call = $row.attachment?
+    if $row.type? != "attachment" or $call.type? != "model_call" or $call.source? != "compact" { continue }
+    if $call.sent? != null { $sent = $call.sent; continue }
+    if $call.came?.usage? == null { continue }
+    $found = $found | append {
+      session: $session, kind: main, model: $sent.model?, effort: $sent.output_config?.effort?
+      id: null, request: $call.came.requestId?, timestamp: $row.timestamp?, usage: $call.came.usage
+    }
+    $sent = null
+  }
+  $found
 }
 
 # The lines of doctor check 23 step d, each {level, text}: `environment` is the doctor's own,
@@ -2413,11 +2593,45 @@ export def list-open-items [orca: string, bot: string]: nothing -> list<int> {
   $numbers | uniq
 }
 
-# The jobs of a bot that are not over, as the states of their items.
-export def list-job-items [orca: string, bot: string]: nothing -> list<any> {
+# The jobs of a bot that are not over, as the states of their items. With `--closed-since`,
+# also those closed since then.
+export def list-job-items [orca: string, bot: string, --closed-since: datetime]: nothing -> list<any> {
   mut jobs = []
   for number in (list-open-items $orca $bot) { $jobs = $jobs | append (parse-state (read-item $orca $number)) }
-  $jobs | where {|job| $job.has_job and not $job.closed }
+  let open = $jobs | where {|job| $job.has_job and not $job.closed }
+  if $closed_since == null { return $open }
+  # Closed items are read six at a time, and the first that fails raises its error.
+  let read = list-closed-items $orca $bot $closed_since | par-each --keep-order --threads 6 {|number|
+    try { {job: (parse-state (read-item $orca $number)), error: null} } catch {|problem| {job: null, error: $problem.msg} }
+  }
+  for entry in $read { if $entry.error != null { error make {msg: $entry.error} } }
+  $open ++ ($read | get job | where {|job| $job.has_job and $job.closed })
+}
+
+# The numbers of a bot's items closed since a time, 100 a page, newest change first: the
+# pages stop at the first item that has not changed since then.
+export def list-closed-items [orca: string, bot: string, since: datetime]: nothing -> list<int> {
+  mut numbers = []
+  mut place = []
+  loop {
+    let page = orca-json $orca [bot item list "--bot" $bot "--status" "done,canceled" "--limit" "100" ...$place]
+    let read = closed-items $page $since
+    $numbers = $numbers ++ $read.numbers
+    let cursor = $page | get -o nextCursor
+    if $cursor == null or not $read.more { break }
+    $place = ["--cursor" $cursor]
+  }
+  $numbers | uniq
+}
+
+# The items of one such page closed since a time, and whether a later page may hold more.
+export def closed-items [result: any, since: datetime]: nothing -> record {
+  let items = $result | require-fields "item list" [items] | get items | require-each-fields "a listed item" [number]
+  let since_ms = ($since | into int) // 1_000_000
+  {
+    numbers: ($items | where {|item| ($item.closedAt? | default 0) >= $since_ms } | get number)
+    more: ($items | all {|item| ($item.updatedAt? | default 0) >= $since_ms })
+  }
 }
 
 # The bots Orca can reach, as [{id, name}].

@@ -1,0 +1,30 @@
+{
+  "id": "00000000-0000-4000-8000-0000000000c1",
+  "ok": true,
+  "result": {
+    "dispatch": {
+      "id": "ctx_1"
+    },
+    "worker": {
+      "dispatchId": "ctx_1",
+      "state": "succeeded",
+      "stage": "settled",
+      "startOptions": {
+        "launch": {
+          "requested": {
+            "agent": "claude",
+            "model": "sonnet",
+            "effort": "medium"
+          },
+          "effective": {
+            "agent": "claude",
+            "model": "sonnet",
+            "effort": "medium"
+          }
+        }
+      },
+      "createdAt": "2026-01-05T09:00:00.000Z",
+      "updatedAt": "2026-01-05T09:00:06.000Z"
+    }
+  }
+}

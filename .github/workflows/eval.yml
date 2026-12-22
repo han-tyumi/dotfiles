@@ -186,8 +186,9 @@ jobs:
           $denied = 'Bash', 'Read', 'Write', 'Skill' | Where-Object { $_ -in $deny }
           if ($denied) { throw "permissions.deny blocks the lead's own tools: $($denied -join ', ')" }
 
-      # Each file a chat loads has a size limit.
-      - name: Check the size limits of the factory's chat files
+      # Each file a chat loads has a size limit, and routing.md, which is public, holds no
+      # cost reading of the owner's: no fable_point and no price near "point".
+      - name: Check the factory's size limits and that routing.md holds no cost reading
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -199,6 +200,7 @@ jobs:
             "$botSkills/dispatch/tasks.md" = 30
             "$botSkills/escalate/SKILL.md" = 90
             "$workerSkill/SKILL.md"        = 90
+            'dot_config/orca-factory/routing.md' = 80
           }
           foreach ($role in Get-ChildItem "$workerSkill/roles" -Filter *.md) {
             $lineLimits["$workerSkill/roles/$($role.Name)"] = 60
@@ -211,7 +213,9 @@ jobs:
           $soul = 'dot_orca/bots/munt-machine/SOUL.md'
           $characters = ((Get-Content $soul -Raw) -replace "`r`n", "`n").Length
           if ($characters -gt 2500) { $over += "$soul has $characters characters, over 2500" }
-          if ($over) { $over; throw "files over their size limit" }
+          $costReading = Select-String -Path dot_config/orca-factory/routing.md -Pattern 'fable_point', '(?i)(\$|\bdollars?\b|\busd\b|\bcents?\b).{0,60}\bpoints?\b|\bpoints?\b.{0,60}(\$|\bdollars?\b|\busd\b|\bcents?\b)'
+          if ($costReading) { $over += "routing.md holds a cost reading: $($costReading -join '; ')" }
+          if ($over) { $over; throw "factory files over their size limit or a cost reading in routing.md" }
 
       - name: Test and parse the factory's scripts
         shell: pwsh
