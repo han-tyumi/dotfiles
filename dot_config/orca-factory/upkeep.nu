@@ -1,19 +1,20 @@
 #!/usr/bin/env nu
 
-# Finds work the owner did not ask for, and holds and lets go the factory's own starts.
-# `detect` is built; `digest` is not.
+# Finds work the owner did not ask for, writes the digest, and holds and lets go the factory's
+# own starts.
 #
 # `detect --check` prints one JSON object, `detect --apply` one for each finding it acted on
-# (or one that says there was none). `hold` prints plain lines on stdout. With --dry-run
-# nothing changes: no issue, no state file, and what would run goes to stderr. A refusal
-# prints one JSON object on stdout and one line for a person on stderr.
+# (or one that says there was none), and `digest` one object, with or without `--check`. `hold`
+# prints plain lines on stdout. With --dry-run nothing changes: no issue, no comment, no state
+# file, and what would run goes to stderr. A refusal prints one JSON object on stdout and one
+# line for a person on stderr.
 #
 # Exit codes:
-#   0   done; for `detect --check`, `--apply` would open an issue
-#   1   something the script ran failed; for `detect --check`, also no issue to open, or the
-#       factory is held
+#   0   done; for `detect --check`, `--apply` would open an issue; for `digest --check`,
+#       something changed since the last digest
+#   1   something the script ran failed; for a `--check`, also nothing due, or the factory is
+#       held
 #   2   wrong arguments
-#   13  the part that was asked for is not built
 
 use lib.nu *
 
@@ -33,10 +34,6 @@ def stop [exit_code: int, printed: record, words: string] {
   exit $exit_code
 }
 
-def refuse-unbuilt [part: string] {
-  stop 13 {refused: "not built", part: $part} $"Not built yet: ($part)."
-}
-
 def misuse [words: string] { stop 2 {refused: $words} $words }
 
 def time-text [time: datetime]: nothing -> string { $time | format date "%Y-%m-%dT%H:%M:%S%:z" }
@@ -51,6 +48,13 @@ const WEEKLY_DETECTORS = [pins routing]
 # What a detector's state file holds before the detector first writes it. `opened` lists the
 # issues it opened, each {repo, kind, key, url}.
 const EMPTY_DETECTOR = {last_run: null, last_error: null, consecutive_errors: 0, findings: [], opened: []}
+
+# What `<state>/upkeep/digest.json` holds before the digest first writes it: besides the run
+# counts, when the last digest was posted and what it showed of the weekly hold and red CI.
+const EMPTY_DIGEST = {last_run: null, last_error: null, consecutive_errors: 0, digest_at: null, weekly_hold: false, red: []}
+
+# The standing item the digest is posted on.
+const DIGEST_TITLE = "Factory digest"
 
 # The line that ends an issue the factory opens on Windows, before the agent's identity, and
 # what that identity must look like: `<harness>:<model>`.
@@ -95,10 +99,11 @@ def detector-file [context: record]: nothing -> string { $"($context.state)/upke
 # over.
 def read-detector [context: record]: nothing -> record {
   let file = detector-file $context
-  if not ($file | path exists) { return $EMPTY_DETECTOR }
+  let empty = if $context.kind == "digest" { $EMPTY_DIGEST } else { $EMPTY_DETECTOR }
+  if not ($file | path exists) { return $empty }
   let read = try { open --raw $file | from json } catch { null }
   if ($read | describe) !~ '^record' { error make {msg: $"The detector state ($file) does not parse."} }
-  $EMPTY_DETECTOR | merge $read
+  $empty | merge $read
 }
 
 def save-detector [context: record, detector: record] {
@@ -554,7 +559,172 @@ def "main detect" [
   if ($failures | is-not-empty) { exit 1 }
 }
 
-def --wrapped "main digest" [...arguments: string] { refuse-unbuilt "upkeep.nu digest" }
+# Every file of a state folder's subfolder that parses as a JSON object, each {file, read}, and
+# the failures, one for each file that does not.
+def state-records [context: record, folder: string]: nothing -> record {
+  mut records = []
+  mut failures = []
+  for file in (glob $"($context.state)/($folder)/*.json" | sort) {
+    let read = try { open --raw $file | from json } catch { null }
+    if ($read | describe) =~ '^record' {
+      $records = $records | append {file: ($file | slashed), read: $read}
+    } else {
+      $failures = $failures | append $"digest: ($file | slashed) does not parse"
+    }
+  }
+  {records: $records, failures: $failures}
+}
+
+# What the digest reads, as {facts, failures}: the facts `digest-lines` takes, and what could
+# not be read but leaves the digest whole. The bot's jobs are read whole or the digest fails.
+def digest-facts [context: record, facts: record]: nothing -> record {
+  let now = $facts.now
+  let since = try { $facts.last.digest_at | into datetime } catch { null }
+  let window_start = $now - 7day
+  let closed_since = if $since == null or ((is-week-first $since $now) and $window_start < $since) { $window_start } else { $since }
+  let jobs = list-job-items $context.orca $context.policy.factory.bot --closed-since $closed_since
+  let health = state-records $context health
+
+  # Nothing writes `<state>/tags/` until the lenses are built; the reader waits for them.
+  let tags = state-records $context tags
+  mut failures = $health.failures ++ $tags.failures
+  mut findings = []
+  mut counts: any = null
+  for kind in $DETECTORS {
+    let read = try { {detector: (read-detector ($context | update kind $kind)), error: null} } catch {|problem| {detector: null, error: ($problem.msg | one-line)} }
+    if $read.error != null {
+      $failures = $failures | append $"digest: ($read.error)"
+      continue
+    }
+    $findings = $findings ++ $read.detector.findings
+    if $kind == "pins" { $counts = $read.detector.counts? }
+  }
+  let repos = upkeep-repos $context
+  let heads = $repos | each {|clone|
+    {repo: $clone.repo, head: (try { read-heads $context.gh $clone.repo } catch { null })}
+  }
+  for entry in ($heads | where {|entry| $entry.head == null }) { $failures = $failures | append $"digest: ($entry.repo): the default head could not be read" }
+  let reviews = $tags.records | each {|entry|
+    let repo = $entry.read.repo? | default "-"
+    $entry.read.reviews? | default [] | each {|review|
+      {repo: $repo, at: (try { $review.at | into datetime } catch { null }), matched: ($review.matched? | default []), extra: ($review.extra? | default [])}
+    }
+  } | flatten
+  let lens_extra = $repos | reduce --fold {} {|clone, all| $all | insert $clone.repo ($clone.policy.lens_extra? | default {} | columns) }
+  {
+    facts: {
+      now: $now, jobs: $jobs, health: ($health.records | get read), findings: $findings, heads: $heads, counts: $counts
+      usage: (usage-facts $context $now), tags: $reviews
+      path_tags: ($context.policy.path_tags? | default {} | columns), lens_extra: $lens_extra
+      fable_point: $context.policy.rates?.fable_point?
+    }
+    failures: $failures
+  }
+}
+
+# What the usage readings say of the weekly hold, as `usage-gate` gives it, with `is_known`
+# false when the weekly reading has no reset time and is over 2 hours old: `usage-gate` then
+# reads no hold, and the digest keeps the one it last showed.
+def usage-facts [context: record, now: datetime]: nothing -> record {
+  let usage = read-usage $context.usage $now
+  let weekly = $usage.weekly
+  let is_stale = $weekly != null and $weekly.resets_at == null and ($now - $weekly.at) >= 2hr
+  usage-gate $usage $context.policy $now | insert is_known (not $is_stale)
+}
+
+# Posts the digest's text as a comment on the open `Factory digest` item and returns the
+# item's number. Raises when there is no such item or Orca refuses the comment.
+def post-digest [context: record, text: string]: nothing -> int {
+  let item = list-open-rows $context.orca $context.policy.factory.bot | where {|row| $row.title == $DIGEST_TITLE } | get -o 0.number
+  if $item == null { error make {msg: $"no open item is titled ($DIGEST_TITLE)"} }
+  let body_file = $"($context.state)/bodies/digest.md"
+  let command = [bot item comment $"($item)" "--text-file" $body_file "--json"]
+  if $context.dry_run {
+    announce [$context.orca ...$command]
+    return $item
+  }
+  mkdir ($body_file | path dirname)
+  $text | save --force --raw $body_file
+  let envelope = orca-envelope (run-ext $context.orca $command)
+  if not $envelope.ok { error make {msg: $"orca: ($envelope.error.code): ($envelope.error.message)"} }
+  $item
+}
+
+# Saves a run of the digest. `run` is {record, failures, is_clean}: the record to write, the
+# failures, of which the newest is `last_error`, and whether the run was clean, which alone ends
+# the count of failures in a row. Each failure goes to stderr too.
+def save-digest [context: record, run: record] {
+  for failure in $run.failures { print --stderr $failure }
+  let counted = if ($run.failures | is-not-empty) {
+    $run.record | upsert last_error ($run.failures | last) | upsert consecutive_errors ($run.record.consecutive_errors + 1)
+  } else if $run.is_clean {
+    $run.record | upsert consecutive_errors 0
+  } else {
+    $run.record
+  }
+  try { save-detector $context $counted } catch {|problem| print --stderr ($problem.msg | one-line) }
+}
+
+# Writes the digest and posts it as a comment on the `Factory digest` item, which Home owns. With
+# `--check` it is the precheck: it exits 0 when something changed since the last digest, or on
+# the first run of an ISO week, and else 1. Only a posted digest moves `digest_at`, to the time
+# after its reads, and keeps what it showed of the weekly hold and red CI. A digest that was not
+# posted is a failure, and so is a file it could not read, which leaves the rest of the digest
+# whole. It prints how many lines it posted; a dry run prints the lines.
+def "main digest" [
+  --check
+  --now: string  # The time the digest is written at, by default now; for a test or a trial. A time later than the clock needs --dry-run.
+  --usage: path
+  --orca: path = "orca", --gh: path = "gh", --state: path, --policy: path, --dry-run
+] {
+  let flags = {
+    orca: $orca, gh: $gh, git: null, mise: null, claude: null, usage: $usage, identity: null, state: $state
+    policy: $policy, kind: digest, dry_run: $dry_run
+  }
+  let at = if $now == null { date now } else {
+    try { $now | into datetime } catch { misuse $"--now ($now) is not a time." }
+  }
+  if not $dry_run and $at > (date now) { misuse $"--now ($now) is later than the clock; give --dry-run to try it." }
+  let read_state = try {
+    let context = detect-context $flags
+    {context: $context, last: (read-detector $context), error: null}
+  } catch {|problem| {error: ($problem.msg | one-line)} }
+  if $read_state.error != null {
+    print --stderr $read_state.error
+    exit 1
+  }
+  let context = $read_state.context
+  let ran = $read_state.last | upsert last_run (time-text $at)
+  let shown = {|line| print ($line | merge (if $dry_run { {dry_run: true} } else { {} }) | to json --raw) }
+  if ($"($context.state)/hold" | path exists) {
+    save-digest $context {record: $ran, failures: [], is_clean: false}
+    do $shown (if $check { {due: false, reason: held} } else { {posted: false, reason: held} })
+    exit 1
+  }
+  let read = try { digest-facts $context {now: $at, last: $read_state.last} | insert error null } catch {|problem| {error: ($problem.msg | one-line)} }
+  if $read.error != null {
+    save-digest $context {record: $ran, failures: [$"digest: ($read.error)"], is_clean: false}
+    do $shown (if $check { {due: false, failed: 1} } else { {posted: false, reason: $read.error} })
+    exit 1
+  }
+  let digest = digest-lines $read.facts $read_state.last
+  if $check {
+    let is_due = $digest.changes | is-not-empty
+    save-digest $context {record: $ran, failures: $read.failures, is_clean: (not $is_due)}
+    do $shown {due: $is_due, changes: $digest.changes, failed: ($read.failures | length)}
+    exit (if $is_due { 0 } else { 1 })
+  }
+  let posted = try { {item: (post-digest $context ($digest.lines | str join "\n")), error: null} } catch {|problem| {item: null, error: ($problem.msg | one-line)} }
+  if $posted.error != null {
+    save-digest $context {record: $ran, failures: ($read.failures | append $"digest: ($posted.error)"), is_clean: false}
+    do $shown {posted: false, reason: $posted.error}
+    exit 1
+  }
+  let digest_at = if $now == null { date now } else { $at }
+  let kept = $ran | merge $digest.keep | upsert digest_at (time-text $digest_at)
+  save-digest $context {record: $kept, failures: $read.failures, is_clean: true}
+  do $shown {posted: (not $dry_run), item: $posted.item, lines: (if $dry_run { $digest.lines } else { $digest.lines | length })}
+}
 
 def "main hold" [] {
   print --stderr "Usage: upkeep.nu hold <on|off|status>"

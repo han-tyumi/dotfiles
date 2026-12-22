@@ -77,13 +77,13 @@ def issue-row [title: string, state: string = "OPEN"]: nothing -> record { {numb
 
 # The repository query's answer for a head.
 def heads-answer [changes: record = {}]: nothing -> string {
-  let head = {sha: $SHA, checked: true, alerts: false, open_alerts: 0, private: true} | merge $changes
+  let head = {sha: $SHA, checked: true, state: SUCCESS, alerts: false, open_alerts: 0, private: true} | merge $changes
   {
     data: {repository: {
       isPrivate: $head.private, hasVulnerabilityAlertsEnabled: $head.alerts
       defaultBranchRef: {name: main, target: {
         oid: $head.sha, committedDate: "2026-01-05T09:00:00Z"
-        statusCheckRollup: (if $head.checked { {state: FAILURE} })
+        statusCheckRollup: (if $head.checked { {state: $head.state} })
       }}
       vulnerabilityAlerts: {totalCount: $head.open_alerts}
     }}
@@ -133,11 +133,11 @@ def current-row [requested: string, file: string = 'C:\Users\dev\widgets\mise.to
   [{version: $requested, requested_version: $requested, source: {type: "mise.toml", path: $file}, installed: true, active: true}]
 }
 
-# Runs `upkeep.nu detect` against the stand-in, in a folder of its own, from a copy of the
-# script beside a routing.md of the test's.
+# Runs `upkeep.nu detect` or `digest` against the stand-in, in a folder of its own, from a
+# copy of the script beside a routing.md of the test's.
 #
 # `options`, all optional: `heads`, by repo, the changes to its head (`heads-answer`), every
-# listed repo green and with no alert otherwise; `runs` and `jobs`, by repo, its rows of `gh
+# listed repo green (`state` SUCCESS) and with no alert otherwise; `runs` and `jobs`, by repo, its rows of `gh
 # run list` and by run id the jobs of `gh run view`; `alerts`, by repo, the alert rows;
 # `issues`, by repo, the factory's issues; `outdated` and `current`, by repo, what mise
 # prints for its clone; `backends`, by tool, its `mise tool` backend; `releases`, by GitHub
@@ -148,7 +148,8 @@ def current-row [requested: string, file: string = 'C:\Users\dev\widgets\mise.to
 # `detector`, the state file's record or text for the kind run (`pins` without a kind), and
 # `routing`, the `routing` detector's record, by default one whose pages were read today;
 # `hold`, whether a hold file is there; `identity`, what the identity script prints, by
-# default `claude-code:test-model`, or `identity_script`, the whole script.
+# default `claude-code:test-model`, or `identity_script`, the whole script; `rates`, the
+# policy's `[rates]`; `usage`, the usage readings file.
 #
 # The result holds the exit code, both outputs, the `printed` lines as records, the `calls`
 # as command lines, the `changes` among them, the `detector` state after the run (and the
@@ -217,12 +218,12 @@ def run-detect [arguments: list<string>, options: record = {}]: nothing -> recor
   write-stand-in $folder (($options.answers? | default []) ++ $defaults) --names [orca gh git mise claude]
   cp $UPKEEP $LIB $folder
   snapshot-text ($options.snapshot? | default {}) | save $"($folder)/routing.md"
-  usage-file {weekly: [], fable: []} | save-usage $"($folder)/usage.json"
+  $options.usage? | default (usage-file {weekly: [], fable: []}) | save-usage $"($folder)/usage.json"
   let rows = $options.rows? | default {
     $REPO: {maintenance: issues}, $REPORT_REPO: {}, $EXCLUDED_REPO: {landing: excluded, maintenance: issues}
     $OFF_REPO: {maintenance: off}
   }
-  $env.SHIPPED_POLICY | merge {repos: $rows} | to toml | save $"($folder)/policy.toml"
+  $env.SHIPPED_POLICY | merge {repos: $rows, rates: ($options.rates? | default {})} | to toml | save $"($folder)/policy.toml"
   let identity_script = $options.identity_script? | default $"#!/bin/sh\nprintf '%s' '($options.identity? | default 'claude-code:test-model')'\n"
   $identity_script | save $"($folder)/identity.sh"
   mkdir $"($state)/upkeep"
@@ -237,12 +238,17 @@ def run-detect [arguments: list<string>, options: record = {}]: nothing -> recor
     mkdir ($"($state)/($file.name)" | path dirname)
     $file.content | to json | save --force $"($state)/($file.name)"
   }
+  let detect_flags = if ($arguments | first) == "digest" { [] } else {
+    [
+      "--identity" $"($folder)/identity.sh" "--git" (stand-in-path $folder git) "--mise" (stand-in-path $folder mise)
+      "--claude" (stand-in-path $folder claude)
+    ]
+  }
   let run = with-env (path-first $folder) {
     cd $folder
     run-ext $nu.current-exe [
-      "--no-config-file" $"($folder)/upkeep.nu" ...$arguments "--policy" $"($folder)/policy.toml" "--identity" $"($folder)/identity.sh"
-      "--orca" (stand-in-path $folder orca) "--gh" (stand-in-path $folder gh) "--git" (stand-in-path $folder git)
-      "--mise" (stand-in-path $folder mise) "--claude" (stand-in-path $folder claude) "--usage" $"($folder)/usage.json"
+      "--no-config-file" $"($folder)/upkeep.nu" ...$arguments "--policy" $"($folder)/policy.toml" ...$detect_flags
+      "--orca" (stand-in-path $folder orca) "--gh" (stand-in-path $folder gh) "--usage" $"($folder)/usage.json"
       "--state" $state
     ]
   }
@@ -1088,6 +1094,426 @@ def weekly-cases []: nothing -> list<any> {
   ]
 }
 
+const TUESDAY = 2026-01-06T08:30:00+00:00
+const MONDAY = 2026-01-12T08:30:00+00:00
+
+# A job's state as `parse-state` gives the fields the digest reads, open and quiet unless
+# `changes` says otherwise.
+def job-state [item: int, changes: record = {}]: nothing -> record {
+  {
+    item: $item, repo: $REPO, closed: false, closed_at: null, closed_how: null, created_at: 2026-01-05T09:00:00+00:00
+    question: null, asks: [], followups: [], dispatches: [], pr: null
+  } | merge $changes
+}
+
+# An ask of a job's state, raised at `at`, with the owner's answer or none.
+def ask-of [id: string, at: datetime, changes: record = {}]: nothing -> record {
+  {id: $id, at: $at, code: merge, answer: null} | merge $changes
+}
+
+# What `digest-lines` takes on a quiet Tuesday, changed by `changes`.
+def digest-facts [changes: record = {}]: nothing -> record {
+  {
+    now: $TUESDAY, jobs: [], health: [], findings: [], heads: [{repo: $REPO, head: (head {check_state: SUCCESS})}]
+    counts: null, usage: {weekly_hold: false, weekly: 40}, tags: [], path_tags: [docs ui deps ci security]
+    lens_extra: {}, fable_point: 2.5
+  } | merge $changes
+}
+
+# What `digest.json` holds after a digest posted at `at` that showed no hold and no red CI.
+def last-digest [at: datetime, changes: record = {}]: nothing -> record {
+  {digest_at: (time-text $at), weekly_hold: false, red: []} | merge $changes
+}
+
+# When the last digest was posted, in the week of `TUESDAY`.
+const LAST_DIGEST = "2026-01-05T08:30:00+00:00"
+
+# Runs `upkeep.nu digest` as `run-detect` does, at `--now` `TUESDAY` unless the arguments give a
+# time, after a digest posted at `LAST_DIGEST` unless `state_files` gives another `digest.json`,
+# and with `digest-answers` unless `answers` is given.
+def run-digest [arguments: list<string>, options: record]: nothing -> record {
+  let timed = if "--now" in $arguments { $arguments } else { $arguments ++ ["--now" (time-text $TUESDAY)] }
+  let files = {"upkeep/digest.json": {digest_at: $LAST_DIGEST}} | merge ($options.state_files? | default {})
+  run-detect $timed ($options | upsert state_files $files | upsert answers ($options.answers? | default (digest-answers)))
+}
+
+# What `orca bot item show` prints for an item of the bot's job chat, made at `made` and with
+# one bot comment for each of `texts`, a minute apart. `closed_at` closes it as done.
+def item-show [number: int, item: record = {}]: nothing -> record {
+  let made = $item.made? | default 2026-01-05T09:00:00+00:00
+  let milliseconds = {|time| ($time | into int) // 1_000_000 }
+  let actor = {kind: bot, botId: bot-1, chatId: chat-job}
+  let comments = $item.texts? | default [] | enumerate | each {|entry|
+    {
+      id: $"e($entry.index + 1)", at: (do $milliseconds ($made + (($entry.index + 1) * 1min))), kind: commented, actor: $actor
+      data: {text: $entry.item, answers: null, ask: null}
+    }
+  }
+  let closed_at = $item.closed_at? | default null
+  accepted {
+    item: {
+      number: $number, owner: {botId: bot-1}, title: ($item.title? | default "Mend it")
+      status: (if $closed_at != null { "done" } else { "in_progress" }), doneMeans: "", description: "", chat: {id: chat-job}
+      question: null, wait: null, links: [], createdAt: (do $milliseconds $made)
+      closedAt: (if $closed_at != null { do $milliseconds $closed_at })
+    }
+    events: ([{id: e0, at: (do $milliseconds $made), kind: made, actor: $actor, data: {cause: null}}] ++ $comments)
+  }
+}
+
+# The answers of a bot whose open items are `open`, each a number with its `item-show` record,
+# then the `Factory digest` item, and whose closed items are `closed`, alike.
+def digest-answers [open: record = {}, closed: record = {}]: nothing -> list<any> {
+  let milliseconds = {|time| ($time | into int) // 1_000_000 }
+  let shows = ($open | merge $closed | items {|number, item| {call: $"orca bot item show ($number)", replies: [(item-show ($number | into int) $item)]} })
+  let closed_rows = $closed | items {|number, item|
+    {number: ($number | into int), closedAt: (do $milliseconds $item.closed_at), updatedAt: (do $milliseconds $item.closed_at)}
+  }
+  [
+    {call: "orca bot item list --bot Munt Machine --status done,canceled", replies: [(accepted {items: $closed_rows})]}
+    {call: "orca bot item list --bot Munt Machine --limit 100", replies: [(accepted {items: (($open | columns | each {|number| {number: ($number | into int), title: "Mend it"} }) ++ [{number: 4, title: "Factory digest"}])})]}
+    {call: "orca bot item show 4", replies: [(item-show 4 {title: "Factory digest"})]}
+    ...$shows
+    {call: "orca bot item comment 4 ", replies: [(accepted {comment: {id: e900}})]}
+  ]
+}
+
+def digest-cases []: nothing -> list<any> {
+  let merged_job = job-state 7 {
+    closed: true, closed_at: ($TUESDAY - 2hr), closed_how: merged, pr: {url: "https://github.com/octo-dev/widgets/pull/31"}
+  }
+  let waiting_job = job-state 8 {question: e5, asks: [(ask-of e5 ($TUESDAY - 3hr))]}
+  [
+    {name: "digest-lines: a day with a merge and a waiting ask names both and is a change", run: {||
+      let digest = digest-lines (digest-facts {jobs: [$merged_job $waiting_job]}) (last-digest ($TUESDAY - 1day))
+      assert equal $digest.lines [
+        "Merged: https://github.com/octo-dev/widgets/pull/31." "In flight: item 8 (octo-dev/widgets)."
+        "Waiting on you: item 8, merge, for 3 hours."
+      ]
+      assert equal $digest.changes ["a job closed" "an ask raised"]
+      assert equal $digest.keep {weekly_hold: false, red: []}
+    }}
+    {name: "digest-lines: a quiet day changes nothing, and an answered ask waits for no one", run: {||
+      let answered = $waiting_job | update question null | update asks [(ask-of e5 ($TUESDAY - 3hr) {answer: {text: Yes}})]
+      let digest = digest-lines (digest-facts {jobs: [$merged_job $answered]}) (last-digest ($TUESDAY - 1hr))
+      assert equal $digest.lines ["In flight: item 8 (octo-dev/widgets)."]
+      assert equal $digest.changes []
+      assert equal (digest-lines (digest-facts) (last-digest ($TUESDAY - 1day))).lines ["In flight: none."]
+    }}
+    {name: "digest-lines: a job closed another way is a change and no merge line", run: {||
+      let answered = $merged_job | update closed_how answered | update pr null
+      let digest = digest-lines (digest-facts {jobs: [$answered]}) (last-digest ($TUESDAY - 1day))
+      assert equal [$digest.lines $digest.changes] [["In flight: none."] ["a job closed"]]
+    }}
+    {name: "digest-lines: a health file not raised for over a day is a line, and a change only once", run: {||
+      let health = [{code: orphaned, at: (time-text ($TUESDAY - 25hr)), asked: false} {code: health, at: (time-text ($TUESDAY - 2hr)), asked: false}]
+      let digest = digest-lines (digest-facts {health: $health}) (last-digest ($TUESDAY - 2hr))
+      assert equal $digest.lines ["In flight: none." "Factory health: 1 waiting, not raised for over a day."]
+      assert equal $digest.changes ["a health file not raised for a day"]
+      let later = digest-lines (digest-facts {health: $health}) (last-digest ($TUESDAY - 30min))
+      assert equal [$later.changes ($later.lines | last)] [[] "Factory health: 1 waiting, not raised for over a day."]
+      let asked = $health | update asked true
+      assert equal (digest-lines (digest-facts {health: $asked}) (last-digest ($TUESDAY - 2hr))).lines ["In flight: none."]
+      let fresh = [{code: orphaned, at: (time-text ($TUESDAY - 23hr)), asked: false}]
+      assert equal (digest-lines (digest-facts {health: $fresh}) (last-digest ($TUESDAY - 2hr))).changes []
+    }}
+    {name: "digest-lines: new findings by repo, then the routing ones; an old finding is no line", run: {||
+      let findings = [
+        {repo: "-", kind: routing, key: "T7:2026-01-01", line: "routing: review due (T7:2026-01-01)", at: (time-text ($TUESDAY - 1hr))}
+        {repo: $REPO, kind: pins, key: "release:roc:none", line: "octo-dev/widgets: pin roc has no release", at: (time-text ($TUESDAY - 1hr))}
+        {repo: $REPORT_REPO, kind: ci-red, key: "unchecked:0123", line: "octo-dev/gadgets: ran no check", at: (time-text ($TUESDAY - 1hr))}
+        {repo: $REPO, kind: security, key: "3", line: "octo-dev/widgets: alert 3", at: (time-text ($TUESDAY - 3day))}
+      ]
+      let digest = digest-lines (digest-facts {findings: $findings}) (last-digest ($TUESDAY - 1day))
+      assert equal ($digest.lines | skip 1) [
+        "octo-dev/gadgets: ran no check" "octo-dev/widgets: pin roc has no release" "routing: review due (T7:2026-01-01)"
+      ]
+      assert equal $digest.changes ["a new finding"]
+    }}
+    {name: "digest-lines: red CI is a line, and turning red or green is a change; an unread head keeps its color", run: {||
+      let red = digest-facts {heads: [{repo: $REPO, head: (head {check_state: FAILURE})} {repo: $REPORT_REPO, head: (head {check_state: ERROR})}]}
+      let digest = digest-lines $red (last-digest ($TUESDAY - 1day))
+      assert equal ($digest.lines | skip 1) ["CI red: octo-dev/widgets at 0123456789ab." "CI red: octo-dev/gadgets at 0123456789ab."]
+      assert equal [$digest.changes $digest.keep.red] [["CI turned red or green"] [$REPORT_REPO $REPO]]
+      let still = digest-lines $red (last-digest ($TUESDAY - 1day) {red: [$REPO $REPORT_REPO]})
+      assert equal $still.changes []
+      let green = digest-lines (digest-facts) (last-digest ($TUESDAY - 1day) {red: [$REPO]})
+      assert equal [$green.changes $green.keep.red] [["CI turned red or green"] []]
+      let unread = digest-lines (digest-facts {heads: [{repo: $REPO, head: null}]}) (last-digest ($TUESDAY - 1day) {red: [$REPO]})
+      assert equal [$unread.changes $unread.keep.red ($unread.lines | last)] [[] [$REPO] "CI not read: octo-dev/widgets."]
+    }}
+    {name: "digest-lines: the two counts are a line for a repo with any", run: {||
+      let counts = [
+        {repo: $REPO, stale_branches: 2, leftover_worktrees: 0} {repo: $REPORT_REPO, stale_branches: 0, leftover_worktrees: 0}
+        {repo: $EXCLUDED_REPO, stale_branches: null, leftover_worktrees: 1}
+      ]
+      assert equal ((digest-lines (digest-facts {counts: $counts}) (last-digest ($TUESDAY - 1day))).lines | skip 1) [
+        "octo-dev/widgets: 2 stale branches, 0 leftover worktrees." "octo-dev/sprockets: unread stale branches, 1 leftover worktrees."
+      ]
+    }}
+    {name: "digest-lines: the weekly hold adds its line, and its start and its end are each a change", run: {||
+      let held = digest-facts {usage: {weekly_hold: true, weekly: 98}}
+      let started = digest-lines $held (last-digest ($TUESDAY - 1day))
+      assert equal [($started.lines | last) $started.changes $started.keep.weekly_hold] [
+        "Weekly limit at 98%: no new job starts until it drops." ["the weekly hold began or ended"] true
+      ]
+      assert equal (digest-lines $held (last-digest ($TUESDAY - 1day) {weekly_hold: true})).changes []
+      let ended = digest-lines (digest-facts) (last-digest ($TUESDAY - 1day) {weekly_hold: true})
+      assert equal [$ended.lines $ended.changes] [["In flight: none."] ["the weekly hold began or ended"]]
+    }}
+    {name: "digest-lines: the first digest of a week adds the week's flow, the lenses, and one matched and one unmatched tag", run: {||
+      let window = $MONDAY - 7day
+      let merged = job-state 7 {
+        closed: true, closed_at: ($MONDAY - 1day), closed_how: merged, created_at: ($MONDAY - 3day)
+        asks: [(ask-of e9 ($MONDAY - 3day + 5hr) {answer: {text: Yes}})]
+        followups: [{kind: fix, to: implement, at: ($MONDAY - 2day)}]
+        dispatches: [{role: review, lenses: "docs,verify", dropped: ui, at: ($MONDAY - 2day)}]
+      }
+      let inside = job-state 5 {closed: true, closed_at: ($window + 1min), closed_how: answered}
+      let outside = job-state 6 {
+        closed: true, closed_at: ($window - 1min), closed_how: merged, asks: [(ask-of e2 ($window - 1min))]
+        followups: [{kind: fix, to: implement, at: ($window - 2min)}]
+        dispatches: [{role: review, lenses: security, dropped: none, at: ($window - 1min)}]
+      }
+      let reviews = [
+        {repo: $REPO, at: ($MONDAY - 2day), matched: [docs], extra: [schema]}
+        {repo: $REPORT_REPO, at: ($window - 1min), matched: [ui], extra: [cli]}
+      ]
+      let facts = digest-facts {
+        now: $MONDAY, jobs: [$merged $inside $outside (job-state 8 {asks: [(ask-of e3 ($window + 1min) {code: dod})]})], tags: $reviews
+        path_tags: [docs ui], lens_extra: {$REPO: [schema api], $REPORT_REPO: [cli]}
+      }
+      let digest = digest-lines $facts (last-digest ($MONDAY - 3day))
+      assert equal $digest.lines [
+        "Merged: item 7." "In flight: item 8 (octo-dev/widgets)."
+        "This week: 2 jobs closed, 1 merged, median 5.0 hours to the merge ask, 1 fix rounds, 2 asks raised."
+        "Lenses run: docs 1, verify 1; dropped: ui 1."
+        "No review this week named: ui, octo-dev/widgets api."
+      ]
+      assert ("the first digest of the week" in $digest.changes)
+      let again = digest-lines $facts (last-digest ($MONDAY - 1hr))
+      assert equal [$again.changes ($again.lines | length)] [[] 1]
+    }}
+    {name: "digest-lines: a week with no review lists no tag, no lens line when no lens ran or dropped, and no rate says so", run: {||
+      let bare = job-state 7 {dispatches: [{role: review, lenses: none, dropped: none, at: ($MONDAY - 1day)}]}
+      let facts = digest-facts {now: $MONDAY, fable_point: null, jobs: [$bare], tags: [{repo: $REPO, at: ($MONDAY - 9day), matched: [], extra: []}]}
+      assert equal ((digest-lines $facts (last-digest ($MONDAY - 3day))).lines | skip 1) [
+        "This week: 0 jobs closed, 0 merged, no merge ask, 0 fix rounds, 0 asks raised." "Fable flag: no rate."
+      ]
+      assert equal ((digest-lines (digest-facts) (last-digest ($TUESDAY - 1day))).lines | length) 1
+    }}
+    {name: "week-start and is-week-first: the ISO week starts on Monday at midnight in the time's own offset", run: {||
+      assert equal (week-start $MONDAY) 2026-01-12T00:00:00+00:00
+      assert equal (week-start 2026-01-11T23:00:00+00:00) 2026-01-05T00:00:00+00:00
+      assert equal (week-start 2026-01-12T01:00:00+05:00) 2026-01-12T00:00:00+05:00
+      assert (is-week-first null $TUESDAY)
+      assert (is-week-first (2026-01-05T00:00:00+00:00 - 1sec) $TUESDAY)
+      assert not (is-week-first 2026-01-05T00:00:00+00:00 $TUESDAY)
+      let wednesday = digest-lines (digest-facts {now: 2026-01-14T08:30:00+00:00}) (last-digest 2026-01-09T08:30:00+00:00)
+      assert equal $wednesday.changes ["the first digest of the week"]
+      assert (($wednesday.lines | get 1) starts-with "This week: ")
+    }}
+    {name: "digest-lines: a weekly reading gone stale with no reset time keeps the hold the last digest showed", run: {||
+      let stale = digest-facts {usage: {weekly_hold: false, weekly: 98, is_known: false}}
+      let kept = digest-lines $stale (last-digest ($TUESDAY - 1day) {weekly_hold: true})
+      assert equal [$kept.changes $kept.keep.weekly_hold ($kept.lines | last)] [
+        [] true "Weekly limit at 98%: no new job starts until it drops."
+      ]
+      let unheld = digest-lines $stale (last-digest ($TUESDAY - 1day))
+      assert equal [$unheld.changes $unheld.keep.weekly_hold $unheld.lines] [[] false ["In flight: none."]]
+    }}
+    {name: "item-record and parse-state: an item's creation and close times, and the newer of two FACTORY closed comments", run: {||
+      let page = item-show 7 {closed_at: ($TUESDAY - 1hr), texts: [
+        "FACTORY job repo=octo-dev/widgets issue=none login=octo-dev previous=none kind=change"
+        "FACTORY closed how=abandoned" "FACTORY closed how=merged"
+      ]} | get stdout | from json | get result
+      let item = item-record [$page]
+      assert equal [$item.created_at $item.closed_at] [2026-01-05T09:00:00+00:00 ($TUESDAY - 1hr)]
+      let state = parse-state $item
+      assert equal [$state.created_at $state.closed_at $state.closed_how] [2026-01-05T09:00:00+00:00 ($TUESDAY - 1hr) merged]
+      let open = item-record [(item-show 8 | get stdout | from json | get result)]
+      assert equal [$open.closed_at (parse-state $open).closed_how] [null null]
+    }}
+    {name: "policy-for: a repo's policy holds no rates", run: {||
+      let policy = policy-for ($env.SHIPPED_POLICY | merge {rates: {fable_point: 2.5}, repos: {$REPO: {}}}) $REPO {login: "octo-dev", path: null, os: "windows"}
+      assert ("rates" not-in ($policy | columns))
+    }}
+    {name: "digest: posts one comment on the Factory digest item, listed after a job, naming only a merged job", run: {||
+      let closed = {"7": {closed_at: ($TUESDAY - 1hr), texts: [
+        "FACTORY job repo=octo-dev/widgets issue=none login=octo-dev previous=none kind=change"
+        "FACTORY pr url=https://github.com/octo-dev/widgets/pull/31 number=31 branch=fix base=main"
+        "FACTORY closed how=merged"
+      ]}, "8": {closed_at: ($TUESDAY - 2hr), texts: [
+        "FACTORY job repo=octo-dev/widgets issue=none login=octo-dev previous=none kind=change"
+        "FACTORY pr url=https://github.com/octo-dev/widgets/pull/32 number=32 branch=other base=main"
+        "FACTORY closed how=abandoned"
+      ]}}
+      let open = {"9": {texts: ["FACTORY job repo=octo-dev/widgets issue=none login=octo-dev previous=none kind=change"]}}
+      let run = run-digest [digest] {answers: (digest-answers $open $closed)}
+      assert equal [$run.exit_code $run.printed] [0 [{posted: true, item: 4, lines: 2}]] $run.stderr
+      let comments = $run.calls | where {|call| $call starts-with "orca bot item comment" }
+      assert equal $comments [$"orca bot item comment 4 --text-file ($run.state)/bodies/digest.md --json"]
+      assert equal (open --raw $"($run.state)/bodies/digest.md") "Merged: https://github.com/octo-dev/widgets/pull/31.\nIn flight: item 9 (octo-dev/widgets)."
+      let kept = open $"($run.state)/upkeep/digest.json"
+      assert equal [$kept.consecutive_errors $kept.weekly_hold $kept.red $kept.digest_at] [0 false [] (time-text $TUESDAY)]
+    }}
+    {name: "digest: without --now, digest_at is taken after the reads", run: {||
+      let run = run-detect [digest] {answers: (digest-answers)}
+      assert equal $run.exit_code 0 $run.stderr
+      let kept = open $"($run.state)/upkeep/digest.json"
+      assert (($kept.digest_at | into datetime) >= ($kept.last_run | into datetime))
+      assert ((date now) - ($kept.digest_at | into datetime) < 5min)
+    }}
+    {name: "digest: a digest last posted over a week ago reads every job closed since then", run: {||
+      let closed = {"7": {closed_at: ($TUESDAY - 9day), texts: [
+        "FACTORY job repo=octo-dev/widgets issue=none login=octo-dev previous=none kind=change"
+        "FACTORY pr url=https://github.com/octo-dev/widgets/pull/31 number=31 branch=fix base=main"
+        "FACTORY closed how=merged"
+      ]}}
+      let last = {"upkeep/digest.json": {digest_at: (time-text ($TUESDAY - 10day))}}
+      let run = run-digest [digest "--dry-run"] {answers: (digest-answers {} $closed), state_files: $last}
+      assert equal ($run.printed.0.lines | first 3) [
+        "Merged: https://github.com/octo-dev/widgets/pull/31." "In flight: none."
+        "This week: 0 jobs closed, 0 merged, no merge ask, 0 fix rounds, 0 asks raised."
+      ] $run.stderr
+    }}
+    {name: "digest: the first digest of a week counts the jobs closed in the 7 days before it, also before the last digest", run: {||
+      let closed = {"7": {closed_at: ($MONDAY - 5day), texts: [
+        "FACTORY job repo=octo-dev/widgets issue=none login=octo-dev previous=none kind=change" "FACTORY closed how=merged"
+      ]}}
+      let last = {"upkeep/digest.json": {digest_at: (time-text ($MONDAY - 3day))}}
+      let run = run-digest [digest "--dry-run" "--now" (time-text $MONDAY)] {answers: (digest-answers {} $closed), state_files: $last}
+      assert equal ($run.printed.0.lines | first 2) [
+        "In flight: none." "This week: 1 jobs closed, 1 merged, no merge ask, 0 fix rounds, 0 asks raised."
+      ] $run.stderr
+    }}
+    {name: "digest: with no Factory digest item, a recorded failure and no comment", run: {||
+      let answers = [{call: "orca bot item list --bot Munt Machine --limit 100", replies: [(accepted {items: []})]}]
+      let last = {digest_at: "2026-01-05T08:30:00+00:00", consecutive_errors: 1}
+      let run = run-digest [digest] {answers: $answers, state_files: {"upkeep/digest.json": $last}}
+      assert equal [$run.exit_code $run.printed] [1 [{posted: false, reason: "no open item is titled Factory digest"}]]
+      assert not ($run.calls | any {|call| $call starts-with "orca bot item comment" })
+      let kept = open $"($run.state)/upkeep/digest.json"
+      assert equal [$kept.digest_at $kept.consecutive_errors $kept.last_error] ["2026-01-05T08:30:00+00:00" 2 "digest: no open item is titled Factory digest"]
+    }}
+    {name: "digest: a comment Orca refuses posts nothing and moves no digest_at", run: {||
+      let refused = [{call: "orca bot item comment 4 ", replies: [(declined not_allowed)]}]
+      let run = run-digest [digest] {answers: ($refused ++ (digest-answers))}
+      assert equal [$run.exit_code $run.printed.0.posted] [1 false]
+      let kept = open $"($run.state)/upkeep/digest.json"
+      assert equal [$kept.digest_at $kept.consecutive_errors] [$LAST_DIGEST 1]
+      assert ($kept.last_error | str contains "not_allowed")
+    }}
+    {name: "digest: a health file not raised for over a day is the Factory health line", run: {||
+      let health = {"health/orphaned-9.json": {code: orphaned, item: 9, at: (time-text ($TUESDAY - 25hr)), asked: false}}
+      let run = run-digest [digest "--dry-run"] {state_files: $health}
+      assert equal $run.printed.0.lines ["In flight: none." "Factory health: 1 waiting, not raised for over a day."] $run.stderr
+    }}
+    {name: "digest: a health or tags file that does not parse, and an unread head, are failures beside a whole digest", run: {||
+      let files = {"health/broken.json": "{", "tags/broken.json": "["}
+      let unread = [{call: 'gh api graphql -f query=query { repository(owner: "octo-dev", name: "widgets")', replies: [(reply "" 1 "HTTP 502\n")]}]
+      let run = run-digest [digest] {answers: ($unread ++ (digest-answers)), state_files: $files}
+      assert equal [$run.exit_code $run.printed] [0 [{posted: true, item: 4, lines: 2}]] $run.stderr
+      assert equal (open --raw $"($run.state)/bodies/digest.md") "In flight: none.\nCI not read: octo-dev/widgets."
+      for part in ["health/broken.json does not parse" "tags/broken.json does not parse" "octo-dev/widgets: the default head could not be read"] {
+        assert str contains $run.stderr $part
+      }
+      let kept = open $"($run.state)/upkeep/digest.json"
+      assert equal [$kept.consecutive_errors $kept.digest_at] [1 (time-text $TUESDAY)]
+    }}
+    {name: "digest --dry-run: prints the lines and posts and writes nothing", run: {||
+      let run = run-digest [digest "--dry-run"] {}
+      assert equal [$run.exit_code $run.printed] [0 [{posted: false, item: 4, lines: ["In flight: none."], dry_run: true}]]
+      assert not ($run.calls | any {|call| $call starts-with "orca bot item comment" })
+      assert ($run.stderr | str contains '"bot","item","comment","4","--text-file"')
+      assert equal (open $"($run.state)/upkeep/digest.json") {digest_at: $LAST_DIGEST}
+      assert not ($"($run.state)/bodies/digest.md" | path exists)
+    }}
+    {name: "digest --check: due on a change and again until a digest is posted, not due on a quiet day, held under the owner's hold", run: {||
+      let quiet = run-digest [digest "--check"] {}
+      assert equal [$quiet.exit_code $quiet.printed.0.due $quiet.printed.0.changes] [1 false []] $quiet.stderr
+      assert equal (open $"($quiet.state)/upkeep/digest.json").last_run (time-text $TUESDAY)
+      let counted = {"upkeep/digest.json": {digest_at: $LAST_DIGEST, consecutive_errors: 2}}
+      let red = run-digest [digest "--check"] {heads: {$REPO: {state: FAILURE}}, state_files: $counted}
+      assert equal [$red.exit_code $red.printed.0.changes] [0 ["CI turned red or green"]]
+      let after = open $"($red.state)/upkeep/digest.json"
+      assert equal [$after.consecutive_errors $after.red] [2 []]
+      let again = run-digest [digest "--check"] {heads: {$REPO: {state: FAILURE}}, state_files: {"upkeep/digest.json": $after}}
+      assert equal [$again.exit_code $again.printed.0.changes] [0 ["CI turned red or green"]]
+      let calm = run-digest [digest "--check"] {state_files: $counted}
+      assert equal [$calm.exit_code (open $"($calm.state)/upkeep/digest.json").consecutive_errors] [1 0]
+      let held = run-digest [digest "--check"] {hold: true}
+      assert equal [$held.exit_code $held.printed $held.calls] [1 [{due: false, reason: held}] []]
+      assert equal (open $"($held.state)/upkeep/digest.json").last_run (time-text $TUESDAY)
+      let posting = run-digest [digest] {hold: true}
+      assert equal [$posting.exit_code $posting.printed $posting.calls] [1 [{posted: false, reason: held}] []]
+    }}
+    {name: "digest: once a digest has shown red CI or the weekly hold, the next check is not due for it", run: {||
+      let usage = usage-file {weekly: [[($TUESDAY - 10min) 98 ($TUESDAY + 1day)]], fable: []}
+      for options in [{heads: {$REPO: {state: FAILURE}}} {usage: $usage}] {
+        let posted = run-digest [digest] $options
+        assert equal [$posted.exit_code $posted.printed.0.posted] [0 true] $posted.stderr
+        let kept = open $"($posted.state)/upkeep/digest.json"
+        let check = run-digest [digest "--check"] ($options | insert state_files {"upkeep/digest.json": $kept})
+        assert equal [$check.exit_code $check.printed.0.due] [1 false] ($options | to nuon)
+      }
+    }}
+    {name: "digest --check: the weekly hold beginning is a change", run: {||
+      let usage = usage-file {weekly: [[($TUESDAY - 10min) 98 ($TUESDAY + 1day)]], fable: []}
+      let run = run-digest [digest "--check"] {usage: $usage}
+      assert equal [$run.exit_code $run.printed.0.changes] [0 ["the weekly hold began or ended"]]
+    }}
+    {name: "digest: a weekly reading with no reset time gone stale keeps the hold the last digest showed", run: {||
+      let usage = usage-file {weekly: [[($TUESDAY - 3hr) 98 null]], fable: []}
+      let held = {"upkeep/digest.json": {digest_at: $LAST_DIGEST, weekly_hold: true}}
+      let check = run-digest [digest "--check"] {usage: $usage, state_files: $held}
+      assert equal [$check.exit_code $check.printed.0.due] [1 false]
+      let shown = run-digest [digest "--dry-run"] {usage: $usage, state_files: $held}
+      assert equal ($shown.printed.0.lines | last) "Weekly limit at 98%: no new job starts until it drops."
+    }}
+    {name: "digest: the first digest of a week with no fable_point reads no rate, and with one shows no Fable line", run: {||
+      let monday = [digest "--dry-run" "--now" (time-text $MONDAY)]
+      let run = run-digest $monday {}
+      assert ("Fable flag: no rate." in $run.printed.0.lines) $run.stderr
+      let rated = run-digest $monday {rates: {fable_point: 3.5}}
+      assert not ($rated.printed.0.lines | any {|line| $line starts-with "Fable flag" })
+      let check = run-digest [digest "--check" "--now" (time-text $MONDAY)] {}
+      assert equal [$check.exit_code $check.printed.0.changes] [0 ["the first digest of the week"]]
+    }}
+    {name: "digest: the counts of the pins file and a repo's lens_extra reach the digest", run: {||
+      let lens = {schema: {paths: ["schema/**"], doc: "docs/schema.md"}}
+      let rows = {$REPO: {maintenance: issues, lens_extra: $lens}, $REPORT_REPO: {}, $EXCLUDED_REPO: {landing: excluded, maintenance: issues}}
+      let files = {
+        "upkeep/pins.json": {counts: [{repo: $REPO, stale_branches: 2, leftover_worktrees: 1}]}
+        "tags/12.json": {repo: $REPO, reviews: [{at: (time-text ($MONDAY - 1day)), matched: [docs], extra: []}]}
+      }
+      let run = run-digest [digest "--dry-run" "--now" (time-text $MONDAY)] {rows: $rows, state_files: $files}
+      let lines = $run.printed.0.lines
+      assert ("octo-dev/widgets: 2 stale branches, 1 leftover worktrees." in $lines) $run.stderr
+      assert equal ($lines | last) "No review this week named: ui, deps, ci, security, octo-dev/widgets schema."
+    }}
+    {name: "digest: a detector file that does not parse is a failure that leaves the digest whole", run: {||
+      let run = run-digest [digest] {state_files: {"upkeep/pins.json": [1 2]}}
+      assert equal [$run.exit_code $run.printed.0.posted] [0 true] $run.stderr
+      let kept = open $"($run.state)/upkeep/digest.json"
+      assert equal [$kept.consecutive_errors $kept.digest_at] [1 (time-text $TUESDAY)]
+      assert ($kept.last_error | str contains "pins.json")
+    }}
+    {name: "digest: --now that is not a time, or later than the clock without --dry-run, is misuse", run: {||
+      let soon = run-detect [digest "--now" "soon"] {}
+      assert equal [$soon.exit_code $soon.calls] [2 []]
+      let later = time-text ((date now) + 1day)
+      for arguments in [[digest "--now" $later] [digest "--check" "--now" $later]] {
+        let run = run-detect $arguments {}
+        assert equal [$run.exit_code $run.calls ($"($run.state)/upkeep/digest.json" | path exists)] [2 [] false]
+        assert str contains $run.stdout "later than the clock"
+      }
+      let tried = run-detect [digest "--dry-run" "--now" $later] {answers: (digest-answers)}
+      assert equal [$tried.exit_code $tried.printed.0.dry_run] [0 true] $tried.stderr
+    }}
+  ]
+}
+
 def main [] {
   let folder = mktemp --tmpdir --directory | path expand
   let policy_file = $folder | path join policy.toml
@@ -1096,7 +1522,7 @@ def main [] {
   $env.CASE_FOLDERS = $folder
   $env.REAL_GIT_EXEC_PATH = ^git --exec-path | str trim
 
-  let cases = [(helper-cases) (routing-cases) (detect-cases) (weekly-cases)] | flatten
+  let cases = [(helper-cases) (routing-cases) (detect-cases) (weekly-cases) (digest-cases)] | flatten
   let failures = $cases | par-each --keep-order {|case|
     try { do $case.run; null } catch {|problem| {name: $case.name, problem: ($problem.rendered? | default $problem.msg)} }
   } | compact

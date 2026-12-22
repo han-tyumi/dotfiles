@@ -359,9 +359,23 @@ def policy-cases []: nothing -> list<any> {
       assert equal (do $maintenance {landing: excluded, maintenance: off}) off
       assert equal (do $maintenance {maintenance: issues}) issues
     }}
+    {name: "load-policy: rates.fable_point is the policy's number above 0, else null", run: {||
+      let folder = mktemp --tmpdir-path $env.CASE_FOLDERS --directory
+      let read = {|rates|
+        let file = $folder | path join $"(random chars --length 8).toml"
+        $env.SHIPPED_POLICY | reject rates | merge $rates | to toml | save $file
+        (load-policy $file).rates.fable_point?
+      }
+      assert equal (do $read {rates: {fable_point: 3.25}}) 3.25
+      assert equal (do $read {rates: {fable_point: 4}}) 4
+      for rates in [{} {rates: 3} {rates: {}} {rates: {fable_weight: 2}} {rates: {fable_point: 0}} {rates: {fable_point: -1.5}} {rates: {fable_point: "3"}}] {
+        assert equal (do $read $rates) null ($rates | to nuon)
+      }
+      assert equal ($env.SHIPPED_POLICY.rates | columns) []
+    }}
     {name: "load-policy: the shipped policy holds every table and key", run: {||
       let policy = $env.SHIPPED_POLICY
-      assert equal ($policy | columns) [factory defaults roster kinds path_tags routing lead runs]
+      assert equal ($policy | columns) [factory defaults roster kinds path_tags routing lead runs rates]
       assert equal ($policy.factory | columns) [
         bot source_dir owners local_repos max_jobs max_dispatches max_reviews max_waits wait_minutes
         max_consult_rounds max_lenses max_maintenance_open max_intake_per_day fable_gate weekly_hold
@@ -2586,9 +2600,8 @@ def run-upkeep [arguments: list<string>, options: record = {}]: nothing -> recor
   $run | merge {calls: (calls-in $folder | each { str join " " }), folder: $folder}
 }
 
-# Every subcommand of `upkeep.nu` that is not built refuses, `detect` with neither
-# `--check` nor `--apply` is misuse, and `hold status` says whether the owner's hold file is
-# there.
+# `detect` with neither `--check` nor `--apply` is misuse, and `hold status` says whether the
+# owner's hold file is there.
 def upkeep-cases []: nothing -> list<any> {
   let misuse = [
     [name state];
@@ -2597,21 +2610,6 @@ def upkeep-cases []: nothing -> list<any> {
   ] | each-case "upkeep.nu detect with no flag" {|case|
     let run = run-upkeep [detect] {state: $case.state}
     assert equal [$run.exit_code ($run.stdout | str trim) $run.calls] [2 ({refused: "Give one of --check and --apply."} | to json --raw) []]
-  }
-  let refusals = [
-    [name arguments part];
-    ["digest" [digest] digest]
-    ["digest, checking" [digest "--check"] digest]
-  ] | each-case "upkeep.nu not built" {|case|
-    for state in [none held] {
-      let run = run-upkeep $case.arguments {state: $state}
-      assert equal $run.exit_code 13
-      assert equal ($run.stdout | str trim) ({refused: "not built", part: $"upkeep.nu ($case.part)"} | to json --raw)
-      assert equal ($run.stderr | str trim) $"Not built yet: upkeep.nu ($case.part)."
-      assert equal $run.calls []
-      assert equal ($"($run.folder)/state" | path exists) ($state != none)
-      assert equal ($"($run.folder)/state/hold" | path exists) ($state == held)
-    }
   }
   let arguments = [
     [name arguments];
@@ -2699,7 +2697,7 @@ def upkeep-cases []: nothing -> list<any> {
       assert str contains (open --raw $script) '| default "~/.local/state/orca-factory" | path expand'
     }
   }}
-  [...$misuse ...$refusals ...$arguments ...$statuses ...$broken ...$switches ...$hold_errors $default_state]
+  [...$misuse ...$arguments ...$statuses ...$broken ...$switches ...$hold_errors $default_state]
 }
 
 def ownership-cases []: nothing -> list<any> {

@@ -191,7 +191,7 @@ export def policy-for [policy: record, repo: string, context: record]: nothing -
   }
 
   let maintenance = if $reason != null and $merged.maintenance == "issues" { "report" } else { $merged.maintenance }
-  $policy | reject defaults owners? repos? | merge $merged | merge {
+  $policy | reject defaults owners? repos? rates? | merge $merged | merge {
     repo: $name
     protected: ($merged.protected ++ (if $is_valid { $merged.protected_extra? | default [] } else { [] }))
     maintenance: $maintenance
@@ -987,6 +987,9 @@ export def parse-state [item: record]: nothing -> record {
     bot_id: $item.bot_id
     status: $item.status
     closed: ($item.status in [done canceled])
+    created_at: $item.created_at?
+    closed_at: $item.closed_at?
+    closed_how: (comments-of $comments closed | last | get -o how)
     title: $item.title
     done_means: $item.done_means
     description: $item.description
@@ -2424,6 +2427,161 @@ export def unclaimed-worktrees [worktrees: list<any>, jobs: list<any>]: nothing 
   $worktrees | where {|worktree| not $worktree.is_main and (($worktree.id | worktree-key) not-in $made) }
 }
 
+# How long a health file waits, not raised, before the digest names it.
+const HEALTH_UNRAISED = 24hr
+
+# The check states that make a default head red.
+const RED_STATES = [FAILURE ERROR]
+
+# A time written as text, or null when there is none or it does not parse.
+def text-time [value: any]: nothing -> any {
+  if $value == null { return null }
+  try { $value | into datetime } catch { null }
+}
+
+# Each name with how often it comes, as `<name> <count>`, by name, or `none`.
+def counted-names [names: list<string>]: nothing -> string {
+  if ($names | is-empty) { return "none" }
+  $names | uniq --count | sort-by value | each {|entry| $"($entry.value) ($entry.count)" } | str join ", "
+}
+
+# The start of the ISO week a time is in: its Monday at midnight, in the time's own offset.
+export def week-start [time: datetime]: nothing -> datetime {
+  let day_start = $time | format date "%Y-%m-%dT00:00:00%:z" | into datetime
+  $day_start - ((($time | format date "%u" | into int) - 1) * 1day)
+}
+
+# Whether a digest at `now` is the first of its ISO week, after the one posted at `since`
+# (null when none was).
+export def is-week-first [since: any, now: datetime]: nothing -> bool {
+  $since == null or $since < (week-start $now)
+}
+
+# The weekly lines of the 7 days before `facts.now`: the flow of the jobs closed in them, the
+# Fable flag while the policy has no rate, the lenses the reviews ran and dropped, and the tags
+# that no review named. `facts` is what `digest-lines` takes. Nothing writes `<state>/tags/` until
+# the lenses are built, so the tag line waits for them.
+def week-lines [facts: record]: nothing -> list<string> {
+  let week_start = $facts.now - 7day
+  let closed = $facts.jobs | where {|job| $job.closed and $job.closed_at != null and $job.closed_at >= $week_start }
+  let merged = $closed | where {|job| $job.closed_how == "merged" }
+  let hours = $closed | each {|job|
+    let ask = $job.asks | where {|ask| $ask.code == "merge" } | get -o 0
+    if $ask != null and $job.created_at != null { ($ask.at - $job.created_at) / 1hr }
+  } | compact
+  let median = if ($hours | is-empty) { "no merge ask" } else {
+    $"median ($hours | math median | math round --precision 1) hours to the merge ask"
+  }
+  let fix_rounds = $closed | each {|job| $job.followups | where {|followup| $followup.kind == "fix" } | length } | append 0 | math sum
+  let asks = $facts.jobs | each {|job| $job.asks | where {|ask| $ask.at >= $week_start } | length } | append 0 | math sum
+  mut lines = [
+    $"This week: ($closed | length) jobs closed, ($merged | length) merged, ($median), ($fix_rounds) fix rounds, ($asks) asks raised."
+  ]
+  if $facts.fable_point == null { $lines = $lines | append "Fable flag: no rate." }
+  let briefs = $facts.jobs | each {|job|
+    ($job.dispatches | where {|dispatch| $dispatch.role? == "review" }) ++ ($job.followups | where {|followup| $followup.to? == "review" and $followup.lenses? != null })
+  } | flatten | where {|brief| $brief.at >= $week_start }
+  let lenses_run = $briefs | each {|brief| list-field $brief.lenses? } | flatten
+  let lenses_dropped = $briefs | each {|brief| list-field $brief.dropped? } | flatten
+  if ($lenses_run ++ $lenses_dropped | is-not-empty) {
+    $lines = $lines | append $"Lenses run: (counted-names $lenses_run); dropped: (counted-names $lenses_dropped)."
+  }
+  let reviews = $facts.tags | where {|entry| $entry.at != null and $entry.at >= $week_start }
+  if ($reviews | is-empty) { return $lines }
+  let named = $reviews | each {|entry| $entry.matched } | flatten
+  let tags = $facts.path_tags | where {|tag| $tag not-in $named }
+  let extras = $reviews | get repo | uniq | each {|repo|
+    let seen = $reviews | where {|entry| $entry.repo == $repo } | each {|entry| $entry.extra } | flatten
+    $facts.lens_extra | get -o $repo | default [] | where {|name| $name not-in $seen } | each {|name| $"($repo) ($name)" }
+  } | flatten
+  let unnamed = $tags ++ $extras
+  if ($unnamed | is-empty) { $lines } else { $lines | append $"No review this week named: ($unnamed | str join ', ')." }
+}
+
+# The digest as lines, what changed since the last digest, and what the next one compares.
+#
+# `facts` is {now, jobs, health, findings, heads, counts, usage, tags, path_tags, lens_extra,
+# fable_point}: the states of the bot's open jobs and of those closed since the last digest
+# (on the first digest of the week, since 7 days before when that is earlier); the records of the files under `<state>/health/`; the
+# `findings` of every detector file; each upkeep repo's {repo, head}, `head` as `read-heads`
+# gives it or null when it could not be read; the two counts (`counts` of the `pins` file, or
+# null); `usage-gate`'s record; the reviews of `<state>/tags/`, each {repo, at, matched,
+# extra}; the policy's `[path_tags]` names, each repo's `lens_extra` names by repo, and
+# `rates.fable_point`. `usage` may carry `is_known` false: its weekly reading has no reset time
+# and has gone stale, and the hold stays as `last` had it. `last` is what
+# `<state>/upkeep/digest.json` holds: {digest_at, weekly_hold, red}.
+#
+# Returns {lines, changes, keep}: `changes` names each change since `digest_at` (a job closed,
+# an ask raised, a health file not raised for a day, a new finding, CI turned red or green, the
+# weekly hold began or ended, the first digest of an ISO week, which also adds the weekly lines),
+# and `keep` is {weekly_hold, red}
+# for `digest.json`. A head that could not be read keeps its last red or green.
+export def digest-lines [facts: record, last: record]: nothing -> record {
+  let now = $facts.now
+  let since = text-time $last.digest_at?
+  let is_new = {|time| $time != null and ($since == null or $time > $since) }
+  let open_jobs = $facts.jobs | where {|job| not $job.closed }
+  let closed = $facts.jobs | where {|job| $job.closed and (do $is_new $job.closed_at) }
+  let waiting = $open_jobs | each {|job|
+    $job.asks | where {|ask| $ask.id == $job.question and $ask.answer == null } | each {|ask| {item: $job.item, code: $ask.code, at: $ask.at} }
+  } | flatten
+  let health = $facts.health | where {|file| $file.asked? != true } | each {|file| text-time $file.at? } | compact
+  let unraised = $health | where {|at| ($now - $at) > $HEALTH_UNRAISED }
+  let findings = $facts.findings | where {|finding| do $is_new (text-time $finding.at?) }
+  let unread = $facts.heads | where {|entry| $entry.head == null } | get repo
+  let red_heads = $facts.heads | where {|entry| $entry.head != null and $entry.head.check_state? in $RED_STATES }
+  let last_red = $last.red? | default [] | sort
+  let red = ($red_heads | get repo) ++ ($last_red | where {|repo| $repo in $unread }) | sort
+  let is_week_first = is-week-first $since $now
+  let last_hold = $last.weekly_hold? | default false
+  let weekly_hold = if ($facts.usage.is_known? | default true) { $facts.usage.weekly_hold } else { $last_hold }
+
+  mut lines = []
+  for job in ($closed | where {|job| $job.closed_how == "merged" }) {
+    let merged = $job.pr.url? | default $"item ($job.item)"
+    $lines = $lines | append $"Merged: ($merged)."
+  }
+  let flight = $open_jobs | each {|job| $"item ($job.item) \(($job.repo | default 'no repo')\)" }
+  $lines = $lines | append (if ($flight | is-empty) { "In flight: none." } else { $"In flight: ($flight | str join ', ')." })
+  for ask in $waiting {
+    $lines = $lines | append $"Waiting on you: item ($ask.item), ($ask.code | default ask), for (($now - $ask.at) / 1hr | math floor) hours."
+  }
+  if ($unraised | is-not-empty) {
+    $lines = $lines | append $"Factory health: ($unraised | length) waiting, not raised for over a day."
+  }
+  let by_repo = $findings | where {|finding| $finding.repo != "-" } | sort-by repo
+  $lines = $lines ++ ($by_repo | get line) ++ ($findings | where {|finding| $finding.repo == "-" } | get line)
+  for entry in $red_heads { $lines = $lines | append $"CI red: ($entry.repo) at ($entry.head.sha | str substring 0..11)." }
+  for repo in $unread { $lines = $lines | append $"CI not read: ($repo)." }
+  for count in ($facts.counts | default []) {
+    let stale = $count.stale_branches? | default "unread"
+    let leftover = $count.leftover_worktrees? | default "unread"
+    if $stale != 0 or $leftover != 0 {
+      $lines = $lines | append $"($count.repo): ($stale) stale branches, ($leftover) leftover worktrees."
+    }
+  }
+  if $weekly_hold {
+    $lines = $lines | append $"Weekly limit at ($facts.usage.weekly)%: no new job starts until it drops."
+  }
+  if $is_week_first { $lines = $lines ++ (week-lines $facts) }
+
+  let health_due = $health | any {|at|
+    let due = $at + $HEALTH_UNRAISED
+    $due < $now and ($since == null or $due > $since)
+  }
+  let changes = [
+    [change is_changed];
+    ["a job closed" ($closed | is-not-empty)]
+    ["an ask raised" ($facts.jobs | any {|job| $job.asks | any {|ask| do $is_new $ask.at } })]
+    ["a health file not raised for a day" $health_due]
+    ["a new finding" ($findings | is-not-empty)]
+    ["CI turned red or green" ($red != $last_red)]
+    ["the weekly hold began or ended" ($weekly_hold != $last_hold)]
+    ["the first digest of the week" $is_week_first]
+  ] | where {|row| $row.is_changed } | get change
+  {lines: $lines, changes: $changes, keep: {weekly_hold: $weekly_hold, red: $red}}
+}
+
 # The question of a merge ask, which names the head that the owner agrees to.
 export def merge-question [number: int, sha: string]: nothing -> string {
   $"Merge PR #($number) at ($sha | str substring 0..6)?"
@@ -3382,11 +3540,16 @@ export def orca-json [orca: string, arguments: list<string>]: nothing -> any {
   $envelope.result
 }
 
-# The rendered policy file as a record.
+# The rendered policy file as a record. Its `rates` holds `fable_point` only when the file gives
+# one that is a number above 0, so `rates.fable_point?` is null for no `[rates]` table, no
+# key, or any other value.
 export def load-policy [path: path]: nothing -> record {
-  try { open --raw $path | from toml } catch {|problem|
+  let policy = try { open --raw $path | from toml } catch {|problem|
     error make {msg: $"The policy file ($path | str replace --all '\' '/') cannot be read: ($problem.msg)"}
   }
+  let given = if (is-record $policy.rates?) { $policy.rates.fable_point? }
+  let is_rate = ($given | describe) in [int float] and $given > 0
+  $policy | upsert rates (if $is_rate { {fable_point: $given} } else { {} })
 }
 
 # The repos of Orca's list, each with what `policy-for` returns for it under `policy`.
@@ -3468,6 +3631,8 @@ export def item-record [pages: list<any>]: nothing -> record {
     chat_id: $item.chat.id?
     question: $item.question.eventId?
     wait_note: $item.wait.text?
+    created_at: (if ($item.createdAt? | describe) == "int" { $item.createdAt | from-milliseconds })
+    closed_at: (if ($item.closedAt? | describe) == "int" { $item.closedAt | from-milliseconds })
     links: ($item.links | require-each-fields "a link" [kind ref] | each {|link|
       {
         kind: $link.kind, ref: $link.ref, latest: $link.latest?, state: $link.state?, active: $link.active?
@@ -3968,6 +4133,7 @@ export def head-record [answer: any, runs: list<any>]: nothing -> record {
     sha: $commit.oid
     committed_at: ($commit.committedDate | into datetime)
     head_checked: $is_checked
+    check_state: $commit.statusCheckRollup.state?
     has_ci: ($is_checked or ($runs | is-not-empty))
     alerts_enabled: $repository.hasVulnerabilityAlertsEnabled
     open_alerts: $repository.vulnerabilityAlerts.totalCount
