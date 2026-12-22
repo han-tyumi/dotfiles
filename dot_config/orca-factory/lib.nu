@@ -2042,18 +2042,36 @@ export def select-detections [findings: list<any>, facts: record]: nothing -> li
   $decided
 }
 
+# The weekdays strictly between the dates of two times, each in its own offset.
+export def weekdays-between [from: datetime, to: datetime]: nothing -> int {
+  let last_date = $to | format date "%F"
+  mut day = ($from | format date "%F" | into datetime) + 1day
+  mut count = 0
+  while ($day | format date "%F") < $last_date {
+    if ($day | format date "%u" | into int) <= 5 { $count += 1 }
+    $day = $day + 1day
+  }
+  $count
+}
+
 # The lines of doctor check 22 for one detector whose automation is enabled. `facts` is
 # {detector, automation, now}: what its state file holds ({} when there is none), and the
 # automation's {created_at, last_run_at}. Three failures in a row are a line. The weekly
 # `pins` is a line once 8 days pass since its last run, or, when it has never run, once its
-# automation has run or is 8 days old.
+# automation has run or is 8 days old. The weekday `digest` is a line once two weekdays pass
+# with no run after its last one, or, when it has never run, after its automation was made.
 export def detector-health [kind: string, facts: record]: nothing -> list<string> {
   let errors = $facts.detector.consecutive_errors? | default 0
   let failed = if $errors >= 3 {
     [$"upkeep ($kind) failed ($errors) times in a row: ($facts.detector.last_error? | default 'no error was recorded')"]
   } else { [] }
-  if $kind != "pins" { return $failed }
   let ran = try { $facts.detector.last_run? | into datetime } catch { null }
+  if $kind == "digest" {
+    let since = $ran | default $facts.automation.created_at?
+    if $since == null or (weekdays-between $since $facts.now) < 2 { return $failed }
+    return ($failed | append (if $ran == null { "upkeep digest has never run" } else { $"upkeep digest has not run since ($ran | format date '%Y-%m-%d')" }))
+  }
+  if $kind != "pins" { return $failed }
   let created = $facts.automation.created_at?
   let is_due = $facts.automation.last_run_at? != null or ($created != null and ($facts.now - $created) >= 8day)
   let stale = if $ran == null {
@@ -2458,9 +2476,9 @@ export def is-week-first [since: any, now: datetime]: nothing -> bool {
 }
 
 # The weekly lines of the 7 days before `facts.now`: the flow of the jobs closed in them, the
-# Fable flag while the policy has no rate, the lenses the reviews ran and dropped, and the tags
-# that no review named. `facts` is what `digest-lines` takes. Nothing writes `<state>/tags/` until
-# the lenses are built, so the tag line waits for them.
+# routing-fit lines when `facts.fit` holds `routing-fit`'s result, the lenses the reviews ran and
+# dropped, and the tags that no review named. `facts` is what `digest-lines` takes. Nothing
+# writes `<state>/tags/` until the lenses are built, so the tag line waits for them.
 def week-lines [facts: record]: nothing -> list<string> {
   let week_start = $facts.now - 7day
   let closed = $facts.jobs | where {|job| $job.closed and $job.closed_at != null and $job.closed_at >= $week_start }
@@ -2469,15 +2487,19 @@ def week-lines [facts: record]: nothing -> list<string> {
     let ask = $job.asks | where {|ask| $ask.code == "merge" } | get -o 0
     if $ask != null and $job.created_at != null { ($ask.at - $job.created_at) / 1hr }
   } | compact
-  let median = if ($hours | is-empty) { "no merge ask" } else {
-    $"median ($hours | math median | math round --precision 1) hours to the merge ask"
+  let median_hours = if ($hours | is-not-empty) { $hours | math median }
+  let median_minutes = if $median_hours != null { $median_hours * 60 | math round }
+  let median = if $median_hours == null { "no merge ask" } else if $median_minutes < 60 {
+    $"median ($median_minutes) minutes to the merge ask"
+  } else {
+    $"median ($median_hours | math round --precision 1) hours to the merge ask"
   }
   let fix_rounds = $closed | each {|job| $job.followups | where {|followup| $followup.kind == "fix" } | length } | append 0 | math sum
   let asks = $facts.jobs | each {|job| $job.asks | where {|ask| $ask.at >= $week_start } | length } | append 0 | math sum
   mut lines = [
     $"This week: ($closed | length) jobs closed, ($merged | length) merged, ($median), ($fix_rounds) fix rounds, ($asks) asks raised."
   ]
-  if $facts.fable_point == null { $lines = $lines | append "Fable flag: no rate." }
+  $lines = $lines ++ ($facts.fit?.lines? | default [])
   let briefs = $facts.jobs | each {|job|
     ($job.dispatches | where {|dispatch| $dispatch.role? == "review" }) ++ ($job.followups | where {|followup| $followup.to? == "review" and $followup.lenses? != null })
   } | flatten | where {|brief| $brief.at >= $week_start }
@@ -2498,6 +2520,331 @@ def week-lines [facts: record]: nothing -> list<string> {
   if ($unnamed | is-empty) { $lines } else { $lines | append $"No review this week named: ($unnamed | str join ', ')." }
 }
 
+# The prompt, in input tokens of all three kinds, over which Haiku's higher price row applies.
+const LONG_PROMPT = 100000
+
+# About what one worker start reads before its work, in input tokens.
+const START_TOKENS = 50000
+
+# The token kinds a sum keeps apart. `cache_write` is the two parts after it added together.
+const TOKEN_KINDS = [input cache_write cache_write_5m cache_write_1h cache_read output]
+
+# The tokens of one response's usage, each kind apart. A cache write that names neither part
+# counts as a 5-minute one.
+def usage-tokens [usage: record]: nothing -> record {
+  let write = $usage.cache_creation_input_tokens? | default 0
+  let five_minutes = $usage.cache_creation?.ephemeral_5m_input_tokens? | default 0
+  let one_hour = $usage.cache_creation?.ephemeral_1h_input_tokens? | default 0
+  {
+    input: ($usage.input_tokens? | default 0), cache_write: $write
+    cache_write_5m: (if ($five_minutes + $one_hour) == 0 { $write } else { $five_minutes }), cache_write_1h: $one_hour
+    cache_read: ($usage.cache_read_input_tokens? | default 0), output: ($usage.output_tokens? | default 0)
+  }
+}
+
+# The token sums of the rows `read-transcripts` returns, each {session, model, effort, kind,
+# long, responses} with the kinds of `TOKEN_KINDS`. A response is counted once, however many
+# files and lines hold it: rows are one response by message id and request id, and of a
+# response written more than once the line with the most output tokens counts. A Haiku
+# response whose prompt is over 100,000 tokens is summed apart, with `long` true.
+export def sum-tokens [rows: list<any>]: nothing -> list<any> {
+  let keyed = $rows | enumerate | each {|entry|
+    let row = $entry.item
+    let key = if $row.id? == null and $row.request? == null { $"row:($entry.index)" } else { $"($row.id?):($row.request?)" }
+    let tokens = usage-tokens $row.usage
+    let prompt = $tokens.input + $tokens.cache_write + $tokens.cache_read
+    let is_long = (model-family ($row.model | default "")) == "haiku" and $prompt > $LONG_PROMPT
+    let group = [$row.session $row.model $row.effort $row.kind $is_long] | each {|value| $value | default "" | into string } | str join "|"
+    {order: $entry.index, key: $key, group: $group, session: $row.session, model: $row.model, effort: $row.effort, kind: $row.kind, long: $is_long} | merge $tokens
+  }
+  if ($keyed | is-empty) { return [] }
+  let kept = $keyed | group-by key | values | each {|copies|
+    let most = $copies | get output | math max
+    $copies | where {|copy| $copy.output == $most } | first
+  }
+  $kept | sort-by order | group-by group | values | each {|responses|
+    let first = $responses | first
+    mut sum = $first | select session model effort kind long | insert responses ($responses | length)
+    for kind in $TOKEN_KINDS { $sum = $sum | insert $kind ($responses | get $kind | math sum) }
+    $sum
+  }
+}
+
+# The first and last response of each session's main file among the rows `read-transcripts`
+# returns, by session, each {model, effort}. A compaction, which has no message id, is neither.
+export def session-ends [rows: list<any>]: nothing -> record {
+  $rows | where {|row| $row.kind == "main" and $row.id? != null } | group-by session | items {|session, responses|
+    {session: $session, ends: {first: ($responses | first | select model effort), last: ($responses | last | select model effort)}}
+  } | reduce --fold {} {|entry, all| $all | insert $entry.session $entry.ends }
+}
+
+# The list price of a token sum in dollars, or null when the Snapshot prices no model of its
+# family. With `--weighted` a Fable sum counts `fable_weight` times its price.
+export def sum-dollars [sum: record, snapshot: record, --weighted]: nothing -> any {
+  let family = model-family ($sum.model | default "")
+  let price = $snapshot.prices? | default {} | get -o (if $sum.long? == true { "haiku_long" } else { $family })
+  if $price == null { return null }
+  let weight = if $weighted and $family == "fable" { $snapshot.rates?.fable_weight? | default 1 } else { 1 }
+  let dollars = (
+    $sum.input * $price.input + $sum.cache_write_5m * $price.cache_write_5m + $sum.cache_write_1h * $price.cache_write_1h
+    + $sum.cache_read * $price.cache_read + $sum.output * $price.output
+  )
+  $dollars * $weight / 1000000
+}
+
+# The list price of some token sums, or null when one of them has no price.
+def sums-dollars [sums: list<any>, snapshot: record, --weighted]: nothing -> any {
+  let priced = $sums | each {|sum| {dollars: (if $weighted { sum-dollars $sum $snapshot --weighted } else { sum-dollars $sum $snapshot })} } | get -o dollars
+  if ($priced | any {|dollars| $dollars == null }) { null } else { $priced | append 0 | math sum }
+}
+
+# Whether some run of `size` neighbours in a list of marks, or the whole list when it is
+# shorter, holds two marks.
+def has-two-in [marks: list<bool>, size: int]: nothing -> bool {
+  if ($marks | length) <= $size { return (($marks | where {|mark| $mark } | length) >= 2) }
+  $marks | window $size | any {|run| ($run | where {|mark| $mark } | length) >= 2 }
+}
+
+def implement-rank [row: any]: nothing -> int {
+  $IMPLEMENT_ROWS | enumerate | where {|entry| $entry.item == $row } | get -o 0.index | default (-1)
+}
+
+# What routing-fit reads of one closed job: its implement row (that of its first implement
+# dispatch), and its marks and counts.
+def job-fit [job: record]: nothing -> record {
+  let implements = $job.dispatches | where {|dispatch| $dispatch.role? == "implement" }
+  let first_row = $implements | get -o 0.row
+  let fails = ($job.escalations | get -o fail) ++ ($job.followups | get -o fail) | compact | where {|fail| $fail != "none" }
+  let reclassified = $job.classified_row? != null and (implement-rank $job.classified_row) > (implement-rank $first_row)
+  {
+    item: $job.item, row: $first_row, closed_at: $job.closed_at
+    first_pass: (($job.verdicts | get -o 0.verdict) == "pass"), fix_rounds: ($job.followups | where {|followup| $followup.kind? == "fix" } | length)
+    escalated: $job.escalated, weak: ($job.escalated or $job.changes >= 2)
+    effort: ($fails | where {|fail| $fail == "effort" } | length), model: ($fails | where {|fail| $fail == "model" } | length)
+    stop: ($fails | where {|fail| $fail == "stop" } | length), lead: ($job.escalated or $reclassified)
+  }
+}
+
+# The starts of a job, one for each `FACTORY dispatch`, each {row, role, model, effort,
+# sessions}: `row` as `<role>.<row>`, and `sessions` those its reports name.
+export def job-starts [job: record]: nothing -> list<any> {
+  let reports = $job.reports ++ ($job.unconfirmed? | default [])
+  $job.dispatches | each {|dispatch|
+    let sessions = $reports | where {|report| $report.dispatch? == $dispatch.dispatch? } | each {|report| $report.session? }
+    {
+      row: $"($dispatch.role?).($dispatch.row?)", role: $dispatch.role?, model: $dispatch.model?, effort: $dispatch.effort?
+      sessions: ($sessions | compact | where {|session| $session != "none" } | uniq)
+    }
+  }
+}
+
+# A whole-number percent, or a dash for none of none.
+def share-text [part: number, whole: number]: nothing -> string {
+  if $whole == 0 { "-" } else { $"(($part * 100 / $whole) | math round)%" }
+}
+
+def dollars-text [dollars: any]: nothing -> string {
+  if $dollars == null { "no price" } else { $"$($dollars | into string --decimals 2)" }
+}
+
+# The weekly routing-fit table, its digest lines, its flags and its footer.
+#
+# `jobs` are the states of the bot's items closed in the 28 days before `facts.now`; the
+# table counts those of the 7 days before it, and a four-week flag all of them, but none
+# closed after `facts.now` or before `facts.from`. `facts` is {now, week, tokens, all_tokens,
+# ends, usage, snapshot, fable_point, roster, earlier, from, file}: the ISO week
+# (`<yyyy>-W<ww>`); the `sum-tokens` sums of the week's jobs' report sessions and of every
+# session's responses inside the 7 days; `session-ends` of the jobs' sessions;
+# `read-usage`'s record; the Snapshot; the policy's `rates.fable_point` or null; the
+# policy's `[roster]`; the earlier weeks' files, each {week, footer}, oldest first; the
+# time the factory's jobs count from, or null; and where the table is saved, or null.
+#
+# Returns {table, lines, flags, footer}: the table's Markdown lines; the digest lines, one per
+# flag and proposal; the flags as `<row>:<signal>` (the lead's `lead:<signal>`, the Fable one
+# `fable:allowance`); and {fable_rate, other_rate}, null where the footer has no rate. An
+# escaped defect is not read, so no review row is flagged as too strong or as missing one.
+export def routing-fit [jobs: list<any>, facts: record]: nothing -> record {
+  let week_start = $facts.now - 7day
+  let from = $facts.from? | default ($facts.now - 28day)
+  let first_counted = [$from ($facts.now - 28day)] | sort | last
+  let closed = $jobs | where {|job|
+    $job.closed and $job.closed_at != null and $job.closed_at >= $first_counted and $job.closed_at <= $facts.now
+  } | sort-by closed_at
+  let fits = $closed | each {|job| job-fit $job }
+  let week_jobs = $closed | where {|job| $job.closed_at >= $week_start }
+  let week_fits = $fits | where {|fit| $fit.closed_at >= $week_start }
+  let starts = $week_jobs | each {|job| job-starts $job } | flatten
+  let names = {|model| [$model ($facts.snapshot.aliases? | default {} | get -o ($model | default ""))] | compact }
+  let is_on_row = {|start, seen| $seen.effort? == $start.effort and $seen.model? in (do $names $start.model) }
+  let is_off_row = {|start|
+    $start.model != null and $start.effort != null and ($start.sessions | any {|session|
+      let ends = $facts.ends? | default {} | get -o $session
+      $ends != null and (not (do $is_on_row $start $ends.first) or ($start.role == "review" and not (do $is_on_row $start $ends.last)))
+    })
+  }
+  let rows = $starts | get -o row | uniq | sort
+  let name_of = {|row| $facts.roster | get -o ($row | split row "." | first) | default ($row | split row "." | first) }
+  mut table = [
+    $"# Routing-fit ($facts.week)" ""
+    $"The 7 days to ($facts.now | format date '%Y-%m-%d %H:%M'); ($week_jobs | length) jobs closed. Token columns end with \(+<n> unknown\) for starts with no tokens."
+    ""
+    "| Row | Name | Jobs | Starts | Passed first time | Fix rounds | Escalations | Verdicts pass/changes | Input | Cache write | Cache read | Output | Cost proxy | Nested output | Output on another model | Ran off-row | Fails effort/model/stop |"
+    "|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|"
+  ]
+  mut flags = []
+  mut row_costs = []
+  for row in $rows {
+    let own = $starts | where {|start| $start.row == $row }
+    let own_sessions = $own | get sessions | flatten | uniq
+    let own_sums = $facts.tokens | where {|sum| $sum.session in $own_sessions }
+    let unknown = $own | where {|start| $start.sessions | is-empty } | length
+    let tail = if $unknown > 0 { $" \(+($unknown) unknown\)" } else { "" }
+    let total = {|kind| $own_sums | get -o $kind | append 0 | math sum }
+    let output = do $total output
+    let nested = $own_sums | where {|sum| $sum.kind == "nested" } | get -o output | append 0 | math sum
+    let families = $own | get model | compact | each {|model| model-family $model } | uniq
+    let elsewhere = $own_sums | where {|sum| (model-family ($sum.model | default "")) not-in $families } | get -o output | append 0 | math sum
+    let off_row = $own | where {|start| do $is_off_row $start } | length
+    let cost = sums-dollars $own_sums $facts.snapshot --weighted
+    $row_costs = $row_costs | append {row: $row, cost: $cost}
+    let row_jobs = $week_fits | where {|fit| $"implement.($fit.row)" == $row }
+    let is_implement = $row starts-with "implement."
+    let verdicts = $week_jobs | each {|job|
+      $job.verdicts | where {|verdict|
+        let dispatch = $job.dispatches | where {|dispatch| $dispatch.dispatch? == $verdict.dispatch? } | get -o 0
+        $dispatch != null and $"($dispatch.role?).($dispatch.row?)" == $row
+      }
+    } | flatten
+    let job_text = {|value| if $is_implement { $value | into string } else { "-" } }
+    let cells = [
+      $row (do $name_of $row) (do $job_text ($row_jobs | length)) ($own | length)
+      (do $job_text ($row_jobs | where {|fit| $fit.first_pass } | length)) (do $job_text ($row_jobs | get -o fix_rounds | append 0 | math sum))
+      (do $job_text ($row_jobs | where {|fit| $fit.escalated } | length))
+      (if ($row starts-with "review.") { $"($verdicts | where {|verdict| $verdict.verdict == 'pass' } | length)/($verdicts | where {|verdict| $verdict.verdict == 'changes' } | length)" } else { "-" })
+      $"(do $total input)($tail)" $"(do $total cache_write)($tail)" $"(do $total cache_read)($tail)" $"($output)($tail)"
+      (dollars-text $cost) (share-text $nested $output) (share-text $elsewhere $output) $off_row
+      $"($row_jobs | get -o effort | append 0 | math sum)/($row_jobs | get -o model | append 0 | math sum)/($row_jobs | get -o stop | append 0 | math sum)"
+    ] | each {|cell| $cell | into string }
+    $table = $table | append $"| ($cells | str join ' | ') |"
+    if $off_row > 0 { $flags = $flags | append $"($row):off-row" }
+    if ($own_sums | any {|sum| $sum.long }) { $flags = $flags | append $"($row):haiku" }
+  }
+  let costly = $row_costs | where {|entry| $entry.cost != null } | sort-by cost --reverse | first 2 | get -o row
+  for row in ($fits | get -o row | compact | uniq | sort) {
+    let row_fits = $fits | where {|fit| $fit.row == $row }
+    let count = $row_fits | length
+    let weak = $row_fits | get weak
+    let is_weak = if $count >= 10 { ($weak | where {|mark| $mark } | length) * 10 >= $count * 3 } else { has-two-in $weak 5 }
+    if $is_weak { $flags = $flags | append $"implement.($row):escalations" }
+    if (has-two-in ($row_fits | each {|fit| $fit.effort > 0 }) 10) { $flags = $flags | append $"implement.($row):effort" }
+    if (has-two-in ($row_fits | each {|fit| $fit.model > 0 }) 10) { $flags = $flags | append $"implement.($row):model" }
+    let is_first_pass = ($row_fits | where {|fit| $fit.first_pass } | length) * 10 >= $count * 9
+    if $count >= 10 and ($row_fits | all {|fit| not $fit.escalated }) and $is_first_pass and $"implement.($row)" in $costly {
+      $flags = $flags | append $"implement.($row):strong"
+    }
+  }
+  let reviews = $closed | each {|job|
+    $job.dispatches | where {|dispatch| $dispatch.role? == "review" } | each {|dispatch|
+      {row: $dispatch.row?, refuted: ($job.asks | any {|ask| $ask.answer?.text? == "Land anyway" })}
+    }
+  } | flatten
+  for row in ($reviews | get -o row | compact | uniq | sort) {
+    if (has-two-in ($reviews | where {|review| $review.row == $row } | get refuted) 10) { $flags = $flags | append $"review.($row):refuted" }
+  }
+  let gates = $closed | each {|job| $job.dispatches | where {|dispatch| ($dispatch.fallback? | default "none") != "none" or (model-family ($dispatch.model? | default "")) == "fable" } } | flatten
+  for row in ($gates | each {|dispatch| $"($dispatch.role?).($dispatch.row?)" } | uniq | sort) {
+    let row_starts = $gates | where {|dispatch| $"($dispatch.role?).($dispatch.row?)" == $row }
+    let gated = $row_starts | where {|dispatch| $dispatch.fallback? == "gate" } | length
+    if $gated >= 3 and $gated * 4 > ($row_starts | length) { $flags = $flags | append $"($row):gate" }
+  }
+  if (has-two-in ($fits | each {|fit| $fit.lead }) 10) { $flags = $flags | append "lead:reclassified" }
+  let week_sessions = $starts | get -o sessions | flatten
+  let fable_sums = $facts.tokens | where {|sum| $sum.session in $week_sessions and (model-family ($sum.model | default "")) == "fable" }
+  let fable_dollars = sums-dollars $fable_sums $facts.snapshot
+  let is_over_allowance = $facts.fable_point != null and $fable_dollars != null and $fable_dollars > 25 * $facts.fable_point
+  if $is_over_allowance { $flags = $flags | append "fable:allowance" }
+  let fable_line = if $facts.fable_point == null { "no rate" } else if $fable_dollars == null { "no price" } else {
+    let side = if $is_over_allowance { "over" } else { "not over" }
+    $"($fable_dollars | into string --decimals 2) dollars at list price, ($side) a quarter of the weekly Fable allowance"
+  }
+  let footer = fit-footer $facts
+  let start_sums = $starts | each {|start|
+    {model: $start.model, long: false, cache_write_5m: 0, cache_write_1h: 0, cache_read: 0, output: 0, input: $START_TOKENS}
+  }
+  let start_cost = sums-dollars $start_sums $facts.snapshot --weighted
+  let start_text = if $start_cost == null { "no price" } else { $"($start_cost | into string --decimals 2) dollars at the proxy's prices" }
+  let earlier = $facts.earlier | last 3 | append {week: $facts.week, footer: $footer.rates}
+  let rate_text = {|value| if $value == null { "-" } else { $value | math round --precision 3 | into string } }
+  $table = $table ++ [
+    ""
+    $"Fable flag: ($fable_line)."
+    $"Starting: ($starts | length) starts × about 50k input tokens, ($start_text), already inside the rows' cost proxy."
+    $"Footer, account-wide, at list price: Fable dollars per fableWeekly point: ($footer.fable_text); other models' dollars per point of weekly minus half of fableWeekly: ($footer.other_text)."
+    $"The last four footers \(Fable, other\): ($earlier | each {|entry| $'($entry.week) (do $rate_text $entry.footer.fable_rate?)/(do $rate_text $entry.footer.other_rate?)' } | str join ', ')."
+    ""
+    $"Flags: (if ($flags | is-empty) { 'none' } else { $flags | str join ', ' })."
+  ]
+  let place = if $facts.file? == null { "" } else { $"; the table is ($facts.file)" }
+  let flag_lines = $flags | each {|flag| fit-line $flag $name_of }
+  let fable_digest = if $facts.fable_point == null { ["Routing-fit: Fable flag: no rate."] } else { [] }
+  {
+    table: $table, lines: ([$"Routing-fit ($facts.week): ($flags | length) flags($place)."] ++ $flag_lines ++ $fable_digest)
+    flags: $flags, footer: $footer.rates
+  }
+}
+
+# The footer's two rates: Fable's list-price dollars per `fableWeekly` point used in the 7 days,
+# and the other models' per point of `weekly` minus half of `fableWeekly`, as {rates, fable_text,
+# other_text}. With no `fable_point` both are `no rate`, beside the points used and the dollars
+# when any point was used, for the owner's first reading; with no points used a rate is `no
+# reading`, and with a model the Snapshot does not price, `no price`.
+def fit-footer [facts: record]: nothing -> record {
+  let from = $facts.now - 7day
+  let used = {|reading| if $reading == null { 0 } else { points-used $reading.points $from $facts.now } }
+  let fable_points = do $used $facts.usage.fable_weekly?
+  let other_points = (do $used $facts.usage.weekly?) - $fable_points / 2
+  let dollars = {|is_fable|
+    let sums = $facts.all_tokens | where {|sum| ((model-family ($sum.model | default "")) == "fable") == $is_fable }
+    sums-dollars $sums $facts.snapshot
+  }
+  let rate = {|amount, points| if $facts.fable_point == null or $amount == null or $points <= 0 { null } else { $amount / $points } }
+  let text = {|amount, points|
+    if $facts.fable_point == null {
+      let shown = if ($points mod 1) == 0 { $points | into int } else { $points | math round --precision 1 }
+      if $points > 0 { $"no rate \(($shown) points used, (dollars-text $amount)\)" } else { "no rate" }
+    } else if $points <= 0 { "no reading" } else if $amount == null { "no price" } else {
+      $amount / $points | math round --precision 3 | into string
+    }
+  }
+  let fable = do $dollars true
+  let other = do $dollars false
+  {
+    rates: {fable_rate: (do $rate $fable $fable_points), other_rate: (do $rate $other $other_points)}
+    fable_text: (do $text $fable $fable_points), other_text: (do $text $other $other_points)
+  }
+}
+
+# The digest line of a routing-fit flag, with the row's roster name and its proposal.
+def fit-line [flag: string, name_of: closure]: nothing -> string {
+  let parts = $flag | split row ":"
+  let row = $parts.0
+  let proposal = match $parts.1 {
+    "escalations" => "jobs escalated or had a second changes verdict; propose one row up, or merging with the row above"
+    "effort" => "two effort failures in ten jobs; propose that row's effort one level up, keeping the model"
+    "model" => "two model failures in ten jobs; propose the next model at its own starting effort"
+    "refuted" => "two must findings refuted in ten reviews; propose fixing the review text first"
+    "off-row" => "a worker ran off its row; a plumbing fault, not a routing one"
+    "haiku" => "a Haiku prompt over 100,000 tokens; its higher price row applied"
+    "gate" => "the Fable gate fired on more than one start in four; propose risk to fable at medium"
+    "strong" => "no sign of strain; propose a paired trial one notch down, never a direct change"
+    "reclassified" => "two in ten jobs escalated or reclassified upward; propose fixing the classify text, then the lead's model"
+    "allowance" => "the factory's Fable dollars passed a quarter of the weekly Fable allowance"
+    _ => $parts.1
+  }
+  let name = if $row in [lead fable] { $row } else { $"($row) \((do $name_of $row)\)" }
+  $"Routing-fit: ($name): ($proposal)."
+}
+
 # The digest as lines, what changed since the last digest, and what the next one compares.
 #
 # `facts` is {now, jobs, health, findings, heads, counts, usage, tags, path_tags, lens_extra,
@@ -2507,8 +2854,9 @@ def week-lines [facts: record]: nothing -> list<string> {
 # gives it or null when it could not be read; the two counts (`counts` of the `pins` file, or
 # null); `usage-gate`'s record; the reviews of `<state>/tags/`, each {repo, at, matched,
 # extra}; the policy's `[path_tags]` names, each repo's `lens_extra` names by repo, and
-# `rates.fable_point`. `usage` may carry `is_known` false: its weekly reading has no reset time
-# and has gone stale, and the hold stays as `last` had it. `last` is what
+# `rates.fable_point`; and `fit`, `routing-fit`'s result or null. `usage` may carry
+# `is_known` false: its weekly reading has no reset time and has gone stale, and the hold
+# stays as `last` had it. `last` is what
 # `<state>/upkeep/digest.json` holds: {digest_at, weekly_hold, red}.
 #
 # Returns {lines, changes, keep}: `changes` names each change since `digest_at` (a job closed,
@@ -3411,29 +3759,24 @@ const SESSION_ID = '^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}
 # that is not a UUID, and a line that does not parse, are left out.
 export def read-transcripts [projects: string, sessions: list<string>]: nothing -> list<any> {
   let root = $projects | str replace --all '\' '/' | str trim --right --char '/'
-  mut rows = []
-  for session in ($sessions | where {|session| $session =~ $SESSION_ID }) {
+  $sessions | where {|session| $session =~ $SESSION_ID } | par-each --keep-order --threads 4 {|session|
     let files = (glob $"($root)/*/($session).jsonl" | each {|file| {file: $file, kind: main} }) ++ (
       glob $"($root)/*/($session)/subagents/**/agent-*.jsonl" | each {|file| {file: $file, kind: nested} }
     )
-    for entry in $files {
-      $rows = $rows ++ (transcript-rows (json-lines $entry.file) $session $entry.kind)
+    let responses = $files | each {|entry| transcript-rows (json-lines $entry.file --having '"assistant"') $session $entry.kind }
+    let compactions = glob $"($root)/*/($session)/subagents/model-calls/calls.jsonl.record" | each {|record|
+      compaction-rows (json-lines $record) $session
     }
-    for record in (glob $"($root)/*/($session)/subagents/model-calls/calls.jsonl.record") {
-      $rows = $rows ++ (compaction-rows (json-lines $record) $session)
-    }
-  }
-  $rows
+    $responses ++ $compactions | flatten
+  } | flatten
 }
 
-def json-lines [file: string]: nothing -> list<any> {
+# The records among a file's lines, of the lines holding `having` when it is given.
+def json-lines [file: string, --having: string]: nothing -> list<any> {
   let text = try { open --raw $file | into string } catch { "" }
-  mut parsed = []
-  for line in ($text | lines) {
-    let value = try { $line | from json } catch { null }
-    if ($value | describe) starts-with "record" { $parsed = $parsed | append $value }
-  }
-  $parsed
+  $text | lines | where {|line| $having == null or ($line | str contains $having) } | each {|line|
+    try { $line | from json } catch { null }
+  } | where {|value| ($value | describe) starts-with "record" }
 }
 
 # The responses among the rows of one transcript file.

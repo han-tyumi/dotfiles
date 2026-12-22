@@ -143,13 +143,15 @@ def current-row [requested: string, file: string = 'C:\Users\dev\widgets\mise.to
 # prints for its clone; `backends`, by tool, its `mise tool` backend; `releases`, by GitHub
 # repo, its newest tag; `branches`, by repo, its ref nodes; `worktrees`, Orca's worktree
 # rows; `snapshot`, changes to the routing.md Snapshot; `state_files`, by path under the
-# state folder, records written there as JSON; `rows`, the policy's repo rows in
-# place of the usual ones; `answers`, more replies as [{call, replies}], read first;
+# state folder, records written there as JSON, and `state_text`, text written there as it
+# is; `rows`, the policy's repo rows in place of the usual ones; `answers`, more replies as
+# [{call, replies}], read first;
 # `detector`, the state file's record or text for the kind run (`pins` without a kind), and
 # `routing`, the `routing` detector's record, by default one whose pages were read today;
 # `hold`, whether a hold file is there; `identity`, what the identity script prints, by
 # default `claude-code:test-model`, or `identity_script`, the whole script; `rates`, the
-# policy's `[rates]`; `usage`, the usage readings file.
+# policy's `[rates]`; `usage`, the usage readings file; `transcripts`, by session id, the
+# lines of its transcript under the `--projects` folder a digest reads.
 #
 # The result holds the exit code, both outputs, the `printed` lines as records, the `calls`
 # as command lines, the `changes` among them, the `detector` state after the run (and the
@@ -238,7 +240,15 @@ def run-detect [arguments: list<string>, options: record = {}]: nothing -> recor
     mkdir ($"($state)/($file.name)" | path dirname)
     $file.content | to json | save --force $"($state)/($file.name)"
   }
-  let detect_flags = if ($arguments | first) == "digest" { [] } else {
+  for file in ($options.state_text? | default {} | transpose name content) {
+    mkdir ($"($state)/($file.name)" | path dirname)
+    $file.content | save --force --raw $"($state)/($file.name)"
+  }
+  for session in ($options.transcripts? | default {} | transpose name rows) {
+    mkdir $"($folder)/projects/C--Users-dev-widgets"
+    $session.rows | each {|row| $row | to json --raw } | str join "\n" | save --force $"($folder)/projects/C--Users-dev-widgets/($session.name).jsonl"
+  }
+  let detect_flags = if ($arguments | first) == "digest" { ["--projects" $"($folder)/projects"] } else {
     [
       "--identity" $"($folder)/identity.sh" "--git" (stand-in-path $folder git) "--mise" (stand-in-path $folder mise)
       "--claude" (stand-in-path $folder claude)
@@ -1138,7 +1148,7 @@ def run-digest [arguments: list<string>, options: record]: nothing -> record {
 }
 
 # What `orca bot item show` prints for an item of the bot's job chat, made at `made` and with
-# one bot comment for each of `texts`, a minute apart. `closed_at` closes it as done.
+# one bot comment for each of `texts`, a minute apart, and Orca's `links`. `closed_at` closes it as done.
 def item-show [number: int, item: record = {}]: nothing -> record {
   let made = $item.made? | default 2026-01-05T09:00:00+00:00
   let milliseconds = {|time| ($time | into int) // 1_000_000 }
@@ -1154,7 +1164,7 @@ def item-show [number: int, item: record = {}]: nothing -> record {
     item: {
       number: $number, owner: {botId: bot-1}, title: ($item.title? | default "Mend it")
       status: (if $closed_at != null { "done" } else { "in_progress" }), doneMeans: "", description: "", chat: {id: chat-job}
-      question: null, wait: null, links: [], createdAt: (do $milliseconds $made)
+      question: null, wait: null, links: ($item.links? | default []), createdAt: (do $milliseconds $made)
       closedAt: (if $closed_at != null { do $milliseconds $closed_at })
     }
     events: ([{id: e0, at: (do $milliseconds $made), kind: made, actor: $actor, data: {cause: null}}] ++ $comments)
@@ -1294,11 +1304,11 @@ def digest-cases []: nothing -> list<any> {
       let again = digest-lines $facts (last-digest ($MONDAY - 1hr))
       assert equal [$again.changes ($again.lines | length)] [[] 1]
     }}
-    {name: "digest-lines: a week with no review lists no tag, no lens line when no lens ran or dropped, and no rate says so", run: {||
+    {name: "digest-lines: a week with no review lists no tag, and no lens line when no lens ran or dropped", run: {||
       let bare = job-state 7 {dispatches: [{role: review, lenses: none, dropped: none, at: ($MONDAY - 1day)}]}
       let facts = digest-facts {now: $MONDAY, fable_point: null, jobs: [$bare], tags: [{repo: $REPO, at: ($MONDAY - 9day), matched: [], extra: []}]}
       assert equal ((digest-lines $facts (last-digest ($MONDAY - 3day))).lines | skip 1) [
-        "This week: 0 jobs closed, 0 merged, no merge ask, 0 fix rounds, 0 asks raised." "Fable flag: no rate."
+        "This week: 0 jobs closed, 0 merged, no merge ask, 0 fix rounds, 0 asks raised."
       ]
       assert equal ((digest-lines (digest-facts) (last-digest ($TUESDAY - 1day))).lines | length) 1
     }}
@@ -1474,11 +1484,12 @@ def digest-cases []: nothing -> list<any> {
     {name: "digest: the first digest of a week with no fable_point reads no rate, and with one shows no Fable line", run: {||
       let monday = [digest "--dry-run" "--now" (time-text $MONDAY)]
       let run = run-digest $monday {}
-      assert ("Fable flag: no rate." in $run.printed.0.lines) $run.stderr
+      assert ("Routing-fit: Fable flag: no rate." in $run.printed.0.lines) $run.stderr
       let rated = run-digest $monday {rates: {fable_point: 3.5}}
-      assert not ($rated.printed.0.lines | any {|line| $line starts-with "Fable flag" })
+      assert not ($rated.printed.0.lines | any {|line| $line =~ "Fable flag" })
       let check = run-digest [digest "--check" "--now" (time-text $MONDAY)] {}
       assert equal [$check.exit_code $check.printed.0.changes] [0 ["the first digest of the week"]]
+      assert not ($"($check.state)/routing-fit" | path exists)
     }}
     {name: "digest: the counts of the pins file and a repo's lens_extra reach the digest", run: {||
       let lens = {schema: {paths: ["schema/**"], doc: "docs/schema.md"}}
@@ -1514,6 +1525,449 @@ def digest-cases []: nothing -> list<any> {
   ]
 }
 
+# Prices of the routing-fit cases, in dollars per million tokens, made up for the tests.
+const FIT_PRICES = {
+  opus: {input: 5, cache_write_5m: 6, cache_write_1h: 10, cache_read: 0.5, output: 25}
+  sonnet: {input: 3, cache_write_5m: 4, cache_write_1h: 6, cache_read: 0.3, output: 15}
+  fable: {input: 10, cache_write_5m: 12, cache_write_1h: 20, cache_read: 1, output: 50}
+  haiku: {input: 1, cache_write_5m: 1, cache_write_1h: 2, cache_read: 0.1, output: 5}
+  haiku_long: {input: 2, cache_write_5m: 2, cache_write_1h: 4, cache_read: 0.2, output: 10}
+}
+const FIT_ALIASES = {opus: claude-opus-test, sonnet: claude-sonnet-test, fable: claude-fable-test, haiku: claude-haiku-test}
+const FIT_SNAPSHOT = {prices: $FIT_PRICES, rates: {fable_weight: 3}, aliases: $FIT_ALIASES}
+
+def session-id [index: int]: nothing -> string {
+  $"00000000-0000-4000-8000-($index | into string | fill --alignment right --character '0' --width 12)"
+}
+
+# A response as `read-transcripts` gives it, on Opus in session 1 unless `changes` says otherwise.
+def response [changes: record = {}]: nothing -> record {
+  {session: (session-id 1), kind: main, model: opus, effort: medium, id: null, request: null, timestamp: null, usage: {}} | merge $changes
+}
+
+# A `sum-tokens` sum of a session's main responses: a million output tokens on Sonnet unless
+# `changes` says otherwise.
+def token-sum [session: string, changes: record = {}]: nothing -> record {
+  {
+    session: $session, model: sonnet, effort: high, kind: main, long: false, responses: 1, input: 0, cache_write: 0
+    cache_write_5m: 0, cache_write_1h: 0, cache_read: 0, output: 1000000
+  } | merge $changes
+}
+
+# A `FACTORY dispatch` of the routing-fit cases: an implement start on the routine row, on
+# Sonnet at high effort, changed by `changes`.
+def fit-dispatch [dispatch: string, changes: record = {}]: nothing -> record {
+  {dispatch: $dispatch, role: implement, row: routine, model: sonnet, effort: high, fallback: none} | merge $changes
+}
+
+# A job closed `item` hours before `MONDAY`, with one implement start on the routine row and
+# its report on session `item`, changed by `changes`.
+def fit-job [item: int, changes: record = {}]: nothing -> record {
+  job-state $item {
+    closed: true, closed_at: ($MONDAY - ($item * 1hr)), closed_how: merged, classified_row: routine
+    escalations: [], verdicts: [], escalated: false, changes: 0, unconfirmed: []
+    dispatches: [(fit-dispatch $"ctx_($item)")]
+    reports: [{role: implement, dispatch: $"ctx_($item)", session: (session-id $item)}]
+  } | merge $changes
+}
+
+# What `routing-fit` takes on `MONDAY`, changed by `changes`.
+def fit-facts [changes: record = {}]: nothing -> record {
+  {
+    now: $MONDAY, week: "2026-W03", tokens: [], all_tokens: [], ends: {}, usage: (usage-record null $MONDAY), snapshot: $FIT_SNAPSHOT
+    fable_point: 2.0, roster: {implement: "Test Builder", review: "Test Critic"}, earlier: [], from: null, file: null
+  } | merge $changes
+}
+
+def fit-flags [jobs: list<any>, changes: record = {}]: nothing -> list<string> { (routing-fit $jobs (fit-facts $changes)).flags }
+
+# The cells of a row of the routing-fit table.
+def table-cells [fit: record, row: string]: nothing -> list<string> {
+  $fit.table | where {|line| $line starts-with $"| ($row) |" } | first | str trim --char '|' | split row " | " | str trim
+}
+
+# The `session-ends` entry of a session whose main file ran first on `first` and last on
+# `last`, each [model effort].
+def ends-of [first: list<string>, last: list<string>]: nothing -> record {
+  {first: {model: $first.0, effort: $first.1}, last: {model: $last.0, effort: $last.1}}
+}
+
+# A job closed before `MONDAY` whose plan and investigate starts report sessions 11 and 12.
+def looking-job []: nothing -> record {
+  fit-job 11 {
+    dispatches: [(fit-dispatch ctx_11 {role: plan, row: job}) (fit-dispatch inv_11 {role: investigate, row: any})]
+    reports: [{role: plan, dispatch: ctx_11, session: (session-id 11)} {role: investigate, dispatch: inv_11, session: (session-id 12)}]
+  }
+}
+
+def fit-cases []: nothing -> list<any> {
+  [
+    {name: "sum-tokens: a response held twice counts once, the copy with the most output, and the four sums add up", run: {||
+      let usage = {input_tokens: 10, cache_creation_input_tokens: 100, cache_read_input_tokens: 1000, output_tokens: 5}
+      let rows = [
+        (response {id: m1, request: r1, usage: $usage}) (response {kind: nested, id: m1, request: r1, usage: $usage})
+        (response {id: m2, request: r1, usage: {input_tokens: 1, output_tokens: 2}}) (response {id: m1, request: r2, usage: {input_tokens: 3}})
+        (response {usage: {output_tokens: 7}}) (response {usage: {output_tokens: 7}})
+        (response {request: r9, usage: {output_tokens: 1}}) (response {request: r9, usage: {output_tokens: 1}})
+        (response {id: m5, request: r5, usage: {output_tokens: 3}}) (response {id: m5, request: r5, usage: {output_tokens: 9}})
+        (response {id: m5, request: r5, usage: {output_tokens: 4}})
+      ]
+      assert equal (sum-tokens $rows) [{
+        session: (session-id 1), model: opus, effort: medium, kind: main, long: false, responses: 7, input: 14, cache_write: 100
+        cache_write_5m: 100, cache_write_1h: 0, cache_read: 1000, output: 31
+      }]
+      assert equal (sum-tokens []) []
+    }}
+    {name: "sum-tokens: the two cache writes stay apart, and nested responses are their own sum", run: {||
+      let rows = [
+        (response {id: m1, usage: {cache_creation_input_tokens: 100, cache_creation: {ephemeral_5m_input_tokens: 30, ephemeral_1h_input_tokens: 70}}})
+        (response {id: m2, usage: {cache_creation_input_tokens: 50}}) (response {id: m3, kind: nested, usage: {output_tokens: 4}})
+      ]
+      assert equal (sum-tokens $rows | select kind cache_write cache_write_5m cache_write_1h output) [
+        {kind: main, cache_write: 150, cache_write_5m: 80, cache_write_1h: 70, output: 0}
+        {kind: nested, cache_write: 0, cache_write_5m: 0, cache_write_1h: 0, output: 4}
+      ]
+    }}
+    {name: "sum-tokens: a Haiku prompt over 100,000 tokens is summed apart, and no other model's is", run: {||
+      let rows = [
+        (response {id: h1, model: claude-haiku-test, usage: {input_tokens: 60000, cache_read_input_tokens: 40001}})
+        (response {id: h2, model: claude-haiku-test, usage: {input_tokens: 100000}}) (response {id: o1, usage: {input_tokens: 200000}})
+      ]
+      assert equal (sum-tokens $rows | select model long input cache_read) [
+        {model: claude-haiku-test, long: true, input: 60000, cache_read: 40001}
+        {model: claude-haiku-test, long: false, input: 100000, cache_read: 0}
+        {model: opus, long: false, input: 200000, cache_read: 0}
+      ]
+    }}
+    {name: "session-ends: the first and last response of each main file, and never a compaction or a nested one", run: {||
+      let rows = [
+        (response {id: a, model: one, effort: low}) (response {id: null, request: q, model: compacted, effort: max})
+        (response {id: b, model: two, effort: high}) (response {id: c, kind: nested, model: three, effort: low})
+        (response {id: null, request: q2, model: compacted, effort: max}) (response {session: (session-id 2), id: d, model: four, effort: medium})
+      ]
+      assert equal (session-ends $rows) {
+        (session-id 1): (ends-of [one low] [two high]), (session-id 2): (ends-of [four medium] [four medium])
+      }
+      assert equal (session-ends []) {}
+    }}
+    {name: "job-starts: one start for each dispatch, with every session its reports name once", run: {||
+      let job = fit-job 1 {
+        dispatches: [(fit-dispatch ctx_1) (fit-dispatch rev_1 {role: review, row: deep, model: opus, effort: medium}) (fit-dispatch ctx_2 {model: null})]
+        reports: [
+          {role: implement, dispatch: ctx_1, session: none} {role: review, dispatch: rev_1, session: (session-id 4)}
+          {role: review, dispatch: rev_1, session: (session-id 5)} {role: review, dispatch: rev_1, session: (session-id 4)}
+        ]
+        unconfirmed: [{role: implement, dispatch: ctx_1, session: (session-id 6)}]
+      }
+      assert equal (job-starts $job) [
+        {row: implement.routine, role: implement, model: sonnet, effort: high, sessions: [(session-id 6)]}
+        {row: review.deep, role: review, model: opus, effort: medium, sessions: [(session-id 4) (session-id 5)]}
+        {row: implement.routine, role: implement, model: null, effort: high, sessions: []}
+      ]
+    }}
+    {name: "sum-dollars: list price by family, Haiku's long row, Fable weighted only when asked, and no price", run: {||
+      let million = {input: 1000000, cache_write_5m: 1000000, cache_write_1h: 1000000, cache_read: 1000000, output: 1000000, long: false}
+      let dollars = {|changes| sum-dollars ($million | merge $changes) $FIT_SNAPSHOT | math round --precision 6 }
+      assert equal [(do $dollars {model: claude-opus-test}) (do $dollars {model: fable}) (do $dollars {model: haiku, long: true})] [46.5 93.0 18.2]
+      assert equal (sum-dollars ($million | merge {model: fable}) $FIT_SNAPSHOT --weighted | math round --precision 6) 279.0
+      assert equal (sum-dollars ($million | merge {model: opus}) $FIT_SNAPSHOT --weighted | math round --precision 6) 46.5
+      assert equal (sum-dollars ($million | merge {model: mystery}) $FIT_SNAPSHOT) null
+    }}
+    {name: "routing-fit: a row under ten jobs is flagged on two weak jobs in five, and from ten on 30%", run: {||
+      let weak = {|count, items| 1..$count | each {|item| fit-job $item {changes: (if $item in $items { 2 } else { 0 })} } }
+      assert equal (fit-flags (do $weak 4 [2])) []
+      let flagged = 1..4 | each {|item| fit-job $item {escalated: ($item == 1), changes: (if $item == 3 { 2 } else { 0 })} }
+      assert equal (fit-flags $flagged) ["implement.routine:escalations"]
+      assert equal (fit-flags (do $weak 10 [4 5])) []
+      assert equal (fit-flags (do $weak 10 [1 5 9])) ["implement.routine:escalations"]
+      assert equal (fit-flags (do $weak 6 [1 6])) []
+      assert equal (fit-flags (do $weak 6 [2 6])) ["implement.routine:escalations"]
+      let fit = routing-fit $flagged (fit-facts {file: "C:/state/routing-fit/2026-W03.md"})
+      assert equal ($fit.lines | first 2) [
+        "Routing-fit 2026-W03: 1 flags; the table is C:/state/routing-fit/2026-W03.md."
+        "Routing-fit: implement.routine (Test Builder): jobs escalated or had a second changes verdict; propose one row up, or merging with the row above."
+      ]
+      assert equal (table-cells $fit implement.routine | get 2 3 6) ["4" "4" "1"]
+    }}
+    {name: "routing-fit: two effort or two model failures in ten jobs flag the row, one or two further apart do not", run: {||
+      let failed = {|items, fail|
+        1..11 | each {|item|
+          let fails = if $item in $items { [{k: 2, fail: $fail}] } else { [] }
+          if $item mod 2 == 0 { fit-job $item {followups: ($fails | each {|entry| $entry | merge {kind: fix, to: implement, at: $MONDAY} })} } else { fit-job $item {escalations: $fails} }
+        }
+      }
+      assert equal (fit-flags (do $failed [3 4] effort)) ["implement.routine:effort"]
+      assert equal (fit-flags (do $failed [1 11] effort)) []
+      assert equal (fit-flags (do $failed [2 9] model)) ["implement.routine:model"]
+      assert equal (fit-flags (do $failed [5] model)) []
+      assert equal (fit-flags (do $failed [3 5] none)) []
+      let fit = routing-fit (do $failed [3 4] effort) (fit-facts)
+      assert equal (table-cells $fit implement.routine | get 5 16) ["1" "2/0/0"]
+      assert equal (table-cells (routing-fit (do $failed [2 9] model) (fit-facts)) implement.routine | last) "0/2/0"
+      assert equal (table-cells (routing-fit (do $failed [2] stop) (fit-facts)) implement.routine | last) "0/0/1"
+    }}
+    {name: "routing-fit: two refuted reviews in ten flag the review row; the lead's flag counts escalations and upward reclassifies", run: {||
+      let reviewed = {|item, is_refuted|
+        fit-job $item {
+          dispatches: [(fit-dispatch $"ctx_($item)") (fit-dispatch $"rev_($item)" {role: review, row: deep, model: opus, effort: medium})]
+          reports: [{role: implement, dispatch: $"ctx_($item)", session: (session-id $item)} {role: review, dispatch: $"rev_($item)", session: none, must: 1}]
+          asks: (if $is_refuted { [(ask-of e9 ($MONDAY - 2day) {answer: {text: "Land anyway"}})] } else { [(ask-of e9 ($MONDAY - 2day) {answer: {text: Yes}})] })
+          verdicts: [{verdict: (if $is_refuted { "changes" } else { "pass" }), dispatch: $"rev_($item)"}]
+        }
+      }
+      let refuted = [(do $reviewed 1 true) (do $reviewed 2 true) (do $reviewed 3 false)]
+      assert equal (fit-flags $refuted) ["review.deep:refuted"]
+      assert equal (table-cells (routing-fit $refuted (fit-facts)) review.deep | get 1 7) ["Test Critic" "1/2"]
+      assert equal (fit-flags [(do $reviewed 1 true) (do $reviewed 2 false)]) []
+      let leads = [(fit-job 1 {escalated: true}) (fit-job 2 {classified_row: complex}) (fit-job 3)]
+      let fit = routing-fit $leads (fit-facts)
+      assert equal $fit.flags ["lead:reclassified"]
+      assert equal ($fit.lines | get 1) "Routing-fit: lead: two in ten jobs escalated or reclassified upward; propose fixing the classify text, then the lead's model."
+      assert equal (fit-flags [(fit-job 1 {escalated: true}) (fit-job 2 {classified_row: trivial})]) []
+      let first_row = fit-job 2 {classified_row: complex, dispatches: [(fit-dispatch ctx_2 {row: complex}) (fit-dispatch ctx_3)]}
+      assert equal (fit-flags [(fit-job 1 {escalated: true}) $first_row]) []
+    }}
+    {name: "routing-fit: a start with no session shows as unknown; starts count dispatches, and the shares read the row's sessions", run: {||
+      let two_reports = fit-job 1 {reports: [{role: implement, dispatch: ctx_1, session: (session-id 1)} {role: implement, dispatch: ctx_1, session: (session-id 7)}]}
+      let jobs = [$two_reports (fit-job 2 {reports: []}) (fit-job 3 {reports: [{role: implement, dispatch: ctx_3, session: none}]})]
+      let tokens = [
+        (token-sum (session-id 1) {model: opus}) (token-sum (session-id 7) {kind: nested}) (token-sum (session-id 9) {model: fable})
+      ]
+      let fit = routing-fit $jobs (fit-facts {tokens: $tokens})
+      assert equal (table-cells $fit implement.routine) [
+        implement.routine "Test Builder" "3" "3" "0" "0" "0" "-" "0 (+2 unknown)" "0 (+2 unknown)" "0 (+2 unknown)"
+        "2000000 (+2 unknown)" "$40.00" "50%" "50%" "0" "0/0/0"
+      ]
+      assert equal $fit.flags []
+      let unpriced = routing-fit $jobs (fit-facts {tokens: ($tokens | append (token-sum (session-id 1) {model: mystery}))})
+      assert equal (table-cells $unpriced implement.routine | get 12) "no price"
+    }}
+    {name: "routing-fit: a start ran off its row when its first main response, or a review's last, is on another model or effort", run: {||
+      let review = fit-dispatch rev_1 {role: review, row: deep, model: opus, effort: medium}
+      let jobs = [(fit-job 1 {
+        dispatches: [(fit-dispatch ctx_1) $review]
+        reports: [
+          {role: implement, dispatch: ctx_1, session: (session-id 1)} {role: review, dispatch: rev_1, session: (session-id 2)}
+          {role: review, dispatch: rev_1, session: (session-id 3)}
+        ]
+      })]
+      let off = {|ends| (routing-fit $jobs (fit-facts {ends: $ends})).flags }
+      let on_row = ends-of [claude-sonnet-test high] [claude-opus-test low]
+      let review_on = ends-of [claude-opus-test medium] [opus medium]
+      assert equal (do $off {(session-id 1): $on_row, (session-id 2): $review_on, (session-id 3): $review_on}) []
+      assert equal (do $off {(session-id 1): (ends-of [claude-opus-test high] [claude-sonnet-test high])}) ["implement.routine:off-row"]
+      assert equal (do $off {(session-id 1): (ends-of [claude-sonnet-test low] [claude-sonnet-test high])}) ["implement.routine:off-row"]
+      assert equal (do $off {(session-id 3): (ends-of [claude-opus-test medium] [claude-sonnet-test medium])}) ["review.deep:off-row"]
+      assert equal (do $off {(session-id 3): (ends-of [claude-opus-test medium] [claude-opus-test high])}) ["review.deep:off-row"]
+      let both = {(session-id 2): (ends-of [claude-haiku-test medium] [opus medium]), (session-id 3): (ends-of [claude-haiku-test medium] [opus medium])}
+      let fit = routing-fit $jobs (fit-facts {ends: $both})
+      assert equal [$fit.flags (table-cells $fit review.deep | get 3 15)] [["review.deep:off-row"] ["1" "1"]]
+      assert equal ($fit.lines | get 1) "Routing-fit: review.deep (Test Critic): a worker ran off its row; a plumbing fault, not a routing one."
+      let unknown = $jobs | update 0.dispatches [(fit-dispatch ctx_1 {model: null}) ($review | update effort null)]
+      let all_off = {(session-id 1): (ends-of [x y] [x y]), (session-id 2): (ends-of [x y] [x y])}
+      assert equal (routing-fit $unknown (fit-facts {ends: $all_off})).flags []
+    }}
+    {name: "routing-fit: the Fable gate flags a row when it fired on three starts, more than one in four", run: {||
+      let gated = {|fallbacks|
+        $fallbacks | enumerate | each {|entry|
+          let model = if $entry.item == "gate" { "opus" } else { "fable" }
+          let dispatch = fit-dispatch $"ctx_($entry.index + 1)" {row: complex, model: $model, fallback: $entry.item}
+          fit-job ($entry.index + 1) {dispatches: [$dispatch], reports: [], classified_row: complex}
+        }
+      }
+      assert equal (fit-flags (do $gated [gate gate gate none none none none none])) ["implement.complex:gate"]
+      assert equal (fit-flags (do $gated [gate gate gate none none none none none none none none none])) []
+      assert equal (fit-flags (do $gated [gate gate none])) []
+      assert equal (fit-flags (do $gated [gate gate limit limit])) []
+    }}
+    {name: "routing-fit: Fable dollars over 25 points' worth flag the allowance; with no fable_point no flag, and no rate says so", run: {||
+      let jobs = [(fit-job 1 {dispatches: [(fit-dispatch ctx_1 {row: complex, model: fable})], classified_row: complex})]
+      let tokens = [(token-sum (session-id 1) {model: fable}) (token-sum (session-id 8) {model: fable})]
+      assert equal (fit-flags $jobs {tokens: $tokens, fable_point: 1.9}) ["fable:allowance"]
+      assert equal (fit-flags $jobs {tokens: $tokens, fable_point: 2.0}) []
+      let unrated = routing-fit $jobs (fit-facts {tokens: $tokens, fable_point: null})
+      assert equal [$unrated.flags $unrated.lines $unrated.footer] [
+        [] ["Routing-fit 2026-W03: 0 flags." "Routing-fit: Fable flag: no rate."] {fable_rate: null, other_rate: null}
+      ]
+      assert ("Fable flag: no rate." in $unrated.table)
+      assert ($unrated.table | any {|line| $line =~ 'fableWeekly point: no rate; .*: no rate\.$' })
+      let rated = routing-fit $jobs (fit-facts {tokens: $tokens, fable_point: 1.9})
+      assert ("Fable flag: 50.00 dollars at list price, over a quarter of the weekly Fable allowance." in $rated.table) ($rated.table | str join "\n")
+      assert equal ($rated.lines | last) "Routing-fit: fable: the factory's Fable dollars passed a quarter of the weekly Fable allowance."
+      assert ("Fable flag: 50.00 dollars at list price, not over a quarter of the weekly Fable allowance." in (routing-fit $jobs (fit-facts {tokens: $tokens})).table)
+      let unpriced = routing-fit $jobs (fit-facts {tokens: $tokens, fable_point: 0.1, snapshot: ($FIT_SNAPSHOT | reject prices.fable)})
+      assert equal [$unpriced.flags ("Fable flag: no price." in $unpriced.table)] [[] true]
+    }}
+    {name: "routing-fit: the footer prices every session's responses per point used, and shows the last four", run: {||
+      let usage = usage-record (usage-file {weekly: [[($MONDAY - 6day) 10 null] [($MONDAY - 1day) 30 null]], fable: [[($MONDAY - 6day) 2 null] [($MONDAY - 1day) 6 null]]}) $MONDAY
+      let all_tokens = [(token-sum (session-id 5) {model: fable}) (token-sum (session-id 6) {model: opus})]
+      let earlier = [
+        {week: "2025-W52", footer: {fable_rate: 1, other_rate: 1}} {week: "2026-W01", footer: {fable_rate: 9, other_rate: 1}}
+        {week: "2026-W02", footer: {fable_rate: 12.5, other_rate: null}}
+      ]
+      let fit = routing-fit [] (fit-facts {usage: $usage, all_tokens: $all_tokens, earlier: ($earlier | prepend {week: "2025-W51", footer: {}})})
+      assert equal [$fit.footer.fable_rate ($fit.footer.other_rate | math round --precision 6)] [12.5 1.388889]
+      assert ("The last four footers (Fable, other): 2025-W52 1/1, 2026-W01 9/1, 2026-W02 12.5/-, 2026-W03 12.5/1.389." in $fit.table) ($fit.table | str join "\n")
+      assert equal [$fit.flags $fit.lines] [[] ["Routing-fit 2026-W03: 0 flags."]]
+      let unread = routing-fit [] (fit-facts {all_tokens: $all_tokens})
+      assert equal $unread.footer {fable_rate: null, other_rate: null}
+      assert ($unread.table | any {|line| $line =~ 'fableWeekly point: no reading; .*: no reading\.$' })
+      let first_reading = routing-fit [] (fit-facts {usage: $usage, all_tokens: $all_tokens, fable_point: null})
+      let footer = $first_reading.table | where {|line| $line starts-with "Footer" } | first
+      assert equal $footer "Footer, account-wide, at list price: Fable dollars per fableWeekly point: no rate (4 points used, $50.00); other models' dollars per point of weekly minus half of fableWeekly: no rate (18 points used, $25.00)."
+      assert equal $first_reading.footer {fable_rate: null, other_rate: null}
+      let unpriced = routing-fit [] (fit-facts {usage: $usage, all_tokens: ($all_tokens | append (token-sum (session-id 7) {model: mystery}))})
+      assert equal $unpriced.footer {fable_rate: 12.5, other_rate: null}
+      assert ($unpriced.table | any {|line| $line =~ 'fableWeekly: no price\.$' })
+    }}
+    {name: "routing-fit: ten strong jobs on a costly row propose a paired trial; a review row never is too strong", run: {||
+      let review = fit-dispatch rev {role: review, row: light, model: opus, effort: medium}
+      let strong = 1..10 | each {|item|
+        fit-job $item {
+          verdicts: (if $item == 4 { [] } else { [{verdict: pass, dispatch: $"rev_($item)"}] })
+          dispatches: [(fit-dispatch $"ctx_($item)") ($review | update dispatch $"rev_($item)")]
+        }
+      }
+      let fit = routing-fit $strong (fit-facts)
+      assert equal $fit.flags ["implement.routine:strong"]
+      assert ($fit.lines.1 =~ "propose a paired trial one notch down")
+      assert equal (fit-flags ($strong | update 0 {|job| $job | update escalated true })) []
+      assert equal (fit-flags ($strong | update 0 {|job| $job | update verdicts [] })) []
+      assert equal (fit-flags ($strong | where {|job| $job.item != 4 })) []
+      let pricier = $strong | append (looking-job)
+      let dear = [(token-sum (session-id 2) {output: 1}) (token-sum (session-id 11) {model: opus}) (token-sum (session-id 12) {model: opus})]
+      assert equal (fit-flags $pricier {tokens: $dear}) []
+      assert equal (fit-flags $pricier {tokens: ($dear | first 2)}) ["implement.routine:strong"]
+      assert equal (fit-flags $strong {tokens: [(token-sum (session-id 2) {model: mystery})]}) []
+    }}
+    {name: "routing-fit: four-week flags read jobs outside the week, but none before `from`, over 28 days old or after now", run: {||
+      let earlier = [(fit-job 1 {closed_at: ($MONDAY - 20day), escalated: true}) (fit-job 2 {closed_at: ($MONDAY - 27day), escalated: true})]
+      let month = routing-fit $earlier (fit-facts)
+      assert equal $month.flags ["implement.routine:escalations" "lead:reclassified"]
+      assert ($month.table | all {|line| not ($line starts-with "| implement.") })
+      assert equal (fit-flags ($earlier | update 1 {|job| $job | update closed_at ($MONDAY - 29day) })) []
+      assert equal (fit-flags $earlier {from: ($MONDAY - 21day)}) []
+      assert equal (fit-flags $earlier {from: ($MONDAY - 27day)}) ["implement.routine:escalations" "lead:reclassified"]
+      assert equal (fit-flags ($earlier | update 1 {|job| $job | update closed_at ($MONDAY - 29day) }) {from: ($MONDAY - 60day)}) []
+      let later = routing-fit [(fit-job 1 {closed_at: ($MONDAY + 1hr)}) (fit-job 2 {closed: false}) (fit-job 3 {closed_at: null})] (fit-facts)
+      assert ($later.table.2 =~ "; 0 jobs closed") $later.table.2
+    }}
+    {name: "routing-fit: the start line prices each start at about 50k input tokens, and says the rows hold it", run: {||
+      let fit = routing-fit [(fit-job 1) (fit-job 2 {dispatches: [(fit-dispatch ctx_2 {row: complex, model: fable})]})] (fit-facts)
+      assert ("Starting: 2 starts × about 50k input tokens, 1.65 dollars at the proxy's prices, already inside the rows' cost proxy." in $fit.table) ($fit.table | str join "\n")
+      let unpriced = routing-fit [(fit-job 1 {dispatches: [(fit-dispatch ctx_1 {model: mystery})]})] (fit-facts)
+      assert ("Starting: 1 starts × about 50k input tokens, no price, already inside the rows' cost proxy." in $unpriced.table) ($unpriced.table | str join "\n")
+    }}
+    {name: "digest-lines: the routing-fit's lines follow the week's flow, and a merge ask reads in minutes under an hour", run: {||
+      let asked = {|wait|
+        job-state 7 {
+          closed: true, closed_at: ($MONDAY - 1day), closed_how: merged, created_at: ($MONDAY - 2day)
+          asks: [(ask-of e9 ($MONDAY - 2day + $wait) {answer: {text: Yes}})]
+        }
+      }
+      let facts = digest-facts {now: $MONDAY, jobs: [(do $asked 6min)], fit: {lines: ["Routing-fit 2026-W03: 0 flags." "Routing-fit: Fable flag: no rate."]}}
+      assert equal ((digest-lines $facts (last-digest ($MONDAY - 3day))).lines | skip 1) [
+        "In flight: none." "This week: 1 jobs closed, 1 merged, median 6 minutes to the merge ask, 0 fix rounds, 1 asks raised."
+        "Routing-fit 2026-W03: 0 flags." "Routing-fit: Fable flag: no rate."
+      ]
+      let flow = {|wait| (digest-lines (digest-facts {now: $MONDAY, jobs: [(do $asked $wait)]}) (last-digest ($MONDAY - 3day))).lines.2 }
+      assert ((do $flow 59min) =~ "median 59 minutes") (do $flow 59min)
+      assert ((do $flow (59min + 40sec)) =~ "median 1.0 hours") (do $flow (59min + 40sec))
+    }}
+    {name: "detector-health: the digest is a line once two weekdays pass with no run", run: {||
+      let facts = {|ran, now|
+        let detector = if $ran == null { {} } else { {last_run: (time-text $ran)} }
+        {detector: $detector, automation: {created_at: 2026-01-05T09:00:00+00:00, last_run_at: null}, now: $now}
+      }
+      let friday = 2026-01-16T09:00:00+00:00
+      assert equal (detector-health digest (do $facts $friday 2026-01-20T08:00:00+00:00)) []
+      assert equal (detector-health digest (do $facts $friday 2026-01-21T08:00:00+00:00)) ["upkeep digest has not run since 2026-01-16"]
+      assert equal (detector-health digest (do $facts null 2026-01-07T09:00:00+00:00)) []
+      assert equal (detector-health digest (do $facts null 2026-01-08T09:00:00+00:00)) ["upkeep digest has never run"]
+      assert equal (detector-health digest {detector: {}, automation: {created_at: null, last_run_at: null}, now: $friday}) []
+      assert equal (weekdays-between 2026-01-12T23:00:00-05:00 2026-01-14T01:00:00+00:00) 1
+      assert equal (weekdays-between 2026-01-12T23:00:00-05:00 2026-01-13T08:00:00+00:00) 0
+    }}
+    {name: "digest: the first digest of a week reads the factory's sessions and every session of the week, and saves the week's files", run: {||
+      let session = session-id 1
+      let texts = [
+        "FACTORY job repo=octo-dev/widgets issue=none login=octo-dev previous=none kind=change"
+        "FACTORY dispatch k=1 role=implement row=routine model=sonnet effort=high dispatch=ctx_1 task=task_1 worktree=id:tree-1 created=yes state=ready lenses=none dropped=none need_ran=no fallback=none stopped=none retry_of=none"
+        $"FACTORY report k=1 role=implement f=0 outcome=done class=ok risk=none assumptions=1 lenses=none session=($session) path=C:/work/report.md dispatch=ctx_1"
+        "FACTORY closed how=merged"
+      ]
+      let link = {kind: dispatch, ref: ctx_1, latest: null, state: null, active: null, report: null}
+      let old_texts = [($texts | first) "FACTORY closed how=merged"]
+      let answers = digest-answers {} {"7": {closed_at: ($MONDAY - 1day), texts: $texts, links: [$link]}, "9": {closed_at: ($MONDAY - 20day), texts: $old_texts}}
+      let line = {|id, fields|
+        {
+          type: assistant, timestamp: (time-text $fields.at), requestId: $"req-($id)", effort: ($fields.effort? | default high)
+          message: {id: $"msg-($id)", model: $fields.model, usage: {input_tokens: 0, output_tokens: $fields.output}}
+        }
+      }
+      let transcripts = {
+        $session: [(do $line 1 {model: claude-sonnet-test, output: 1000000, at: ($MONDAY - 1day)})]
+        (session-id 2): [
+          (do $line 2 {model: claude-opus-test, output: 2000000, at: ($MONDAY - 2day)}) (do $line 3 {model: claude-opus-test, output: 5000000, at: ($MONDAY - 9day)})
+        ]
+      }
+      let usage = usage-file {weekly: [[($MONDAY - 6day) 10 null] [($MONDAY - 1day) 30 null]], fable: []}
+      let options = {
+        answers: $answers, transcripts: $transcripts, usage: $usage, rates: {fable_point: 2.0}
+        snapshot: {prices: $FIT_PRICES, rates: {fable_weight: 3}, aliases: $FIT_ALIASES}
+        state_files: {
+          "routing-fit/2026-W02.json": {flags: [], footer: {fable_rate: 1.5, other_rate: 0.25}}
+          "routing-fit/2026-W03.json": {flags: [], footer: {fable_rate: 7, other_rate: 7}}
+          "upkeep/digest.json": {}
+        }
+      }
+      let monday = ["--now" (time-text $MONDAY)]
+      let shown = run-digest [digest "--dry-run" ...$monday] $options
+      assert ("Routing-fit 2026-W03: 0 flags." in $shown.printed.0.lines) $shown.stderr
+      assert str contains $shown.stderr "# Routing-fit 2026-W03"
+      assert ("orca bot item show 9 --json" in $shown.calls) ($shown.calls | str join "\n")
+      assert equal ($shown.printed.0.lines | where {|line| $line starts-with "Merged" }) ["Merged: item 7."]
+      assert equal (open --raw $"($shown.state)/routing-fit/2026-W03.json" | from json | get footer.other_rate) 7
+      let run = run-digest [digest ...$monday] $options
+      assert equal $run.exit_code 0 $run.stderr
+      assert equal (open --raw $"($run.state)/routing-fit/2026-W03.json" | from json) {flags: [], footer: {fable_rate: null, other_rate: 3.25}}
+      let table = open --raw $"($run.state)/routing-fit/2026-W03.md" | lines
+      assert ($table | any {|row| $row starts-with "| implement.routine |" and $row =~ '\| 1000000 \| \$15\.00 \| 0% \| 0% \| 0 \|' }) ($table | str join "\n")
+      assert ("The last four footers (Fable, other): 2026-W02 1.5/0.25, 2026-W03 -/3.25." in $table)
+      let body = $run.bodies | where {|file| $file.name == "digest.md" } | get 0.text
+      assert str contains $body $"Routing-fit 2026-W03: 0 flags; the table is ($run.state)/routing-fit/2026-W03.md."
+      let off_row = $options | update transcripts {|all| $all.transcripts | update $session [(do $line 1 {model: claude-sonnet-test, output: 1, at: ($MONDAY - 1day), effort: low})] }
+      let shown_off = run-digest [digest "--dry-run" ...$monday] $off_row
+      assert ("Routing-fit: implement.routine (The Altered Beast): a worker ran off its row; a plumbing fault, not a routing one." in $shown_off.printed.0.lines) ($shown_off.printed.0.lines | str join "\n")
+      let later = run-digest [digest "--dry-run" ...$monday] ($options | insert state_text {"routing-fit/from": $"(time-text ($MONDAY - 12hr))\n"})
+      assert str contains $later.stderr "; 0 jobs closed."
+      let after_monday = $options | update state_files {|all| $all.state_files | update "upkeep/digest.json" {digest_at: $LAST_DIGEST} }
+      let tuesday = run-digest [digest] $after_monday
+      assert equal [$tuesday.exit_code (glob $"($tuesday.state)/routing-fit/*" | length)] [0 2] $tuesday.stderr
+      let shown_tuesday = run-digest [digest "--dry-run"] $after_monday
+      assert not ($shown_tuesday.printed.0.lines | any {|line| $line starts-with "Routing-fit" }) $shown_tuesday.stderr
+    }}
+    {name: "digest: a routing-fit that cannot be read or saved is a failure beside a digest that still posts", run: {||
+      let monday = [digest "--now" (time-text $MONDAY)]
+      let unsaved = run-digest $monday {state_files: {"routing-fit": {}}}
+      assert equal [$unsaved.exit_code $unsaved.printed.0.posted] [0 true] $unsaved.stderr
+      let recorded = open --raw $"($unsaved.state)/upkeep/digest.json" | from json
+      assert ($recorded.last_error starts-with "digest: routing-fit: ") $recorded.last_error
+      let texts = [
+        "FACTORY job repo=octo-dev/widgets issue=none login=octo-dev previous=none kind=change"
+        "FACTORY dispatch k=1 role=implement row=routine model=opus effort=high dispatch=ctx_1 task=task_1 worktree=id:tree-1 created=yes state=ready lenses=none dropped=none need_ran=no fallback=none stopped=none retry_of=none"
+      ]
+      let answers = digest-answers {} {"7": {closed_at: ($MONDAY - 1day), texts: $texts}}
+      let unread = run-digest [digest "--dry-run" ...($monday | skip 1)] {snapshot: {prices: {opus: "free"}}, answers: $answers}
+      assert equal $unread.exit_code 0 $unread.stderr
+      assert not ($unread.printed.0.lines | any {|line| $line starts-with "Routing-fit" })
+      assert str contains $unread.stderr "digest: routing-fit: "
+      let undated = run-digest [digest "--dry-run" ...($monday | skip 1)] {state_text: {"routing-fit/from": "soon"}}
+      assert str contains $undated.stderr "digest: routing-fit: "
+    }}
+  ]
+}
+
 def main [] {
   let folder = mktemp --tmpdir --directory | path expand
   let policy_file = $folder | path join policy.toml
@@ -1522,7 +1976,7 @@ def main [] {
   $env.CASE_FOLDERS = $folder
   $env.REAL_GIT_EXEC_PATH = ^git --exec-path | str trim
 
-  let cases = [(helper-cases) (routing-cases) (detect-cases) (weekly-cases) (digest-cases)] | flatten
+  let cases = [(helper-cases) (routing-cases) (detect-cases) (weekly-cases) (digest-cases) (fit-cases)] | flatten
   let failures = $cases | par-each --keep-order {|case|
     try { do $case.run; null } catch {|problem| {name: $case.name, problem: ($problem.rendered? | default $problem.msg)} }
   } | compact

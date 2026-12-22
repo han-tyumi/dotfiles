@@ -84,6 +84,7 @@ def detect-context [flags: record]: nothing -> record {
     mise: $flags.mise
     claude: $flags.claude
     usage: $flags.usage
+    projects: ($flags.projects? | default "~/.claude/projects" | path expand | slashed)
     routing: $OWN_ROUTING
     identity: ($flags.identity | default "~/.local/bin/agent-identity" | path expand | slashed)
     state: ($flags.state | default "~/.local/state/orca-factory" | path expand | slashed)
@@ -575,19 +576,76 @@ def state-records [context: record, folder: string]: nothing -> record {
   {records: $records, failures: $failures}
 }
 
+# The routing-fit of the first digest of a week, as {fit, error}: `routing-fit`'s result, read
+# from the jobs closed in the 28 days before `facts.now` and on or after the time in
+# `<state>/routing-fit/from` when that file exists, and from one read of the transcripts of
+# the week's jobs' sessions and of every session whose file changed in the 7 days.
+def read-fit [context: record, facts: record]: nothing -> record {
+  try {
+    let now = $facts.now
+    let window_start = $now - 7day
+    let root = $context.projects
+    let folder = $"($context.state)/routing-fit"
+    let from = if ($"($folder)/from" | path exists) { open --raw $"($folder)/from" | str trim | into datetime }
+    let week_jobs = $facts.jobs | where {|job|
+      $job.closed and $job.closed_at != null and $job.closed_at >= $window_start and $job.closed_at <= $now
+    }
+    let job_sessions = $week_jobs | each {|job| job-starts $job | get -o sessions } | flatten | flatten | uniq
+    let changed = try { ls ($"($root)/*/*.jsonl" | into glob) | where {|file| $file.modified >= $window_start } } catch { [] }
+    let all_sessions = $changed | each {|file| $file.name | path parse | get stem }
+    let rows = read-transcripts $root ($job_sessions ++ $all_sessions | uniq)
+    let job_rows = $rows | where {|row| $row.session in $job_sessions }
+    let in_window = $rows | where {|row|
+      let at = try { $row.timestamp | into datetime } catch { null }
+      $at != null and $at >= $window_start and $at <= $now
+    }
+    let week = $now | format date "%G-W%V"
+    let earlier = glob $"($folder)/*.json" | sort | each {|file|
+      let read = try { open --raw $file | from json } catch { null }
+      let name = $file | path parse | get stem
+      if ($read | describe) =~ '^record' and $name != $week { {week: $name, footer: ($read.footer? | default {})} }
+    } | compact
+    let fit = routing-fit $facts.jobs {
+      now: $now, week: $week, tokens: (sum-tokens $job_rows), all_tokens: (sum-tokens $in_window), ends: (session-ends $job_rows)
+      usage: (read-usage $context.usage $now), snapshot: (read-snapshot $context.routing)
+      fable_point: $context.policy.rates?.fable_point?, roster: ($context.policy.roster? | default {}), earlier: $earlier
+      from: $from, file: (if $context.dry_run { null } else { $"($folder)/($week).md" })
+    }
+    {fit: ($fit | insert week $week), error: null}
+  } catch {|problem| {fit: null, error: ($problem.msg | one-line)} }
+}
+
+# Saves a week's routing-fit as `<state>/routing-fit/<yyyy>-W<ww>.md`, the table, and `.json`,
+# {flags, footer}, which the `routing` detector and the later footers read.
+def save-fit [context: record, fit: record] {
+  if $context.dry_run { return }
+  let folder = $"($context.state)/routing-fit"
+  mkdir $folder
+  $fit.table | append "" | str join "\n" | save --force --raw $"($folder)/($fit.week).md"
+  {flags: $fit.flags, footer: $fit.footer} | to json | save --force --raw $"($folder)/($fit.week).json"
+}
+
 # What the digest reads, as {facts, failures}: the facts `digest-lines` takes, and what could
 # not be read but leaves the digest whole. The bot's jobs are read whole or the digest fails.
+# With `with_fit`, the first digest of a week also reads the routing-fit and saves its files.
 def digest-facts [context: record, facts: record]: nothing -> record {
   let now = $facts.now
   let since = try { $facts.last.digest_at | into datetime } catch { null }
+  let is_fit_week = $facts.with_fit and (is-week-first $since $now)
   let window_start = $now - 7day
   let closed_since = if $since == null or ((is-week-first $since $now) and $window_start < $since) { $window_start } else { $since }
-  let jobs = list-job-items $context.orca $context.policy.factory.bot --closed-since $closed_since
+  let read_since = if $is_fit_week and ($now - 28day) < $closed_since { $now - 28day } else { $closed_since }
+  let read_jobs = list-job-items $context.orca $context.policy.factory.bot --closed-since $read_since
+  let jobs = $read_jobs | where {|job| not $job.closed or $job.closed_at == null or $job.closed_at >= $closed_since }
   let health = state-records $context health
 
   # Nothing writes `<state>/tags/` until the lenses are built; the reader waits for them.
   let tags = state-records $context tags
-  mut failures = $health.failures ++ $tags.failures
+  let fit = if $is_fit_week { read-fit $context {now: $now, jobs: $read_jobs} } else { {fit: null, error: null} }
+  let fit_error = if $fit.fit == null { $fit.error } else {
+    try { save-fit $context $fit.fit; null } catch {|problem| $problem.msg | one-line }
+  }
+  mut failures = $health.failures ++ $tags.failures ++ (if $fit_error != null { [$"digest: routing-fit: ($fit_error)"] } else { [] })
   mut findings = []
   mut counts: any = null
   for kind in $DETECTORS {
@@ -616,7 +674,7 @@ def digest-facts [context: record, facts: record]: nothing -> record {
       now: $now, jobs: $jobs, health: ($health.records | get read), findings: $findings, heads: $heads, counts: $counts
       usage: (usage-facts $context $now), tags: $reviews
       path_tags: ($context.policy.path_tags? | default {} | columns), lens_extra: $lens_extra
-      fable_point: $context.policy.rates?.fable_point?
+      fable_point: $context.policy.rates?.fable_point?, fit: $fit.fit
     }
     failures: $failures
   }
@@ -670,16 +728,19 @@ def save-digest [context: record, run: record] {
 # the first run of an ISO week, and else 1. Only a posted digest moves `digest_at`, to the time
 # after its reads, and keeps what it showed of the weekly hold and red CI. A digest that was not
 # posted is a failure, and so is a file it could not read, which leaves the rest of the digest
-# whole. It prints how many lines it posted; a dry run prints the lines.
+# whole. It prints how many lines it posted; a dry run prints the lines. The first digest of an
+# ISO week adds the routing-fit's lines and, outside a dry run, saves its table and flags under
+# `<state>/routing-fit/`, even when the post then fails; a dry run prints the table on stderr.
 def "main digest" [
   --check
   --now: string  # The time the digest is written at, by default now; for a test or a trial. A time later than the clock needs --dry-run.
   --usage: path
+  --projects: path  # Claude Code's transcripts, by default ~/.claude/projects; the routing-fit reads them.
   --orca: path = "orca", --gh: path = "gh", --state: path, --policy: path, --dry-run
 ] {
   let flags = {
     orca: $orca, gh: $gh, git: null, mise: null, claude: null, usage: $usage, identity: null, state: $state
-    policy: $policy, kind: digest, dry_run: $dry_run
+    policy: $policy, kind: digest, dry_run: $dry_run, projects: $projects
   }
   let at = if $now == null { date now } else {
     try { $now | into datetime } catch { misuse $"--now ($now) is not a time." }
@@ -701,13 +762,14 @@ def "main digest" [
     do $shown (if $check { {due: false, reason: held} } else { {posted: false, reason: held} })
     exit 1
   }
-  let read = try { digest-facts $context {now: $at, last: $read_state.last} | insert error null } catch {|problem| {error: ($problem.msg | one-line)} }
+  let read = try { digest-facts $context {now: $at, last: $read_state.last, with_fit: (not $check)} | insert error null } catch {|problem| {error: ($problem.msg | one-line)} }
   if $read.error != null {
     save-digest $context {record: $ran, failures: [$"digest: ($read.error)"], is_clean: false}
     do $shown (if $check { {due: false, failed: 1} } else { {posted: false, reason: $read.error} })
     exit 1
   }
   let digest = digest-lines $read.facts $read_state.last
+  if $dry_run and $read.facts.fit? != null { print --stderr ($read.facts.fit.table | str join "\n") }
   if $check {
     let is_due = $digest.changes | is-not-empty
     save-digest $context {record: $ran, failures: $read.failures, is_clean: (not $is_due)}

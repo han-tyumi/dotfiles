@@ -542,7 +542,8 @@ def check-intake [context: record]: nothing -> list<any> {
 }
 
 # Upkeep is alive: each detector whose automation is enabled has not failed three times in a
-# row, and while `Factory upkeep` is enabled the weekly `pins` ran within 8 days (`detector-health`).
+# row, while `Factory upkeep` is enabled the weekly `pins` ran within 8 days, and while
+# `Factory digest` is enabled the digest missed no two weekdays (`detector-health`).
 def check-upkeep [context: record]: nothing -> list<any> {
   let enabled = bot-automations $context | where {|entry| $entry.enabled }
   mut findings = []
