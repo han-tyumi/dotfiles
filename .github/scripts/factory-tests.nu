@@ -8,10 +8,12 @@
 
 use std/assert
 use ../../dot_config/orca-factory/lib.nu *
+use stand-in.nu *
 
 const SCRIPTS = path self .
 const FACTORY = path self ../../dot_config/orca-factory/factory.nu
 const UPKEEP = path self ../../dot_config/orca-factory/upkeep.nu
+const INTAKE = path self ../../dot_config/orca-factory/intake.nu
 const START = 2026-01-05T09:00:00+00:00
 const REPO = "octo-dev/widgets"
 const PR_URL = "https://github.com/octo-dev/widgets/pull/7"
@@ -37,19 +39,6 @@ const IMPLEMENTED = [$JOB "dispatch k=1 role=implement row=standard" $PR $DONE]
 const REVIEWED = [...$IMPLEMENTED "dispatch k=2 role=review row=deep"]
 const PASSED = [...$REVIEWED $PASS]
 const FAULTED = [...$REVIEWED $CHANGES]
-
-def fixture [name: string]: nothing -> any {
-  open ($SCRIPTS | path join fixtures $name)
-}
-
-# The policy as the template renders it for a machine without a repo's row: its two
-# values are filled in and its template actions dropped.
-def shipped-policy-text []: nothing -> string {
-  open --raw ($SCRIPTS | path join "../../dot_config/orca-factory/policy.toml.tmpl")
-  | str replace '{{ .chezmoi.sourceDir | quote }}' '"C:/Users/dev/dotfiles"'
-  | str replace '{{ $localRepos | toJson }}' '[]'
-  | str replace --all --regex '(?s)\{\{.*?\}\}' ''
-}
 
 def with-rows [rows: record]: nothing -> record {
   $env.SHIPPED_POLICY | merge $rows
@@ -2210,6 +2199,21 @@ def adapter-cases []: nothing -> list<any> {
       assert-changed automations {|| automation-records {firedWaits: []} }
       assert-changed name {|| automation-records ($result | reject automations.0.name) }
     }}
+    {name: "list-automations: an automation is enabled only when Orca says so", run: {||
+      let result = fixture "automations-list.json" | get result | reject firedWaits
+      assert equal ((automation-records $result).automations | get enabled) [true true]
+      let turned = $result | update automations.0.enabled false | reject automations.1.enabled
+      assert equal ((automation-records $turned).automations | get enabled) [false false]
+    }}
+    {name: "linking-rows: each item that links an address, whether it is closed, and when", run: {||
+      let result = fixture "item-list.json" | get result
+      let statuses = $result | update items.0.status done | upsert items.0.closedAt 1767603600000 | update items.1.status canceled
+      assert equal (linking-rows $result | get closed | uniq) [false]
+      assert equal (linking-rows $statuses | first 2) [[number closed closed_at]; [12 true 2026-01-05T09:00:00+00:00] [14 true null]]
+      assert equal (linking-rows {items: []}) []
+      assert-changed items {|| linking-rows {} }
+      assert-changed status {|| linking-rows ($result | reject items.0.status) }
+    }}
     {name: "run-records: a run's status and start, from startedAt or else createdAt", run: {||
       let result = {runs: [
         {runNumber: 2, status: completed, startedAt: 1767603600000, createdAt: 1767603500000}
@@ -2319,75 +2323,6 @@ def adapter-cases []: nothing -> list<any> {
   ]
 }
 
-# Stands in for `orca`, `gh` and `chezmoi`: it adds its arguments to calls.jsonl beside it
-# and answers from answers.json, a list of {call, replies}. The first entry whose `call`
-# the command line begins with answers: its first reply to the first such call, and so on,
-# the last one again after that.
-const STAND_IN = r#'def --wrapped main [...arguments: string] {
-  let folder = $env.FILE_PWD
-  let calls_file = $folder | path join calls.jsonl
-  let earlier = if ($calls_file | path exists) { open --raw $calls_file | lines | each { from json } } else { [] }
-  $"($arguments | to json --raw)\n" | save --append $calls_file
-  $"({session: $env.ORCA_AGENT_SESSION_ID?} | to json --raw)\n" | save --append ($folder | path join sessions.jsonl)
-
-  let begins = {|call, answer| ($call | str join " ") starts-with $answer.call }
-  let answer = open ($folder | path join answers.json) | where {|answer| do $begins $arguments $answer } | get -o 0
-  if $answer == null {
-    print --stderr $"The stand-in has no answer for: ($arguments | str join ' ')"
-    exit 99
-  }
-  let count = $earlier | where {|call| do $begins $call $answer } | length
-  let reply = $answer.replies | get ([$count (($answer.replies | length) - 1)] | math min)
-  print --no-newline $reply.stdout
-  print --no-newline --stderr $reply.stderr
-  exit $reply.exit_code
-}
-'#
-
-# Writes the stand-in into a folder, under the name of each command.
-def write-stand-in [folder: string, answers: list<any>, --names: list<string> = [orca gh chezmoi]] {
-  $STAND_IN | save ($folder | path join stand-in.nu)
-  $answers | to json | save ($folder | path join answers.json)
-  for name in $names {
-    if $nu.os-info.name == "windows" {
-      $"@\"($nu.current-exe)\" --no-config-file \"%~dp0stand-in.nu\" ($name) %*\r\n@exit /b %ERRORLEVEL%\r\n"
-      | save ($folder | path join $"($name).cmd")
-    } else {
-      let file = $folder | path join $name
-      $"#!/bin/sh\nexec \"($nu.current-exe)\" --no-config-file \"$\(dirname \"$0\"\)/stand-in.nu\" ($name) \"$@\"\n" | save $file
-      chmod +x $file
-    }
-  }
-}
-
-# The environment that puts a folder first on the search path. Windows spells the variable
-# `Path` and ignores its case; `with-env` does not, and a second `PATH` beside it leaves to
-# chance which of the two a child process gets.
-def path-first [folder: string]: nothing -> record {
-  let name = $env | columns | where {|column| $column =~ "(?i)^path$" } | first
-  {} | insert $name ([$folder] ++ $env.PATH)
-}
-
-def stand-in-path [folder: string, name: string]: nothing -> string {
-  $folder | path join (if $nu.os-info.name == "windows" { $"($name).cmd" } else { $name })
-}
-
-def calls-in [folder: string]: nothing -> list<any> {
-  let file = $folder | path join calls.jsonl
-  if ($file | path exists) { open --raw $file | lines | each { from json } } else { [] }
-}
-
-# Replies of a stand-in: text, a refusal, and Orca's two envelopes.
-def reply [stdout: string, exit_code: int = 0, stderr: string = ""]: nothing -> record {
-  {stdout: $stdout, stderr: $stderr, exit_code: $exit_code}
-}
-
-def accepted [result: any]: nothing -> record { reply ({ok: true, result: $result} | to json) }
-
-def declined [code: string, data: any = null]: nothing -> record {
-  reply ({ok: false, error: {code: $code, message: $"Orca says ($code)", data: $data}} | to json) 1
-}
-
 # What `orca bot item show` prints for an item of `build-item`.
 def item-page [item: record]: nothing -> record {
   let events = $item.events | each {|event|
@@ -2470,26 +2405,6 @@ def job-answers [item: record, pr: record]: nothing -> list<any> {
     ["gh pr ready" [(reply "")]]
     ["gh pr merge" [(reply "")]]
   ]
-}
-
-const WEEKLY_AT_98 = [2026-01-05T09:00:00+00:00 98 2200-01-01T00:00:00+00:00]
-const USAGE_KEYS = {weekly: "local|claude|default|weekly", fable: "local|claude|default|fableWeekly"}
-
-# Orca's usage readings file with these points, each [time, used percent, reset time or null],
-# under the series `weekly` and `fable`.
-def usage-file [points: record]: nothing -> record {
-  let in_seconds = {|time| if $time != null { ($time | into int) // 1000000000 } }
-  let series = $points | items {|name, list|
-    let values = $list | each {|point| [(do $in_seconds $point.0) $point.1 (do $in_seconds $point.2)] }
-    {key: ($USAGE_KEYS | get $name), value: {windowMinutes: 10080, points: $values}}
-  }
-  {version: 1, series: ($series | reduce --fold {} {|entry, all| $all | insert $entry.key $entry.value })}
-}
-
-# Saves a usage readings file: text as it is, anything else as JSON.
-def save-usage [path: string]: any -> nothing {
-  let usage = $in
-  if ($usage | describe) == "string" { $usage | save --raw $path } else { $usage | to json | save $path }
 }
 
 # The arguments of a script run, with `--usage` added for a subcommand that reads the usage file
@@ -2652,7 +2567,7 @@ def run-upkeep [arguments: list<string>, options: record = {}]: nothing -> recor
     cd $folder
     run-ext $nu.current-exe [
       "--no-config-file" $script
-      ...(if ($options.bare? | default false) { $arguments } else { $arguments | with-usage $folder [[hold status]] } | each { str replace --all "<dir>" $folder })
+      ...(if ($options.bare? | default false) { $arguments } else { $arguments | with-usage $folder [[hold status] [hold on] [hold off]] } | each { str replace --all "<dir>" $folder })
       ...(if ($options.bare? | default false) { [] } else { [...$own_flags ...$common_flags] })
     ]
   }
@@ -2670,9 +2585,6 @@ def upkeep-cases []: nothing -> list<any> {
     ["detect, with no flag" [detect] detect]
     ["digest" [digest] digest]
     ["digest, checking" [digest "--check"] digest]
-    ["hold on" [hold on] "hold on"]
-    ["hold on, as a dry run" [hold on "--dry-run"] "hold on"]
-    ["hold off" [hold off] "hold off"]
   ] | each-case "upkeep.nu not built" {|case|
     for state in [none held] {
       let run = run-upkeep $case.arguments {state: $state}
@@ -2729,12 +2641,48 @@ def upkeep-cases []: nothing -> list<any> {
     assert str contains $run.stderr "The policy file "
     assert equal $run.calls []
   }
+  let held = $WEEKLY_AT_98 | update 1 98
+  let switches = [
+    [name arguments options lines hold];
+    ["hold on with no state folder" [on] {} [held] written]
+    ["hold on over a hold file" [on] {state: held} [held] written]
+    ["hold on under the weekly limit" [on] {state: empty, usage: (usage-file {weekly: [$held]})} ["held" "weekly-hold 98%"] written]
+    ["hold on, as a dry run" [on "--dry-run"] {state: empty} [held] none]
+    ["hold off" [off] {state: held} [running] none]
+    ["hold off with no hold file" [off] {state: empty} [running] none]
+    ["hold off under the weekly limit" [off] {state: held, usage: (usage-file {weekly: [$held]})} ["running" "weekly-hold 98%"] none]
+    ["hold off, as a dry run" [off "--dry-run"] {state: held} [running] "by hand"]
+  ] | each-case "upkeep.nu" {|case|
+    let run = run-upkeep [hold ...$case.arguments] $case.options
+    assert equal $run.exit_code 0 $"($run.stdout)\n($run.stderr)"
+    assert equal ($run.stdout | lines) $case.lines
+    assert equal $run.calls []
+    let file = $"($run.folder)/state/hold"
+    let kept = if ($file | path exists) { open --raw $file } else { null }
+    match $case.hold {
+      written => { assert (($kept | into datetime) > ((date now) - 1min)) }
+      none => { assert equal $kept null }
+      _ => { assert equal $kept "Held by hand.\n" }
+    }
+    let status = run-upkeep [hold status] {state: empty} | get stdout
+    assert equal $status "running\n"
+  }
+  let hold_errors = [
+    [name arguments];
+    ["hold on with no policy" [on]]
+    ["hold off with no policy" [off]]
+  ] | each-case "upkeep.nu" {|case|
+    let run = run-upkeep [hold ...$case.arguments] {policy: null, state: held}
+    assert equal [$run.exit_code $run.stdout] [1 ""]
+    assert str contains $run.stderr "The policy file "
+    assert equal (open --raw $"($run.folder)/state/hold") "Held by hand.\n"
+  }
   let default_state = {name: "the scripts share one default state folder", run: {||
-    for script in [$FACTORY $UPKEEP] {
+    for script in [$FACTORY $UPKEEP $INTAKE] {
       assert str contains (open --raw $script) '| default "~/.local/state/orca-factory" | path expand'
     }
   }}
-  [...$refusals ...$arguments ...$statuses ...$broken $default_state]
+  [...$refusals ...$arguments ...$statuses ...$broken ...$switches ...$hold_errors $default_state]
 }
 
 def ownership-cases []: nothing -> list<any> {
@@ -6500,11 +6448,18 @@ def factory-entries [policy: record, places: record]: nothing -> list<any> {
 # (`firedWaits` beside it from `fired`); `lead`, what `<state>/lead.json` holds, null for
 # no file; `proof`, what `<state>/routing-proof.json` holds (a string as it is), null for
 # no file; `usage_age`, how old the usage reading is; `usage`, the usage file's text in
-# place of that reading.
+# place of that reading; `state_files`, texts by name under the state folder, and
+# `state_ages`, how long ago some of them last changed.
 #
 # The result holds the exit code, both outputs, the printed `lines`, the `calls` as
 # command lines, the `home`, the `bot` folder, the `source`, the `clone` and the `state`
 # paths.
+# The help calls of one doctor run, sorted: check 2's, and check 20's second read of
+# `orchestration send`.
+def doctor-help-calls []: nothing -> list<string> {
+  $HELP_FLAGS | each {|row| $"orca ($row.command) --help" } | append "orca orchestration send --help" | sort
+}
+
 def run-doctor [arguments: list<string>, options: record = {}]: nothing -> record {
   let folder = mktemp --tmpdir-path $env.CASE_FOLDERS --directory | str replace --all '\' '/'
   let home = $"($folder)/home"
@@ -6538,6 +6493,12 @@ def run-doctor [arguments: list<string>, options: record = {}]: nothing -> recor
   for file in ($options.health? | default {} | transpose name text) {
     mkdir $"($state)/health"
     $file.text | save $"($state)/health/($file.name)"
+  }
+  for file in ($options.state_files? | default {} | transpose name text) {
+    mkdir $state
+    $file.text | save $"($state)/($file.name)"
+    let age = $options.state_ages? | default {} | get -o $file.name
+    if $age != null { touch --modified --timestamp ((date now) - $age) $"($state)/($file.name)" }
   }
   let lead = if "lead" in $options { $options.lead } else { $env.SHIPPED_POLICY.lead | select model effort }
   if $lead != null { mkdir $state; $lead | to json | save $"($state)/lead.json" }
@@ -6711,6 +6672,7 @@ def doctor-cases []: nothing -> list<any> {
       let down = run-doctor [] {answers: [{call: "", replies: [(reply "" 1 "down\n")]}]}
       assert equal $down.lines [
         "1. orca --version failed: down" "3. could not run: orca exited 1: down" "4. gh is not signed in: down" "5. could not run: chezmoi managed failed: down"
+        "9. could not run: orca exited 1: down"
         "10. could not run: chezmoi managed failed: down" "11. could not run: orca exited 1: down"
         "12. could not run: orca exited 1: down" "14. could not run: orca exited 1: down"
         "16. could not run: orca exited 1: down" "17. could not run: orca exited 1: down"
@@ -6729,12 +6691,53 @@ def doctor-cases []: nothing -> list<any> {
       assert equal ($unread.calls | where {|call| not ($call ends-with " --help") }) [
         "gh auth status" "orca automations list --json" "orca --version" "claude --version"
       ]
-      assert equal ($unread.calls | length) (($HELP_FLAGS | length) + 5)
+      assert equal ($unread.calls | where {|call| $call ends-with " --help" } | sort) (doctor-help-calls)
       let signed_out = {call: "gh auth status", replies: [(reply "" 1 "not logged in\n")]}
       let quiet = run-doctor ["--quiet"] {policy_text: "[factory\n", answers: [$signed_out]}
       assert equal ($quiet.lines | length) 2 $quiet.stdout
       assert ($quiet.lines.0 starts-with "13. The policy file ") $quiet.lines.0
       assert equal $quiet.lines.1 "4. gh is not signed in: not logged in"
+    }}
+    {name: "doctor: check 9 holds intake to a check a day and under five errors while its automation is enabled", run: {||
+      let enabled = {automations: {|entries| $entries | each {|entry| if $entry.name == "Factory intake" { $entry | update enabled true } else { $entry } } }}
+      let at = {|age| (date now) - $age | format date "%Y-%m-%dT%H:%M:%S%:z" }
+      let intake = {|fields| {"intake.json": ({last_check: (do $at 1hr), consecutive_errors: 0, claims: {}} | merge $fields | to json)} }
+      let lines_of = {|options| run-doctor [] $options | get lines | where {|line| $line starts-with "9." } }
+      assert equal (do $lines_of $enabled) ["9. intake has never checked for issues"]
+      assert equal (do $lines_of ($enabled | merge {state_files: (do $intake {})})) []
+      assert equal (do $lines_of {state_files: (do $intake {last_check: (do $at 2day)})}) []
+      let others_enabled = {automations: {|entries| $entries | each {|entry| if $entry.name != "Factory intake" { $entry | update enabled true } else { $entry } } }}
+      assert equal (do $lines_of ($others_enabled | merge {state_files: (do $intake {last_check: (do $at 2day)})})) []
+      let day_old = (date now) - 25hr
+      assert equal (do $lines_of ($enabled | merge {state_files: (do $intake {last_check: ($day_old | format date "%Y-%m-%dT%H:%M:%S%:z")})})) [
+        $"9. intake has not checked for issues since ($day_old | format date '%Y-%m-%d %H:%M')"
+      ]
+      assert equal (do $lines_of ($enabled | merge {state_files: (do $intake {consecutive_errors: 4, last_error: "gh is down"})})) []
+      assert equal (do $lines_of ($enabled | merge {state_files: (do $intake {consecutive_errors: 5, last_error: "gh is down"})})) [
+        "9. intake failed 5 times in a row: gh is down"
+      ]
+      let unparsed = run-doctor [] ($enabled | merge {state_files: {"intake.json": "{"}})
+      assert equal ($unparsed.lines | where {|line| $line starts-with "9." }) [$"9. the intake state ($unparsed.state)/intake.json does not parse"]
+    }}
+    {name: "doctor: check 9 names each claim intake dropped, whether or not its automation is enabled", run: {||
+      let url = "https://github.com/octo-dev/widgets/issues/5"
+      let claims = {
+        $url: {claimed_at: "2026-01-05T09:00:00+00:00", requeues: 2, dropped: true}
+        "https://github.com/octo-dev/widgets/issues/6": {claimed_at: "2026-01-05T09:00:00+00:00", requeues: 1, dropped: false}
+      }
+      let run = run-doctor [] {state_files: {"intake.json": ({claims: $claims} | to json)}}
+      assert equal ($run.lines | where {|line| $line starts-with "9." }) [
+        $"9. ($url) was claimed three times and never started; relabel it factory to retry or remove factory-claimed."
+      ]
+      assert equal $run.exit_code 1
+    }}
+    {name: "doctor: check 21 fails a hold of 7 days or more, and only that", run: {||
+      let lines_of = {|age| run-doctor [] {state_files: {hold: "Held.\n"}, state_ages: {hold: $age}} | get lines | where {|line| $line starts-with "21." } }
+      assert equal (do $lines_of 6day) []
+      let since = (date now) - 8day
+      assert equal (do $lines_of 8day) [$"21. The factory has been on hold since ($since | format date '%Y-%m-%d')."]
+      let unread = run-doctor [] {policy_text: "[factory\n", state_files: {hold: "Held.\n"}, state_ages: {hold: 8day}}
+      assert ($unread.lines | any {|line| $line starts-with "21. The factory has been on hold since " }) $unread.stdout
     }}
     {name: "doctor: a warning alone exits 0; any failure exits 1", run: {||
       let newer = {call: "orca --version", replies: [(reply "1.4.999\n")]}
@@ -6854,7 +6857,7 @@ def doctor-cases []: nothing -> list<any> {
       ]}
       assert equal $run.lines ["2. orca orchestration worker-start --help lacks --task" "2. orca bot list --help failed: Unknown command: bot list"] $run.stderr
       assert equal $run.exit_code 1
-      assert equal ($run.calls | where {|call| $call ends-with " --help" } | length) (($HELP_FLAGS | length) + 1)
+      assert equal ($run.calls | where {|call| $call ends-with " --help" } | sort) (doctor-help-calls)
       assert equal (missing-flags "  --task-id <id>\n  --item <n>" [--task --item --id]) [--task --id]
     }}
     {name: "doctor: check 11 fails an automation that is not the factory's, and leaves other bots' alone", run: {||
@@ -7292,8 +7295,7 @@ def run-provision [arguments: list<string>, options: record = {}]: nothing -> re
     run-ext $nu.current-exe ["--no-config-file" $PROVISION ...$arguments ...$flags]
   }
   let raw = calls-in $folder
-  let sessions_file = $"($folder)/sessions.jsonl"
-  let sessions = if ($sessions_file | path exists) { open --raw $sessions_file | lines | each { from json } | get session } else { [] }
+  let sessions = sessions-in $folder
   $run | merge {
     lines: ($run.stdout | lines)
     arguments: $raw

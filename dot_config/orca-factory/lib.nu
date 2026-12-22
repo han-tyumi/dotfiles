@@ -1752,6 +1752,75 @@ export def standing-findings [facts: record]: nothing -> list<any> {
   $missing ++ $files ++ $starts
 }
 
+# The name of the automation that runs intake.
+export const INTAKE_AUTOMATION = "Factory intake"
+
+# The order intake takes issues in: those the owner labelled, then each upkeep kind.
+const INTAKE_ORDER = [change security ci-red pins]
+
+# How long a claimed issue may go with no item that links it before intake puts it back,
+# and how many times it is put back before its claim is dropped.
+const REQUEUE_AFTER = 2hr
+const MAX_REQUEUES = 2
+
+# The issues intake may claim, in the order it claims them. `issues` are the rows of the
+# search, each {url, number, repo, title}, and `repos` the repos intake claims in. The
+# issues the owner labelled come first, then those of the upkeep kinds `security`,
+# `ci-red` and `pins`, each group in the order the search gave.
+export def select-issues [issues: list<any>, repos: list<string>]: nothing -> list<any> {
+  let allowed = $repos | each { lowercase }
+  $issues | where {|issue| ($issue.repo | lowercase) in $allowed } | each {|issue|
+    let kind = job-kind $issue.title [] null $UPKEEP_KINDS
+    $issue | insert rank ($INTAKE_ORDER | enumerate | where item == $kind | get 0.index)
+  } | sort-by rank | reject rank
+}
+
+# How many more jobs may start: `max_jobs` less the jobs that are Planned, In progress or
+# Waiting. A job that waits on the owner holds no slot.
+export def free-slots [max_jobs: int, jobs: list<any>]: nothing -> int {
+  let busy = $jobs | where {|job| $job.status in [planned in-progress waiting] } | length
+  [($max_jobs - $busy) 0] | math max
+}
+
+# What intake does with one of its claims: `keep`, `requeue` (put the issue back for a new
+# claim), `drop` or `remove` (forget it). `claim` is {claimed_at, requeues, dropped}.
+# `facts` is {state, labels, items, intake_label, claimed_label, now}: the issue's state as
+# GitHub gives it, its label names, and the items that link it, open or closed, each
+# {closed, closed_at}.
+#
+# An item closed before the claim belongs to an earlier run of the issue and does not count.
+# An issue that has lost the claimed label but carries the intake label waits for a new
+# claim; one that carries neither is forgotten 2 hours after the claim. A dropped claim is
+# forgotten once its issue no longer carries the claimed label alone.
+export def requeue-action [claim: record, facts: record]: nothing -> string {
+  let items = $facts.items | where {|item| is-claim-item $item $claim.claimed_at }
+  let has_items = $items | is-not-empty
+  let is_claimed = $facts.claimed_label in $facts.labels
+  let is_queued = $facts.intake_label in $facts.labels
+  let is_old = ($facts.now - $claim.claimed_at) > $REQUEUE_AFTER
+  if $facts.state !~ '(?i)^open$' or ($has_items and ($items | all {|item| $item.closed })) {
+    "remove"
+  } else if $claim.dropped {
+    if $is_claimed and not $is_queued { "keep" } else { "remove" }
+  } else if $has_items {
+    "keep"
+  } else if not $is_claimed {
+    if $is_queued or not $is_old { "keep" } else { "remove" }
+  } else if not $is_old {
+    "keep"
+  } else if $claim.requeues < $MAX_REQUEUES {
+    "requeue"
+  } else {
+    "drop"
+  }
+}
+
+# Whether an item that links a claimed issue is the job of that claim: it is open, or it
+# closed after the claim.
+export def is-claim-item [item: record, claimed_at: datetime]: nothing -> bool {
+  not $item.closed or $item.closed_at? == null or $item.closed_at >= $claimed_at
+}
+
 # The question of a merge ask, which names the head that the owner agrees to.
 export def merge-question [number: int, sha: string]: nothing -> string {
   $"Merge PR #($number) at ($sha | str substring 0..6)?"
@@ -2920,6 +2989,19 @@ export def list-linking-items [orca: string, bot: string, url: string]: nothing 
   item-numbers (orca-json $orca [bot item list "--bot" $bot "--link" $url])
 }
 
+# The bot's items that link an address, open or closed, as [{number, closed, closed_at}].
+export def list-linking-rows [orca: string, bot: string, url: string]: nothing -> list<any> {
+  linking-rows (orca-json $orca [bot item list "--bot" $bot "--link" $url "--all" "--limit" "100"])
+}
+
+export def linking-rows [result: any]: nothing -> list<any> {
+  $result | require-fields "item list" [items] | get items | require-each-fields "a listed item" [number status]
+  | each {|item|
+    let closed_at = if ($item.closedAt? | describe) == "int" { $item.closedAt | from-milliseconds }
+    {number: $item.number, closed: ($item.status in [done canceled]), closed_at: $closed_at}
+  }
+}
+
 # The ids of a bot's chats that can take mail.
 export def list-chats [orca: string, bot: string]: nothing -> list<string> {
   chat-ids (orca-json $orca [bot chats "--bot" $bot])
@@ -2964,7 +3046,7 @@ export def work-records [result: any]: nothing -> list<any> {
 }
 
 # The automations Orca lists, as {automations, fired}, each a list of {id, name, bot_id,
-# rules, settings}: `rules` counts the event rules of its `on` list (none without one),
+# enabled, rules, settings}: `rules` counts the event rules of its `on` list (none without one),
 # and `settings` is what `automation-settings` reads. A one-time reminder that has run
 # stays listed for up to a minute, and is under `fired`.
 export def list-automations [orca: string]: nothing -> record {
@@ -2978,7 +3060,7 @@ export def automation-records [result: any]: nothing -> record {
     | require-each-fields "an automation" [id name]
     | each {|entry|
       {
-        id: $entry.id, name: $entry.name, bot_id: $entry.bot?.botId?
+        id: $entry.id, name: $entry.name, bot_id: $entry.bot?.botId?, enabled: ($entry.enabled? == true)
         rules: ($entry.on? | default [] | length), settings: (automation-settings $entry)
       }
     }
@@ -3085,7 +3167,7 @@ export def factory-automations [policy: record, places: record]: nothing -> list
   let tools = $'--mise "($places.mise)" --git "($places.git)" --claude "($places.claude)"'
   let rows = [
     {
-      name: "Factory intake", trigger: [$"($minute),($minute + 30) * * * *"], rrule: $"($minute),($minute + 30) * * * *"
+      name: $INTAKE_AUTOMATION, trigger: [$"($minute),($minute + 30) * * * *"], rrule: $"($minute),($minute + 30) * * * *"
       grace: 5, precheck: $"(do $script intake.nu) check ($reads)", timeout: 120
       prompt: "Scheduled intake run. Use your intake skill, section Scheduled run."
     }

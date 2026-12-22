@@ -61,6 +61,7 @@ jobs:
           nu=$(nix build --no-link --print-out-paths --inputs-from ./dot_config/nix-darwin nixpkgs#nushell)
           bash .github/scripts/nu-parse.sh "$nu/bin/nu"
           "$nu/bin/nu" --no-config-file .github/scripts/factory-tests.nu
+          "$nu/bin/nu" --no-config-file .github/scripts/intake-tests.nu
 
   # The Windows profile has no Nix fixture to eval; validate its templates,
   # manifests, and provisioner scripts instead — including a Windows PowerShell
@@ -224,6 +225,8 @@ jobs:
           $ErrorActionPreference = 'Stop'
           nu --no-config-file .github/scripts/factory-tests.nu
           if ($LASTEXITCODE) { throw "factory-tests.nu failed" }
+          nu --no-config-file .github/scripts/intake-tests.nu
+          if ($LASTEXITCODE) { throw "intake-tests.nu failed" }
           foreach ($script in Get-ChildItem dot_config/orca-factory -Filter *.nu) {
             nu --no-config-file -c "nu-check --debug '$($script.FullName)' | ignore"
             if ($LASTEXITCODE) { throw "$($script.Name) does not parse" }

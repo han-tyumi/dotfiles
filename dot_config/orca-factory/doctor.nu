@@ -516,6 +516,40 @@ def check-waiting-chats [context: record]: nothing -> list<any> {
   $lines ++ ($cut | each {|state| warning $"orca agent list --state ($state) was cut short: a chat that waits may not show" })
 }
 
+# Intake is alive: while its automation is enabled, it checked for issues within a day and
+# has not failed five times in a row. Each claim it dropped is a line of its own.
+def check-intake [context: record]: nothing -> list<any> {
+  let factory = (require-policy $context).factory
+  let file = $"($context.state)/intake.json"
+  let intake = if ($file | path exists) { try { open --raw $file | from json } catch { null } } else { {} }
+  if ($intake | describe) !~ '^record' { return [(failure $"the intake state ($file) does not parse")] }
+  let dropped = $intake.claims? | default {} | transpose url claim | where {|entry| $entry.claim.dropped? == true } | each {|entry|
+    failure $"($entry.url) was claimed three times and never started; relabel it ($factory.intake_label) to retry or remove ($factory.claimed_label)."
+  }
+  let is_enabled = bot-automations $context | any {|entry| $entry.name == $INTAKE_AUTOMATION and $entry.enabled }
+  if not $is_enabled { return $dropped }
+  let checked = try { $intake.last_check? | into datetime } catch { null }
+  let errors = $intake.consecutive_errors? | default 0
+  let alive = [
+    (if $checked == null {
+      failure "intake has never checked for issues"
+    } else if ((date now) - $checked) >= 24hr {
+      failure $"intake has not checked for issues since ($checked | format date '%Y-%m-%d %H:%M')"
+    })
+    (if $errors >= 5 { failure $"intake failed ($errors) times in a row: ($intake.last_error? | default 'no error was recorded')" })
+  ] | compact
+  $alive ++ $dropped
+}
+
+# The owner's hold is under 7 days old: `hold on` again starts the 7 days over.
+def check-hold [context: record]: nothing -> list<any> {
+  let file = $"($context.state)/hold"
+  if not ($file | path exists) { return [] }
+  let since = ls --all --directory $file | get 0.modified
+  if ((date now) - $since) < 7day { return [] }
+  [(failure $"The factory has been on hold since ($since | format date '%Y-%m-%d').")]
+}
+
 # The standing items are Home's, and Home acts on what the sweep leaves for it: the health
 # files and the answers on `Job did not start` items.
 def check-standing [context: record]: nothing -> list<any> {
@@ -567,10 +601,10 @@ def check-nul-ignored [context: record]: nothing -> list<any> {
 const CHECKS = [
   [check name reads_policy];
   ["1" check-version true] ["2" check-help false] ["3" check-models true] ["4" check-gh-auth false] ["5" check-managed true]
-  ["6" check-bot-folder true] ["7" check-soul true] ["8" check-source true] ["10" check-unmanaged true]
+  ["6" check-bot-folder true] ["7" check-soul true] ["8" check-source true] ["9" check-intake true] ["10" check-unmanaged true]
   ["11" check-automations true] ["12" check-open-workers true] ["13" check-policy true]
   ["14" check-adapters true] ["15" check-bash false] ["16" check-stuck-runs true] ["17" check-event-rules false]
-  ["18" check-alerts true] ["19" check-events true] ["20" check-send-help false]
+  ["18" check-alerts true] ["19" check-events true] ["20" check-send-help false] ["21" check-hold false]
   ["23a" check-routing-lint true] ["23b" check-model-efforts true] ["23d" check-effort-settings true]
   ["23e" check-lead-pair true] ["23f" check-ran-off-row true] ["23g" check-proof false] ["23h" check-gate-reading false]
   ["24" check-standing true] ["25" check-waiting-chats true]
@@ -607,6 +641,8 @@ def run-check [name: string, context: record]: nothing -> list<any> {
     "check-send-help" => (check-send-help $context)
     "check-effort-settings" => (check-effort-settings $context)
     "check-waiting-chats" => (check-waiting-chats $context)
+    "check-intake" => (check-intake $context)
+    "check-hold" => (check-hold $context)
     "check-standing" => (check-standing $context)
     "check-protection" => (check-protection $context)
     "check-nul-ignored" => (check-nul-ignored $context)

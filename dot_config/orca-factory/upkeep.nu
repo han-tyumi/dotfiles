@@ -1,9 +1,11 @@
 #!/usr/bin/env nu
 
-# Says whether the factory's own starts are held. The other subcommands are not built.
+# Holds and lets go the factory's own starts, and says whether they are held. The other
+# subcommands are not built.
 #
-# `hold status` prints plain lines on stdout. A refusal prints one JSON object on stdout
-# and one line for a person on stderr.
+# `hold` prints plain lines on stdout; with --dry-run `hold on` and `hold off` change
+# nothing, say on stderr what they would change, and print the lines they would end with. A
+# refusal prints one JSON object on stdout and one line for a person on stderr.
 #
 # Exit codes:
 #   0   done
@@ -53,9 +55,52 @@ def "main hold" [] {
   exit 2
 }
 
-def --wrapped "main hold on" [...arguments: string] { refuse-unbuilt "upkeep.nu hold on" }
+# The owner's hold file and the policy, from the flags every `hold` subcommand takes.
+def hold-context [flags: record]: nothing -> record {
+  let state_folder = $flags.state | default "~/.local/state/orca-factory" | path expand | slashed
+  {file: $"($state_folder)/hold", policy: (load-policy ($flags.policy | default $OWN_POLICY)), usage: $flags.usage}
+}
 
-def --wrapped "main hold off" [...arguments: string] { refuse-unbuilt "upkeep.nu hold off" }
+# Prints `held` or `running`, then `weekly-hold <n>%` while the weekly limit holds new jobs.
+def print-hold [context: record, is_held: bool] {
+  let now = date now
+  let gate = usage-gate (read-usage $context.usage $now) $context.policy $now
+  print (if $is_held { "held" } else { "running" })
+  if $gate.weekly_hold { print $"weekly-hold ($gate.weekly)%" }
+}
+
+# Holds the factory's own starts: writes the owner's hold file, or writes it again, which
+# starts its 7 days over, then prints what `hold status` prints.
+def "main hold on" [
+  --usage: path
+  --orca: path = "orca", --gh: path = "gh", --state: path, --policy: path, --dry-run
+] {
+  run-command {||
+    let context = hold-context {state: $state, policy: $policy, usage: $usage}
+    if $dry_run {
+      print --stderr $"Would write ($context.file)."
+    } else {
+      mkdir ($context.file | path dirname)
+      date now | format date "%Y-%m-%dT%H:%M:%S%:z" | save --force --raw $context.file
+    }
+    print-hold $context true
+  }
+}
+
+# Lets the factory's own starts go: removes the owner's hold file, then prints what
+# `hold status` prints. The weekly limit is not the owner's hold, and this leaves it be.
+def "main hold off" [
+  --usage: path
+  --orca: path = "orca", --gh: path = "gh", --state: path, --policy: path, --dry-run
+] {
+  run-command {||
+    let context = hold-context {state: $state, policy: $policy, usage: $usage}
+    if ($context.file | path exists) {
+      if $dry_run { print --stderr $"Would remove ($context.file)." } else { rm --force $context.file }
+    }
+    print-hold $context false
+  }
+}
 
 # Prints `held` while the owner's hold file exists and `running` while it does not, then
 # `weekly-hold <n>%` while the weekly limit holds new jobs.
@@ -64,11 +109,7 @@ def "main hold status" [
   --orca: path = "orca", --gh: path = "gh", --state: path, --policy: path, --dry-run
 ] {
   run-command {||
-    let state_folder = $state | default "~/.local/state/orca-factory" | path expand | slashed
-    let rows = load-policy ($policy | default $OWN_POLICY)
-    let now = date now
-    let gate = usage-gate (read-usage $usage $now) $rows $now
-    print (if ($"($state_folder)/hold" | path exists) { "held" } else { "running" })
-    if $gate.weekly_hold { print $"weekly-hold ($gate.weekly)%" }
+    let context = hold-context {state: $state, policy: $policy, usage: $usage}
+    print-hold $context ($context.file | path exists)
   }
 }

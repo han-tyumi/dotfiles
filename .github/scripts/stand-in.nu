@@ -1,0 +1,126 @@
+# What the factory's test files share: the stand-in they run in place of `orca`, `gh` and
+# the other commands a script calls, the replies and usage readings it gives, the fixtures
+# and the shipped policy. No test runs the real commands.
+
+const FIXTURES = path self fixtures
+const POLICY_TEMPLATE = path self ../../dot_config/orca-factory/policy.toml.tmpl
+
+export def fixture [name: string]: nothing -> any {
+  open ($FIXTURES | path join $name)
+}
+
+# The policy as the template renders it for a machine without a repo's row: its two
+# values are filled in and its template actions dropped.
+export def shipped-policy-text []: nothing -> string {
+  open --raw $POLICY_TEMPLATE
+  | str replace '{{ .chezmoi.sourceDir | quote }}' '"C:/Users/dev/dotfiles"'
+  | str replace '{{ $localRepos | toJson }}' '[]'
+  | str replace --all --regex '(?s)\{\{.*?\}\}' ''
+}
+
+# Stands in for `orca`, `gh` and `chezmoi`: it writes each call, its arguments and the chat
+# it ran in, to a file of its own under calls/ beside it, named by the time, so that calls
+# that run at once lose none. It answers from answers.json, a list of {call, replies}. The
+# first entry whose `call` the command line begins with answers: its first reply to the
+# first such call, and so on, the last one again after that. An entry with `keep`, a path
+# under the folder, copies that file as it is at the call to kept/<call file name>.
+export const STAND_IN = r#'def --wrapped main [...arguments: string] {
+  let folder = $env.FILE_PWD
+  let calls_folder = $folder | path join calls
+  mkdir $calls_folder
+  let earlier = ls $calls_folder | get name | sort | each {|file| open --raw $file | from json | get arguments }
+  let stamp = date now | into int | fill --alignment right --character "0" --width 20
+  let name = $"($stamp)-(random chars --length 8).json"
+  {arguments: $arguments, session: $env.ORCA_AGENT_SESSION_ID?} | to json --raw | save ($calls_folder | path join $name)
+
+  let begins = {|call, answer| ($call | str join " ") starts-with $answer.call }
+  let answer = open ($folder | path join answers.json) | where {|answer| do $begins $arguments $answer } | get -o 0
+  if $answer == null {
+    print --stderr $"The stand-in has no answer for: ($arguments | str join ' ')"
+    exit 99
+  }
+  if $answer.keep? != null and ($folder | path join $answer.keep | path exists) {
+    mkdir ($folder | path join kept)
+    cp ($folder | path join $answer.keep) ($folder | path join kept $name)
+  }
+  let count = $earlier | where {|call| do $begins $call $answer } | length
+  let reply = $answer.replies | get ([$count (($answer.replies | length) - 1)] | math min)
+  print --no-newline $reply.stdout
+  print --no-newline --stderr $reply.stderr
+  exit $reply.exit_code
+}
+'#
+
+# Writes the stand-in into a folder, under the name of each command.
+export def write-stand-in [folder: string, answers: list<any>, --names: list<string> = [orca gh chezmoi]] {
+  $STAND_IN | save ($folder | path join stand-in.nu)
+  $answers | to json | save ($folder | path join answers.json)
+  for name in $names {
+    if $nu.os-info.name == "windows" {
+      $"@\"($nu.current-exe)\" --no-config-file \"%~dp0stand-in.nu\" ($name) %*\r\n@exit /b %ERRORLEVEL%\r\n"
+      | save ($folder | path join $"($name).cmd")
+    } else {
+      let file = $folder | path join $name
+      $"#!/bin/sh\nexec \"($nu.current-exe)\" --no-config-file \"$\(dirname \"$0\"\)/stand-in.nu\" ($name) \"$@\"\n" | save $file
+      chmod +x $file
+    }
+  }
+}
+
+# The environment that puts a folder first on the search path. Windows spells the variable
+# `Path` and ignores its case; `with-env` does not, and a second `PATH` beside it leaves to
+# chance which of the two a child process gets.
+export def path-first [folder: string]: nothing -> record {
+  let name = $env | columns | where {|column| $column =~ "(?i)^path$" } | first
+  {} | insert $name ([$folder] ++ $env.PATH)
+}
+
+export def stand-in-path [folder: string, name: string]: nothing -> string {
+  $folder | path join (if $nu.os-info.name == "windows" { $"($name).cmd" } else { $name })
+}
+
+export def calls-in [folder: string]: nothing -> list<any> {
+  stand-in-records $folder | get arguments
+}
+
+# The chat each call of the stand-in ran in, in the order of the calls, null outside a chat.
+export def sessions-in [folder: string]: nothing -> list<any> {
+  stand-in-records $folder | get session
+}
+
+def stand-in-records [folder: string]: nothing -> list<any> {
+  let calls_folder = $folder | path join calls
+  if not ($calls_folder | path exists) { return [] }
+  ls $calls_folder | get name | sort | each {|file| open --raw $file | from json }
+}
+
+# Replies of a stand-in: text, a refusal, and Orca's two envelopes.
+export def reply [stdout: string, exit_code: int = 0, stderr: string = ""]: nothing -> record {
+  {stdout: $stdout, stderr: $stderr, exit_code: $exit_code}
+}
+
+export def accepted [result: any]: nothing -> record { reply ({ok: true, result: $result} | to json) }
+
+export def declined [code: string, data: any = null]: nothing -> record {
+  reply ({ok: false, error: {code: $code, message: $"Orca says ($code)", data: $data}} | to json) 1
+}
+
+export const WEEKLY_AT_98 = [2026-01-05T09:00:00+00:00 98 2200-01-01T00:00:00+00:00]
+export const USAGE_KEYS = {weekly: "local|claude|default|weekly", fable: "local|claude|default|fableWeekly"}
+
+# Orca's usage readings file with these points, each [time, used percent, reset time or null],
+# under the series `weekly` and `fable`.
+export def usage-file [points: record]: nothing -> record {
+  let in_seconds = {|time| if $time != null { ($time | into int) // 1000000000 } }
+  let series = $points | items {|name, list|
+    let values = $list | each {|point| [(do $in_seconds $point.0) $point.1 (do $in_seconds $point.2)] }
+    {key: ($USAGE_KEYS | get $name), value: {windowMinutes: 10080, points: $values}}
+  }
+  {version: 1, series: ($series | reduce --fold {} {|entry, all| $all | insert $entry.key $entry.value })}
+}
+
+# Saves a usage readings file: text as it is, anything else as JSON.
+export def save-usage [path: string]: any -> nothing {
+  let usage = $in
+  if ($usage | describe) == "string" { $usage | save --raw $path } else { $usage | to json | save $path }
+}
