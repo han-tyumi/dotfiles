@@ -546,7 +546,7 @@ by Home Manager — so a `use` in `config.nu` would resolve before they exist), 
 `90-shell-aliases.nu`, which sorts last so `home.shellAliases` beats a same-named
 upstream alias. `config.nu` itself keeps only settings and that mise write.
 
-Nu-based CLIs (`apploi`, `wt`, `onboard`) live in `~/.local/bin` as `#!/usr/bin/env nu`
+Nu-based CLIs (`apploi`, `wt`, `onboard`, `lid`) live in `~/.local/bin` as `#!/usr/bin/env nu`
 scripts so they run from any shell or automated session. Each is also exposed
 as a completable nu command via a `symlink_<name>.nu.tmpl` in the nushell
 `commands/` dir plus an `export use` line in its `mod.nu` (a shebang parses as
@@ -589,6 +589,13 @@ Neovim config is managed as an external git submodule (`dot_config/external_nvim
   (via `machine.nix`), so `darwin-rebuild switch --flake ~/.config/nix-darwin` needs
   no explicit attribute
 - Node.js is pinned to version 24 via nixpkgs overlay
+- Remote access runs over Tailscale. The personal layer turns on Screen Sharing and
+  Remote Login (SSH) at activation; on macOS 26, SSH also unlocks FileVault after a
+  restart, but only over the LAN, because Tailscale isn't up before login. The
+  layer's `remote-access-apps` launchd agent opens Tailscale and Orca at login. The shared
+  `lid` CLI (`lid awake` / `lid sleep`) toggles `pmset disablesleep` through a sudoers
+  rule scoped to exactly those two calls, so a closed MacBook stays reachable. The
+  GPD's side is in `docs/windows.md` (Device layer → Remote access)
 - Homebrew auto-updates and upgrades on activation
 - `modules/shared/home.nix` runs an hourly APFS snapshot as a Home Manager launchd
   agent (`org.nix-community.home.apfs-snapshot`), keeping a 7-day window. It needs

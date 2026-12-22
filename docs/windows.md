@@ -44,7 +44,7 @@ targets.
 | Trigger | Scripts |
 |---|---|
 | `run_after` (every apply; acts only on a difference) | `15-winget-elevated-task` (the elevated upgrade task; one UAC prompt when its copy changes) |
-| `run_onchange` (re-runs when *its content* changes) | `10-winget` (install apps) · `20-mise` (runtimes, and mise's shims on the User PATH) · `30-nushell` (shell activations) · `35-registry-tweaks` (dev/privacy registry — self-elevates for the HKLM bits) |
+| `run_onchange` (re-runs when *its content* changes) | `10-winget` (install apps) · `20-mise` (runtimes, and mise's shims on the User PATH) · `30-nushell` (shell activations) · `35-registry-tweaks` (dev/privacy registry — self-elevates for the HKLM bits) · `55-remote-power` (gpd-win-max-2 layer: no sleep and no lid action on the charger) |
 | `run_once` (once, then recorded) | `25-orca-skills` · `50-clone-hero-launcher` (personal layer) · `60-nerdfont` · `70-psfzf` |
 
 `35-registry-tweaks` pops a single UAC prompt, but only when its HKLM keys have
@@ -65,7 +65,8 @@ goes through `upgrade.ps1`, which upgrades without anyone closing apps first:
   keeps running from there; the new version starts next launch. A failed upgrade
   gets its files moved back.
 - **Machine-wide packages** (services, drivers and kernel tools: Tailscale,
-  Everything, Git, and the `gpd-win-max-2` layer's GPU-Z, HWiNFO and RTSS) are the
+  Everything, Git, and the `gpd-win-max-2` layer's GPU-Z, HWiNFO, RTSS and
+  Sunshine) are the
   manifest entries marked `"Scope": "machine"`. Each of their installers would
   raise its own UAC prompt, and the prompt focuses **No**, so a stray keypress
   cancels it. They upgrade instead through a scheduled task,
@@ -447,6 +448,19 @@ membership that lets PresentMon run unelevated (elevated:
 `Add-LocalGroupMember -SID S-1-5-32-559 -Member $env:USERNAME`, then sign out and back
 in). Turning the layer off leaves `~/.claude/skills/tune-game`, that
 manifest and the installed tools behind; remove them by hand.
+
+### Remote access
+
+The layer keeps the GPD reachable while it's away from you. `55-remote-power` sets
+the active power scheme so that on the charger it never sleeps or hibernates and
+closing the lid does nothing; on battery a closed lid still sleeps. The layer's
+winget manifest installs **Sunshine** (`LizardByte.Sunshine`), a game-streaming host
+that runs as a service; connect to it with Moonlight (iPhone, or the Mac's
+`moonlight` cask from the personal layer) through the GPD's Tailscale address. Pair
+once from Sunshine's web UI at `https://localhost:47990`. Two one-time steps stay
+manual: turn on **Run unattended** in Tailscale's tray menu so it connects before
+anyone signs in, and check that Sunshine still has a display to capture with the lid
+closed (if not, add a virtual display driver).
 
 ## Deferred
 

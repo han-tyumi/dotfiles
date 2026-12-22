@@ -25,6 +25,21 @@
     '';
   };
 
+  # Remote access needs both apps running after a login, and neither registers
+  # itself as a login item. `open -g` leaves an app that is already running alone
+  # and never takes the foreground.
+  launchd.agents.remote-access-apps = {
+    enable = true;
+    config = {
+      ProgramArguments = [
+        "/bin/sh"
+        "-c"
+        "/usr/bin/open -g -a Tailscale; /usr/bin/open -g -a Orca"
+      ];
+      RunAtLoad = true;
+    };
+  };
+
   programs = {
     git.settings = {
       user = {

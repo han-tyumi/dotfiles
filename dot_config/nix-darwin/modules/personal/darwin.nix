@@ -32,6 +32,18 @@
 
   users.users.${machine.username}.description = "Han-Tyumi";
 
+  # Remote access over Tailscale: Screen Sharing for the desktop (including
+  # admin and privacy prompts and the login window), and Remote Login for SSH,
+  # which on macOS 26 also unlocks FileVault after a restart. `enable` persists
+  # across reboots; `bootstrap` starts the daemon now and fails harmlessly when
+  # it is already loaded.
+  system.activationScripts.postActivation.text = ''
+    launchctl enable system/com.apple.screensharing
+    launchctl bootstrap system /System/Library/LaunchDaemons/com.apple.screensharing.plist 2>/dev/null || true
+    launchctl enable system/com.openssh.sshd
+    launchctl bootstrap system /System/Library/LaunchDaemons/ssh.plist 2>/dev/null || true
+  '';
+
   system.defaults.dock = {
     # Grouped by purpose, with the most used apps toward the center.
     persistent-apps = [

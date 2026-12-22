@@ -8,7 +8,8 @@
         { "PackageIdentifier": "TechPowerUp.GPU-Z", "Scope": "machine" },
         { "PackageIdentifier": "REALiX.HWiNFO", "Scope": "machine" },
         { "PackageIdentifier": "Guru3D.RTSS", "Scope": "machine" },
-        { "PackageIdentifier": "Microsoft.WinDbg" }
+        { "PackageIdentifier": "Microsoft.WinDbg" },
+        { "PackageIdentifier": "LizardByte.Sunshine", "Scope": "machine" }
       ],
       "SourceDetails": {
         "Argument": "https://cdn.winget.microsoft.com/cache",

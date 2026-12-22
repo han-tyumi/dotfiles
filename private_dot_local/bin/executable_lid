@@ -1,0 +1,43 @@
+#!/usr/bin/env nu
+
+# Keep a MacBook running with its lid closed and no external display, so it
+# stays reachable over Tailscale (SSH, Screen Sharing, Orca) from elsewhere.
+# `pmset disablesleep` blocks every kind of system sleep, on battery too, so
+# only keep it awake on the charger and outside a bag. The sudoers rule in
+# modules/shared/darwin.nix allows exactly these two pmset calls without a
+# password, so the toggle works over SSH and from scripts.
+
+const SLEEP_DISABLED_BY_ACTION = { awake: "1", sleep: "0" }
+
+def actions [] {
+  $SLEEP_DISABLED_BY_ACTION | columns
+}
+
+def sleep-disabled [] {
+  (pmset -g | parse --regex 'SleepDisabled\s+(?<value>\d)' | get value.0) == "1"
+}
+
+def lid-status [] {
+  if (sleep-disabled) {
+    "awake: closing the lid keeps the Mac running"
+  } else {
+    "sleep: closing the lid sleeps the Mac"
+  }
+}
+
+# Show or set whether closing the lid sleeps the Mac.
+@example "Show whether closing the lid sleeps the Mac" { lid }
+@example "Keep running with the lid closed" { lid awake }
+@example "Restore normal lid-close sleep" { lid sleep }
+export def main [
+  action?: string@actions  # awake or sleep; omit to show the current state.
+] {
+  if $action != null {
+    let sleep_disabled = $SLEEP_DISABLED_BY_ACTION | get --optional $action
+    if $sleep_disabled == null {
+      error make { msg: $"unknown action '($action)': expected awake or sleep" }
+    }
+    ^sudo -n /usr/bin/pmset -a disablesleep $sleep_disabled
+  }
+  lid-status
+}

@@ -277,8 +277,11 @@
     variables.LANG = "en_US.UTF-8";
 
     etc = {
+      # The `lid` CLI toggles lid-closed sleep over SSH, where Touch ID can't
+      # answer sudo; only these exact pmset calls skip the password.
       "sudoers.d/nix-darwin".text = ''
         Defaults timestamp_timeout=360
+        ${machine.username} ALL = (root) NOPASSWD: /usr/bin/pmset -a disablesleep 0, /usr/bin/pmset -a disablesleep 1
       '';
     };
 
