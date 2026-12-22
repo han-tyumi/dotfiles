@@ -1,0 +1,11 @@
+{{- /* The personal layer's rows for the Orca factory's policy. A tracked fragment names
+       public repos only: any other repo's row goes in
+       ~/.config/orca-factory/repos.local.toml on the machine, and a repo with no row takes
+       no job and no upkeep.
+
+       The dotfiles repo takes no job at all, and upkeep only reports on it. Its mise pins
+       render from a template, dot_config/mise/config.toml.tmpl, so the pins detector
+       finds no pin in it. */ -}}
+[repos."han-tyumi/dotfiles"]
+landing = "excluded"
+maintenance = "report"

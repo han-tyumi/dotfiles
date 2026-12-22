@@ -24,7 +24,8 @@ Configuration is composed from **layers**, selected per machine by chezmoi data:
 - **in-repo layers** (`modules/<name>/`) — e.g. `personal`: hobby/games/media, personal
   git identity, V/Roc, personal mise runtimes. A layer needs no Nix modules: the
   `gpd-win-max-2` device layer is only a `.chezmoilayers/` manifest gating its
-  targets (the `tune-game` skill and a winget manifest in `dot_config/winget/layers/`)
+  targets (the `tune-game` skill and a winget manifest in `dot_config/winget/layers/`),
+  and so is `factory`, the Orca factory (see [The Orca factory](#the-orca-factory))
 - **overlay layers** (`overlays/<name>/`) — private repos declared per machine in
   chezmoi data and cloned by a chezmoi external next to the flake. Their
   `darwin.nix`/`home.nix` are imported when the layer is enabled, and chezmoi
@@ -112,7 +113,8 @@ When adding or moving config, decide its owner in this order:
 4. **Unsure between shared and a layer** → put the *mechanism* in shared and
    the *content* in the layer: Nix options claimed with `lib.mkIf` on
    `machine.layers` membership, chezmoi templates that splice per-layer
-   fragments (`claude-*.json.tmpl`, `agents.md.tmpl`), mise `conf.d` fragments.
+   fragments (`claude-*.json.tmpl`, `agents.md.tmpl`, `factory-repos.toml.tmpl`),
+   mise `conf.d` fragments.
    A layer then adds content without shared ever naming it, and demoting
    shared→layer later is just moving the fragment.
 
@@ -228,12 +230,75 @@ rather than merging. On a fresh Mac, seed the file as the profile's
 `orca-data.json` under `~/Library/Application Support/Orca` before Orca's first
 launch so the legacy import picks it up; Jira task-source prefs stay out (work).
 
+### The Orca factory
+
+The `factory` layer runs an Orca bot, **Munt Machine**, as the lead of a small coding
+factory: it takes your requests and labelled issues, starts Claude Code workers in
+worktrees, and asks you before anything merges.
+
+- **The bot definition** — `dot_orca/bots/munt-machine/` (`SOUL.md`, the lead's
+  skills, and two settings files under `.claude/`) and the worker skill
+  `dot_claude/skills/factory-worker/`. `.chezmoiignore` skips the bot folder until
+  `~/.orca/bots/munt-machine/bot.json` exists: Orca creates the folder itself and will
+  not adopt one that is already there, so the bot is made in Orca first and chezmoi
+  manages its files from the next apply on.
+- **The scripts** — `dot_config/orca-factory/` → `~/.config/orca-factory/`:
+  `factory.nu` (jobs), `intake.nu`, `upkeep.nu` (detectors, the digest, the hold),
+  `provision.nu` (the bot's automations; run by hand), `doctor.nu` (read-only checks),
+  `lib.nu`, `guard-push` (the push guard below), the rendered `policy.toml` and
+  `routing.md`. Their state is under `~/.local/state/orca-factory/`. Both CI jobs run
+  `.github/scripts/*-tests.nu`, and the Windows job checks the rendered policy's rows.
+- **Who writes what** — chezmoi alone writes `SOUL.md`, `skills/`, the bot's two
+  settings files, the worker skill and `~/.config/orca-factory` (except
+  `repos.local.toml`); the bot writes `MEMORY.md` and `memory/`; Orca writes the
+  bot's `AGENTS.md`, `CLAUDE.md` and `bot.json`; the scripts write their state folder.
+- **Small lead chats** — the two settings files keep the lead's chats small by turning
+  off what it never uses. A new Claude Code tool or skill that shows up in the lead's
+  chats is measured, then added to the files.
+- **Repos join by row** — `policy.toml.tmpl` splices each enabled layer's
+  `factory-repos.toml.tmpl`, then `~/.config/orca-factory/repos.local.toml`, an
+  untracked file on the machine. A tracked fragment names public repos only; a private
+  repo's row, and the `[rates]` table, go in `repos.local.toml`, so no tracked file
+  names a private repo or holds a cost figure. A row takes effect at the next
+  `apploi -c`, and only for a repo Orca lists. A repo with no row takes no job and no
+  upkeep; a repo given a row in both a fragment and `repos.local.toml` is a TOML error
+  that stops every script until one row goes. `doctor.nu --repo <owner>/<name>` prints
+  what a repo lacks before it joins. `personal`'s fragment holds the dotfiles row only:
+  it takes no job at all, and upkeep only reports on it. Its pins detector finds no pin
+  there, since the mise pins render from `dot_config/mise/config.toml.tmpl`; the
+  security detector is silent in any repo whose Dependabot alerts are off, which the
+  doctor warns of.
+- **The push guard** — once per clone the factory works in, on either OS, by hand: it
+  goes in the clone's own config, which its worktrees share.
+
+  ```bash
+  git -C <clone> config hook.factory-guard-push.event pre-push
+  git -C <clone> config hook.factory-guard-push.command '~/.config/orca-factory/guard-push'
+  ```
+- **Your side** — the digest is posted on the `Factory digest` item when something
+  changed since the last one, and on the week's first run; the factory's own asks
+  arrive on the `Factory health` item. `nu ~/.config/orca-factory/upkeep.nu hold on`
+  pauses intake, upkeep, the digest and the sweep's detectors (`hold off` lets them go,
+  `hold status` reads it); jobs already running carry on. After 7 days a hold fails the
+  doctor until `hold on` is run again.
+- **Changing the definition** — edit the source, commit and push to `main`, then run
+  `apploi -c` on each machine; until then that machine keeps the old text. After a lead
+  skill changes, `/clear` the bot's Home chat if it has loaded that skill.
+- **Recovery** — `chezmoi diff --recursive ~/.orca/bots/munt-machine` shows what the
+  bot or Orca changed (without `--recursive` a folder prints nothing). Copy a wanted
+  edit into the source by hand — never `chezmoi re-add` here, which would adopt
+  whatever the bot wrote, unread — then run
+  `chezmoi apply --force ~/.orca/bots/munt-machine`. A bot deleted and re-created needs
+  that `--force` once.
+
 ### Adding a new layer or overlay
 
 To add a layer named `<name>` — in-repo, overlay, or both:
 
 1. **Modules** — `modules/<name>/darwin.nix` and/or `home.nix` (in-repo), or
-   `overlays/<name>/{darwin,home}.nix` (overlay clone). Either file may be omitted.
+   `overlays/<name>/{darwin,home}.nix` (overlay clone). Either file may be omitted. A
+   layer with no Nix module at all goes in the flake's `moduleLessLayers` list, or each
+   rebuild warns that its name may be a typo.
 2. **Ignore manifest** — `.chezmoilayers/<name>.ignore` listing the targets and externals
    that layer owns, so they're skipped (and the externals not fetched) when it's off.
 3. **Layer scripts** (optional) — `.chezmoiscripts/<name>/`; they derive their layer name
@@ -250,7 +315,11 @@ To add a layer named `<name>` — in-repo, overlay, or both:
    evaluated as templates, so they can resolve machine-local secrets. In-repo
    fragments are read from the source tree (so they work on Windows too) and are
    spliced before overlay fragments, so an overlay wins a key both set — e.g. the
-   `personal` layer's Opus `model` yields to a work overlay's pin.
+   `personal` layer's Opus `model` yields to a work overlay's pin. A layer dir can
+   also provide a `factory-repos.toml.tmpl`: the Orca factory's `[owners]` and
+   `[repos]` rows, spliced into `~/.config/orca-factory/policy.toml` in the same order.
+   Unlike a settings key, a row two fragments both give is not a win but a TOML error.
+   It names public repos only (see [The Orca factory](#the-orca-factory)).
 6. **Verify** — in-repo layers with a `modules/<name>/` dir get a `test-<name>` fixture automatically:
    `nix eval ~/.config/nix-darwin#darwinConfigurations.test-<name>.system.drvPath`.
 7. **Enable it** — add `<name>` to `layers` (overlays as `name=url` pairs) in
@@ -370,8 +439,8 @@ provisioned with **winget** and **mise** instead of Nix.
   applies on Windows too — settings.json (with the rtk hook, unix statusline, and
   `/tmp` gated to macOS), the global CLAUDE.md, the portable `create-skill` skill, the Windows-only
   `maintenance` skill (`apploi` plus a read-only health check),
-  (with the `personal` layer on) the `steam` and `character` skills, and (with the `gpd-win-max-2`
-  layer on) the `tune-game` skill;
+  (with the `personal` layer on) the `steam` and `character` skills, (with the `gpd-win-max-2`
+  layer on) the `tune-game` skill, and (with the `factory` layer on) the `factory-worker` skill;
   the bash statusline, the agent-browser symlink, and the skills whose CLI only the
   Mac profile provides (the `gh stack` extension, `wt`) stay Mac-only via
   `.chezmoiignore`.

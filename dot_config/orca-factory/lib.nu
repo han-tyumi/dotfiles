@@ -2795,29 +2795,34 @@ export def routing-fit [jobs: list<any>, facts: record]: nothing -> record {
 
 # The footer's two rates: Fable's list-price dollars per `fableWeekly` point used in the 7 days,
 # and the other models' per point of `weekly` minus half of `fableWeekly`, as {rates, fable_text,
-# other_text}. With no `fable_point` both are `no rate`, beside the points used and the dollars
-# when any point was used, for the owner's first reading; with no points used a rate is `no
-# reading`, and with a model the Snapshot does not price, `no price`.
+# other_text}. The dollars leave out each sum of a model the Snapshot does not price, and the
+# text says how many it left out. With no `fable_point` both are `no rate`, beside the points
+# used and the dollars when any point was used, for a first reading; with no points used a rate
+# is `no reading`.
 def fit-footer [facts: record]: nothing -> record {
   let from = $facts.now - 7day
   let used = {|reading| if $reading == null { 0 } else { points-used $reading.points $from $facts.now } }
   let fable_points = do $used $facts.usage.fable_weekly?
   let other_points = (do $used $facts.usage.weekly?) - $fable_points / 2
-  let dollars = {|is_fable|
+  let priced = {|is_fable|
     let sums = $facts.all_tokens | where {|sum| ((model-family ($sum.model | default "")) == "fable") == $is_fable }
-    sums-dollars $sums $facts.snapshot
+    let each_dollars = $sums | each {|sum| {dollars: (sum-dollars $sum $facts.snapshot)} } | get -o dollars
+    {dollars: ($each_dollars | compact | append 0 | math sum), unpriced: ($each_dollars | where {|dollars| $dollars == null } | length)}
   }
-  let rate = {|amount, points| if $facts.fable_point == null or $amount == null or $points <= 0 { null } else { $amount / $points } }
+  let rate = {|amount, points| if $facts.fable_point == null or $points <= 0 { null } else { $amount.dollars / $points } }
   let text = {|amount, points|
+    let left_out = match $amount.unpriced { 0 => null, 1 => "1 unpriced sum left out", _ => $"($amount.unpriced) unpriced sums left out" }
     if $facts.fable_point == null {
       let shown = if ($points mod 1) == 0 { $points | into int } else { $points | math round --precision 1 }
-      if $points > 0 { $"no rate \(($shown) points used, (dollars-text $amount)\)" } else { "no rate" }
-    } else if $points <= 0 { "no reading" } else if $amount == null { "no price" } else {
-      $amount / $points | math round --precision 3 | into string
+      let notes = [$"($shown) points used" (dollars-text $amount.dollars) $left_out] | compact | str join ", "
+      if $points > 0 { $"no rate \(($notes)\)" } else { "no rate" }
+    } else if $points <= 0 { "no reading" } else {
+      let shown = $amount.dollars / $points | math round --precision 3 | into string
+      if $left_out == null { $shown } else { $"($shown) \(($left_out)\)" }
     }
   }
-  let fable = do $dollars true
-  let other = do $dollars false
+  let fable = do $priced true
+  let other = do $priced false
   {
     rates: {fable_rate: (do $rate $fable $fable_points), other_rate: (do $rate $other $other_points)}
     fable_text: (do $text $fable $fable_points), other_text: (do $text $other $other_points)

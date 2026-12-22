@@ -41,12 +41,20 @@
           ]) layers
         );
 
-      # A layer is "known" if it has a module dir in either root. A typo in
-      # machine.layers otherwise contributes nothing silently while the rebuild
-      # still reports success, so warn (don't fail) when one resolves to neither.
+      # Layers that gate only chezmoi targets, through their .chezmoilayers/ manifest,
+      # and so ship no Nix modules.
+      moduleLessLayers = [
+        "factory"
+        "gpd-win-max-2"
+      ];
+
+      # A layer is "known" if it has a module dir in either root or is module-less.
+      # A typo in machine.layers otherwise contributes nothing silently while the
+      # rebuild still reports success, so warn (don't fail) when one is neither.
       knownLayer =
         name:
-        builtins.pathExists (./modules + "/${name}")
+        builtins.elem name moduleLessLayers
+        || builtins.pathExists (./modules + "/${name}")
         || builtins.pathExists (./overlays + "/${name}");
 
       mkSystem =

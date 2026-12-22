@@ -182,6 +182,21 @@ def newest-release [context: record, source: string]: nothing -> record {
   {tag: ($listed | get -o 0.tagName), problem: null}
 }
 
+# Whether a repo's clone is at the default head: checked out at its commit, or on the default
+# branch with no change to a tracked file and only local commits on top of the head, as when
+# you commit straight to the default branch. `facts` is {repo, head, clone}.
+def at-default-head [context: record, facts: record]: nothing -> bool {
+  let clone = $facts.clone
+  let at = run-ext $context.git ["-C" $clone rev-parse HEAD]
+  if $at.exit_code != 0 { error make {msg: $"git rev-parse HEAD failed in ($clone): ($at.stderr | one-line)"} }
+  if ($at.stdout | str trim) == $facts.head.sha { return true }
+  let branch = run-ext $context.git ["-C" $clone symbolic-ref "--quiet" "--short" HEAD]
+  if $branch.exit_code != 0 or ($branch.stdout | str trim) != $facts.head.default_branch { return false }
+  let changes = run-ext $context.git ["-C" $clone status "--porcelain" "--untracked-files=no"]
+  if $changes.exit_code != 0 or ($changes.stdout | str trim) != "" { return false }
+  (run-ext $context.git ["-C" $clone merge-base "--is-ancestor" $facts.head.sha HEAD]).exit_code == 0
+}
+
 # What the `pins` detector finds in a repo's clone, which it reads only while the clone is at
 # the default head. `facts` is {repo, head, clone}: the head as `read-heads` gives it and the
 # clone's path. A pin counts only from a file git tracks in the clone and that has no local
@@ -191,9 +206,7 @@ def newest-release [context: record, source: string]: nothing -> record {
 def pin-findings [context: record, facts: record]: nothing -> list<any> {
   let clone = $facts.clone
   let note = {|key, line| [{repo: $facts.repo, kind: pins, key: $key, line: $line, values: null}] }
-  let at = run-ext $context.git ["-C" $clone rev-parse HEAD]
-  if $at.exit_code != 0 { error make {msg: $"git rev-parse HEAD failed in ($clone): ($at.stderr | one-line)"} }
-  if ($at.stdout | str trim) != $facts.head.sha {
+  if not (at-default-head $context $facts) {
     let short = $facts.head.sha | str substring 0..11
     return (do $note $"skipped:($short)" $"pins: skipped, ($clone) is not at ($facts.head.default_branch)")
   }

@@ -116,6 +116,19 @@ settings live in `%APPDATA%\Orca`. To match the Mac on a profile with no
 `profiles\local-default\orca-data.json` there before launching, then run
 `orca plugin install stablyai.orca-catppuccin-theme` for the theme it selects.
 
+With the `factory` layer on, this machine also runs the Orca factory: the
+**Munt Machine** bot and its scripts under `~/.config/orca-factory` (the
+`AGENTS.md` section "The Orca factory" says how it is built, how a repo joins, the
+push guard each clone needs by hand, and how to recover the bot's files). Orca starts
+the factory's scheduled checks without your shell, so `nu` and `gh` must resolve in a
+new shell and Orca must be restarted after a PATH change.
+`nu ~/.config/orca-factory/doctor.nu` checks the setup read-only, and
+`nu ~/.config/orca-factory/upkeep.nu hold on` pauses the factory's own starts until
+`hold off`.
+
+The global git ignore lists `NUL`: on Windows Orca's agent hook can leave a file of that
+name in a session's working folder.
+
 Tailscale is a winget package, as on the Mac: it lets Orca Mobile reach this machine
 off-LAN through its 100.x address. Sign in once with `tailscale up`.
 

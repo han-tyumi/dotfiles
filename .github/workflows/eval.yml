@@ -152,8 +152,9 @@ jobs:
 
       # The policy template reads the layerList the init above wrote, and the bot's
       # settings template reads the home path; render both from the checkout root and
-      # have nu parse what came out, with the settings files that keep the bot's chats
-      # small checked for the keys they exist to carry.
+      # have nu parse what came out, with the policy's rows checked against the keys and
+      # values the scripts know, and the settings files that keep the bot's chats small
+      # checked for the keys they exist to carry.
       - name: Render and parse the factory's policy and bot settings
         shell: pwsh
         run: |
@@ -163,8 +164,8 @@ jobs:
 
           chezmoi --source "$PWD" execute-template --file dot_config/orca-factory/policy.toml.tmpl | Set-Content rendered-factory/policy.toml
           if ($LASTEXITCODE) { throw "policy.toml render failed" }
-          nu --no-config-file -c 'open --raw rendered-factory/policy.toml | from toml | ignore'
-          if ($LASTEXITCODE) { throw "rendered policy.toml does not parse as TOML" }
+          nu --no-config-file .github/scripts/policy-rows.nu rendered-factory/policy.toml
+          if ($LASTEXITCODE) { throw "rendered policy.toml does not parse, or a row holds an unknown key or value" }
 
           chezmoi --source "$PWD" execute-template --file "$botSource/settings.json.tmpl" | Set-Content rendered-factory/settings.json
           if ($LASTEXITCODE) { throw "settings.json render failed" }

@@ -947,6 +947,23 @@ def weekly-cases []: nothing -> list<any> {
       assert equal ($run.detector.findings | get line) [$"pins: skipped, ($clone) is not at main"]
       assert not ($run.calls | any {|call| $call starts-with $"mise outdated --bump --json --no-global -C ($clone)" })
     }}
+    {name: "detect --kind pins: a clean clone on the default branch only ahead of its head is read; a dirty or diverged one is skipped", run: {||
+      let moved = {call: $"git -C ($clone) rev-parse HEAD", replies: [(reply $"($OTHER_SHA)\n")]}
+      let on_main = {call: $"git -C ($clone) symbolic-ref --quiet --short HEAD", replies: [(reply "main\n")]}
+      let clean = {call: $"git -C ($clone) status --porcelain --untracked-files=no", replies: [(reply "")]}
+      let ahead = {call: $"git -C ($clone) merge-base --is-ancestor ($SHA) HEAD", replies: [(reply "")]}
+      let read = run-detect [detect "--check" "--kind" pins] ((behind-options) | insert answers [$moved $on_main $clean $ahead])
+      assert equal [$read.exit_code $read.printed.0.due] [0 true] $read.stderr
+      assert ($read.calls | any {|call| $call == $"git -C ($clone) merge-base --is-ancestor ($SHA) HEAD" })
+      let dirty = {call: $"git -C ($clone) status --porcelain --untracked-files=no", replies: [(reply " M mise.toml\n")]}
+      let diverged = {call: $"git -C ($clone) merge-base --is-ancestor ($SHA) HEAD", replies: [(reply "" 1)]}
+      let elsewhere = {call: $"git -C ($clone) symbolic-ref --quiet --short HEAD", replies: [(reply "topic\n")]}
+      for answers in [[$moved $on_main $dirty $ahead] [$moved $on_main $clean $diverged] [$moved $elsewhere $clean $ahead]] {
+        let skipped = run-detect [detect "--check" "--kind" pins] ((behind-options) | insert answers $answers)
+        assert equal [$skipped.exit_code $skipped.printed.0.due] [1 false]
+        assert equal ($skipped.detector.findings | get line) [$"pins: skipped, ($clone) is not at main"]
+      }
+    }}
     {name: "detect --kind pins: a mise config this machine does not trust is a line, never a failure or a trust", run: {||
       let refused = {call: $"mise outdated --bump --json --no-global -C ($clone)", replies: [(reply "" 1 ('mise ERROR Config files in C:\Users\dev\widgets\mise.toml are not trusted.' + "\n"))]}
       let run = run-detect [detect "--check" "--kind" pins] {answers: [$refused]}
@@ -1816,9 +1833,12 @@ def fit-cases []: nothing -> list<any> {
       let footer = $first_reading.table | where {|line| $line starts-with "Footer" } | first
       assert equal $footer "Footer, account-wide, at list price: Fable dollars per fableWeekly point: no rate (4 points used, $50.00); other models' dollars per point of weekly minus half of fableWeekly: no rate (18 points used, $25.00)."
       assert equal $first_reading.footer {fable_rate: null, other_rate: null}
-      let unpriced = routing-fit [] (fit-facts {usage: $usage, all_tokens: ($all_tokens | append (token-sum (session-id 7) {model: mystery}))})
-      assert equal $unpriced.footer {fable_rate: 12.5, other_rate: null}
-      assert ($unpriced.table | any {|line| $line =~ 'fableWeekly: no price\.$' })
+      let mystery = [(token-sum (session-id 7) {model: mystery}) (token-sum (session-id 8) {model: mystery})]
+      let unpriced = routing-fit [] (fit-facts {usage: $usage, all_tokens: ($all_tokens ++ $mystery)})
+      assert equal [$unpriced.footer.fable_rate ($unpriced.footer.other_rate | math round --precision 6)] [12.5 1.388889]
+      assert ($unpriced.table | any {|line| $line =~ 'fableWeekly: 1\.389 \(2 unpriced sums left out\)\.$' }) ($unpriced.table | str join "\n")
+      let first_unpriced = routing-fit [] (fit-facts {usage: $usage, all_tokens: ($all_tokens | append $mystery.0), fable_point: null})
+      assert ($first_unpriced.table | any {|line| $line =~ 'fableWeekly: no rate \(18 points used, \$25\.00, 1 unpriced sum left out\)\.$' }) ($first_unpriced.table | str join "\n")
     }}
     {name: "routing-fit: ten strong jobs on a costly row propose a paired trial; a review row never is too strong", run: {||
       let review = fit-dispatch rev {role: review, row: light, model: opus, effort: medium}
