@@ -541,6 +541,26 @@ def check-intake [context: record]: nothing -> list<any> {
   $alive ++ $dropped
 }
 
+# Upkeep is alive: each detector whose automation is enabled has not failed three times in a
+# row, and while `Factory upkeep` is enabled the weekly `pins` ran within 8 days (`detector-health`).
+def check-upkeep [context: record]: nothing -> list<any> {
+  let enabled = bot-automations $context | where {|entry| $entry.enabled }
+  mut findings = []
+  for detector in ($DETECTOR_AUTOMATIONS | transpose kind automation) {
+    let automation = $enabled | where {|entry| $entry.name == $detector.automation } | get -o 0
+    if $automation == null { continue }
+    let file = $"($context.state)/upkeep/($detector.kind).json"
+    let read = if ($file | path exists) { try { open --raw $file | from json } catch { null } } else { {} }
+    if ($read | describe) !~ '^record' {
+      $findings = $findings | append (failure $"the upkeep state ($file) does not parse")
+      continue
+    }
+    let facts = {detector: $read, automation: ($automation | select created_at last_run_at), now: (date now)}
+    for line in (detector-health $detector.kind $facts) { $findings = $findings | append (failure $line) }
+  }
+  $findings
+}
+
 # The owner's hold is under 7 days old: `hold on` again starts the 7 days over.
 def check-hold [context: record]: nothing -> list<any> {
   let file = $"($context.state)/hold"
@@ -605,6 +625,7 @@ const CHECKS = [
   ["11" check-automations true] ["12" check-open-workers true] ["13" check-policy true]
   ["14" check-adapters true] ["15" check-bash false] ["16" check-stuck-runs true] ["17" check-event-rules false]
   ["18" check-alerts true] ["19" check-events true] ["20" check-send-help false] ["21" check-hold false]
+  ["22" check-upkeep true]
   ["23a" check-routing-lint true] ["23b" check-model-efforts true] ["23d" check-effort-settings true]
   ["23e" check-lead-pair true] ["23f" check-ran-off-row true] ["23g" check-proof false] ["23h" check-gate-reading false]
   ["24" check-standing true] ["25" check-waiting-chats true]
@@ -637,6 +658,7 @@ def run-check [name: string, context: record]: nothing -> list<any> {
     "check-adapters" => (check-adapters $context)
     "check-bash" => (check-bash $context)
     "check-alerts" => (check-alerts $context)
+    "check-upkeep" => (check-upkeep $context)
     "check-events" => (check-events $context)
     "check-send-help" => (check-send-help $context)
     "check-effort-settings" => (check-effort-settings $context)

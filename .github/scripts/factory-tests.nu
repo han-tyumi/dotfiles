@@ -1064,6 +1064,17 @@ const REPLAYED = [
 ]
 const NOTE = "note n=1 path=C:/notes/1.md"
 const IMPLEMENTING = [$JOB "dispatch k=1 role=implement row=standard"]
+
+# The answers for the fixture's default head, whose workflow `CI` failed long ago, in place of the
+# sweep's answer of no runs.
+const RED_HEAD = {
+  "gh run list": {
+    stdout: '[{"databaseId":7,"conclusion":"failure","status":"completed","workflowName":"CI","updatedAt":"2026-01-05T09:00:00Z","url":"https://github.com/octo-dev/widgets/actions/runs/7","headSha":"e3ad797ab72d16355959e26967a471e0022c642b"}]'
+    stderr: "", exit_code: 0
+  }
+  "gh run view 7 ": {stdout: '{"jobs":[{"name":"test","conclusion":"failure"}]}', stderr: "", exit_code: 0}
+  "gh issue list": {stdout: "[]", stderr: "", exit_code: 0}
+}
 const PLANNING = [$JOB "dispatch k=1 role=plan row=job"]
 const PLAN = "report k=1 role=plan path=C:/work/1-plan.md recommend=standard slices=0"
 const PLANNED = [...$PLANNING $PLAN]
@@ -2417,7 +2428,7 @@ def with-usage [folder: string, reading_commands: list<list<string>>]: list<stri
 
 const READS = [
   "orca bot item show" "orca bot item list" "orca bot chats" "orca bot work list" "orca repo list" "orca orchestration worker-show" "orca automations list"
-  "gh api " "gh issue view" "gh pr view" "gh pr checks" "chezmoi verify"
+  "gh api " "gh issue view" "gh pr view" "gh pr checks" "chezmoi verify" "gh run list" "gh run view" "gh issue list"
 ]
 
 # Runs a `factory.nu` subcommand against the stand-in, in a folder of its own.
@@ -2453,6 +2464,7 @@ def run-factory [arguments: list<string>, options: record = {}]: nothing -> reco
   }
   let script = if ($options.from_copy? | default false) {
     cp ($FACTORY | path dirname | path join lib.nu) $folder
+    if "upkeep.nu" not-in ($options.files? | default {}) { cp ($FACTORY | path dirname | path join upkeep.nu) $folder }
     let original = open --raw $FACTORY
     let text = $original | str replace "const START_WAIT = 10sec" "const START_WAIT = 0sec"
       | str replace "const SENT_REPORT_WAIT = 5sec" "const SENT_REPORT_WAIT = 0sec"
@@ -2581,7 +2593,7 @@ def upkeep-cases []: nothing -> list<any> {
     [name arguments part];
     ["detect, checking" [detect "--check"] detect]
     ["detect, applying" [detect "--apply"] detect]
-    ["detect, one kind" [detect "--apply" "--kind" ci-red "--dry-run"] detect]
+    ["detect, a weekly kind" [detect "--apply" "--kind" pins "--dry-run"] "detect --kind pins"]
     ["detect, with no flag" [detect] detect]
     ["digest" [digest] digest]
     ["digest, checking" [digest "--check"] digest]
@@ -6495,7 +6507,7 @@ def run-doctor [arguments: list<string>, options: record = {}]: nothing -> recor
     $file.text | save $"($state)/health/($file.name)"
   }
   for file in ($options.state_files? | default {} | transpose name text) {
-    mkdir $state
+    mkdir ($"($state)/($file.name)" | path dirname)
     $file.text | save $"($state)/($file.name)"
     let age = $options.state_ages? | default {} | get -o $file.name
     if $age != null { touch --modified --timestamp ((date now) - $age) $"($state)/($file.name)" }
@@ -6677,7 +6689,7 @@ def doctor-cases []: nothing -> list<any> {
         "12. could not run: orca exited 1: down" "14. could not run: orca exited 1: down"
         "16. could not run: orca exited 1: down" "17. could not run: orca exited 1: down"
         "18. could not run: gh api user failed: down"
-        "19. could not run: gh api user failed: down" "23b. could not run: orca exited 1: down"
+        "19. could not run: gh api user failed: down" "22. could not run: orca exited 1: down" "23b. could not run: orca exited 1: down"
         "23f. could not run: orca exited 1: down" "23g. could not run: orca --version failed: down"
         "24. could not run: orca exited 1: down" "25. could not run: orca exited 1: down"
         "26. warning: branch protection was not read: gh api user failed: down" "27. could not run: gh api user failed: down"
@@ -6718,6 +6730,29 @@ def doctor-cases []: nothing -> list<any> {
       ]
       let unparsed = run-doctor [] ($enabled | merge {state_files: {"intake.json": "{"}})
       assert equal ($unparsed.lines | where {|line| $line starts-with "9." }) [$"9. the intake state ($unparsed.state)/intake.json does not parse"]
+    }}
+    {name: "doctor: check 22 holds each detector under three failures in a row while its automation is enabled", run: {||
+      let enable = {|names| {automations: {|entries| $entries | each {|entry| if $entry.name in $names { $entry | update enabled true } else { $entry } } }} }
+      let lines_of = {|options| run-doctor [] $options | get lines | where {|line| $line starts-with "22." } }
+      let error = "octo-dev/widgets: gh api graphql failed: HTTP 502"
+      let failing = {"upkeep/ci-red.json": ({consecutive_errors: 3, last_error: $error} | to json)}
+      assert equal (do $lines_of {state_files: $failing}) []
+      let swept = do $enable ["Factory sweep"]
+      assert equal (do $lines_of ($swept | merge {state_files: $failing})) [$"22. upkeep ci-red failed 3 times in a row: ($error)"]
+      assert equal (do $lines_of ($swept | merge {state_files: {"upkeep/ci-red.json": ({consecutive_errors: 2, last_error: $error} | to json)}})) []
+      let unparsed = run-doctor [] ($swept | merge {state_files: {"upkeep/security.json": "{"}})
+      assert equal ($unparsed.lines | where {|line| $line starts-with "22." }) [$"22. the upkeep state ($unparsed.state)/upkeep/security.json does not parse"]
+      let fresh = do $enable ["Factory upkeep"]
+      assert equal (do $lines_of ($fresh | merge {state_files: $failing})) []
+      let ran_at = ((date now) - 1hr | into int) // 1_000_000
+      let weekly = {automations: {|entries| $entries | each {|entry|
+        if $entry.name == "Factory upkeep" { $entry | update enabled true | upsert lastRunAt $ran_at } else { $entry }
+      } }}
+      assert equal (do $lines_of ($weekly | merge {state_files: $failing})) ["22. upkeep pins has never run"]
+      let ran = {|age| {"upkeep/pins.json": ({last_run: ((date now) - $age | format date "%Y-%m-%dT%H:%M:%S%:z"), consecutive_errors: 0} | to json)} }
+      assert equal (do $lines_of ($weekly | merge {state_files: (do $ran 2day)})) []
+      let old = (date now) - 9day
+      assert equal (do $lines_of ($weekly | merge {state_files: (do $ran 9day)})) [$"22. upkeep pins has not run since ($old | format date '%Y-%m-%d')"]
     }}
     {name: "doctor: check 9 names each claim intake dropped, whether or not its automation is enabled", run: {||
       let url = "https://github.com/octo-dev/widgets/issues/5"
@@ -6896,7 +6931,10 @@ def doctor-cases []: nothing -> list<any> {
       assert equal $moved.lines [
         "11. Factory intake differs in precheck, grace: run provision.nu" "11. Factory digest differs in rrule, results_to: run provision.nu"
       ] $moved.stderr
-      let other_settings = run-doctor [] {automations: {|entries| $entries | update 2.missedRunGraceMinutes 60 | update 2.enabled true }}
+      let pins_ran = {"upkeep/pins.json": ({last_run: (date now | format date "%Y-%m-%dT%H:%M:%S%:z")} | to json)}
+      let other_settings = run-doctor [] {
+        automations: {|entries| $entries | update 2.missedRunGraceMinutes 60 | update 2.enabled true }, state_files: $pins_ran
+      }
       assert equal [$other_settings.exit_code $other_settings.lines] [0 []] $other_settings.stderr
       let no_bot = run-doctor [] {answers: [{call: "orca bot list", replies: [(accepted {bots: []})]}]}
       assert equal ($no_bot.lines | where {|line| $line starts-with "11. " }) ["11. could not run: Orca has no bot named Munt Machine: run provision.nu"]
@@ -7693,6 +7731,7 @@ def run-sweep [flag: string, steps: list<any>, options: record = {}]: nothing ->
     "orca bot item list": (accepted {items: [{number: 12} (item-row $standing)]})
     "orca bot item show 3": (item-page $standing)
     "orca bot chats": (accepted {chats: $chats})
+    "gh run list": (reply "[]")
   } | merge ($options.answers? | default {})
   let files = {"state/sweep.json": (swept-text)} | merge ($options.files? | default {}) | transpose name text
     | where text != null | reduce --fold {} {|file, files| $files | insert $file.name $file.text }
@@ -8301,6 +8340,81 @@ def health-cases []: nothing -> list<any> {
       let lines = health-file-in $broken doctor.json | get lines
       assert equal ($lines | length) 1
       assert ($lines.0 starts-with "factory.nu stalled failed: ") $lines.0
+    }}
+    {name: "sweep --check: the ci-red detector's precheck every run, the security one's once a day, none under the hold", run: {||
+      let quiet = {states: {ctx_1: working}}
+      let graphql_count = {|run| $run.calls | where {|call| $call starts-with "gh api graphql" } | length }
+      let clean = run-sweep "--check" $IMPLEMENTING $quiet
+      assert equal [$clean.exit_code (do $graphql_count $clean)] [1 2] $clean.stderr
+      assert equal (open $"($clean.folder)/state/sweep.json").security_on (date now | format date "%Y-%m-%d")
+      let checked_today = {health_at: ((date now) - 1min | format date "%Y-%m-%dT%H:%M:%S%:z"), security_on: (date now | format date "%Y-%m-%d")} | to json
+      let again = run-sweep "--check" $IMPLEMENTING ($quiet | insert files {"state/sweep.json": $checked_today})
+      assert equal [$again.exit_code (do $graphql_count $again)] [1 1]
+      let red = run-sweep "--check" $IMPLEMENTING ($quiet | merge {row: {maintenance: issues}, answers: $RED_HEAD})
+      assert equal [$red.exit_code (do $graphql_count $red)] [0 1] $red.stderr
+      assert equal (open $"($red.folder)/state/sweep.json").security_on? null
+      let held = run-sweep "--check" $IMPLEMENTING ($quiet | merge {answers: $RED_HEAD, files: {"state/hold": "Held.\n"}})
+      assert equal [$held.exit_code (do $graphql_count $held)] [1 0]
+      assert not ($"($held.folder)/state/upkeep" | path exists)
+      let broken = run-sweep "--check" $IMPLEMENTING ($quiet | insert files {"state/upkeep/ci-red.json": "{"})
+      assert equal [$broken.exit_code (do $graphql_count $broken)] [1 1]
+      let ending = {|code| {from_copy: true, files: {"upkeep.nu": $"def --wrapped main [...arguments: string] { exit ($code) }\n"}} }
+      assert equal (run-sweep "--check" $IMPLEMENTING ($quiet | merge (do $ending 1))).exit_code 1
+      let crashed = run-sweep "--check" $IMPLEMENTING ($quiet | merge (do $ending 2))
+      assert equal [$crashed.exit_code (open $"($crashed.folder)/state/sweep.json").security_on?] [1 null]
+      let recorded = open $"($crashed.folder)/state/upkeep/ci-red.json"
+      assert equal $recorded {last_error: "upkeep.nu detect --kind ci-red exited 2: exit 2", consecutive_errors: 1}
+      let security_found = {
+        from_copy: true
+        files: {"upkeep.nu": 'def --wrapped main [...arguments: string] { exit (if "security" in $arguments { 0 } else { 1 }) }'}
+      }
+      let found = run-sweep "--check" $IMPLEMENTING ($quiet | merge $security_found)
+      assert equal [$found.exit_code (open $"($found.folder)/state/sweep.json").security_on?] [0 null]
+      let failed_line = '{"due":false,"open":0,"reported":0,"failed":1}'
+      let security_failed = {
+        from_copy: true
+        files: {"upkeep.nu": $"def --wrapped main [...arguments: string] {\n  print '($failed_line)'\n  exit 1\n}\n"}
+      }
+      let failed = run-sweep "--check" $IMPLEMENTING ($quiet | merge $security_failed)
+      assert equal [$failed.exit_code (open $"($failed.folder)/state/sweep.json").security_on?] [1 null]
+    }}
+    {name: "sweep --apply: runs ci-red and, once a day, security, and prints a detector only when it did something", run: {||
+      let quiet = {states: {ctx_1: working}}
+      let clean = run-sweep "--apply" $IMPLEMENTING $quiet
+      assert equal ($clean.stdout | lines | each { from json }) [{done: nothing}] $clean.stderr
+      assert equal (open $"($clean.folder)/state/sweep.json").security_on (date now | format date "%Y-%m-%d")
+      assert ($"($clean.folder)/state/upkeep/security.json" | path exists)
+      let checked_today = {health_at: ((date now) - 1min | format date "%Y-%m-%dT%H:%M:%S%:z"), security_on: (date now | format date "%Y-%m-%d")} | to json
+      let again = run-sweep "--apply" $IMPLEMENTING ($quiet | insert files {"state/sweep.json": $checked_today})
+      assert equal ($again.calls | where {|call| $call starts-with "gh api graphql" } | length) 1
+      assert not ($"($again.folder)/state/upkeep/security.json" | path exists)
+      let red = run-sweep "--apply" $IMPLEMENTING ($quiet | insert answers $RED_HEAD)
+      assert equal ($red.stdout | lines | each { from json }) [{done: detect, kind: ci-red, opened: 0, reported: 1}] $red.stderr
+      assert equal $red.changes []
+      let held = run-sweep "--apply" $IMPLEMENTING ($quiet | merge {answers: $RED_HEAD, files: {"state/hold": "Held.\n"}})
+      assert equal ($held.stdout | lines | each { from json }) [{done: nothing}] $held.stderr
+      assert not ($"($held.folder)/state/upkeep" | path exists)
+      let broken = run-sweep "--apply" $IMPLEMENTING ($quiet | insert files {"state/upkeep/ci-red.json": "{"})
+      let printed = $broken.stdout | lines | each { from json }
+      assert equal [$broken.exit_code ($printed | get done) ($printed | get part)] [1 [failed] ["detect ci-red"]]
+      let opened_line = '{"repo":"octo-dev/widgets","kind":"security","key":"3","done":"opened","url":"u"}'
+      let partly = {
+        from_copy: true
+        files: {"upkeep.nu": $"def --wrapped main [...arguments: string] {\n  if \"security\" in $arguments { print '($opened_line)' }\n  exit 1\n}\n"}
+      }
+      let failing = run-sweep "--apply" $IMPLEMENTING ($quiet | merge $partly)
+      let lines = $failing.stdout | lines | each { from json }
+      assert equal ($lines | select part opened reported) [
+        {part: "detect ci-red", opened: 0, reported: 0} {part: "detect security", opened: 1, reported: 0}
+      ] $failing.stderr
+      assert equal (open $"($failing.folder)/state/sweep.json").security_on? null
+      assert not ($"($failing.folder)/state/upkeep" | path exists)
+      let security_fails = {
+        from_copy: true
+        files: {"upkeep.nu": 'def --wrapped main [...arguments: string] { exit (if "security" in $arguments { 1 } else { 0 }) }'}
+      }
+      let ci_clean = run-sweep "--apply" $IMPLEMENTING ($quiet | merge $security_fails)
+      assert equal (open $"($ci_clean.folder)/state/sweep.json").security_on? null $ci_clean.stdout
     }}
     {name: "sweep --check: a health file while the Factory health item has no open ask, or a doctor run due, exits 0", run: {||
       let quiet = {states: {ctx_1: working}, files: $DOCTOR_FILE}

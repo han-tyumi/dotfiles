@@ -1821,6 +1821,254 @@ export def is-claim-item [item: record, claimed_at: datetime]: nothing -> bool {
   not $item.closed or $item.closed_at? == null or $item.closed_at >= $claimed_at
 }
 
+# The automation that runs each detector, whose being enabled makes doctor check 22 watch it.
+export const DETECTOR_AUTOMATIONS = {
+  "ci-red": "Factory sweep", security: "Factory sweep", pins: "Factory upkeep", routing: "Factory upkeep"
+  digest: "Factory digest"
+}
+
+# How long a failed run on a default head waits before it counts, so the owner can mend
+# their own push first.
+const RED_AFTER = 30min
+
+# How a title of each upkeep kind names its key.
+const KEY_PATTERNS = {
+  "ci-red": 'red at ([0-9a-f]{12})$', pins: 'week ([0-9]{4}-W[0-9]{2})$', security: '^\[factory:security\] alert ([0-9]+):'
+}
+
+# The patterns each value of an upkeep issue must match before it is written into one.
+const UPKEEP_VALUES = {
+  sha: '^[0-9a-f]{40}$', branch: '^[A-Za-z0-9._/-]{1,100}$', job: '^[A-Za-z0-9 ._()/,:&-]{1,80}$'
+  run_id: '^[0-9]{1,20}$', tool: '^[A-Za-z0-9@:/._-]{1,80}$', version: '^[A-Za-z0-9._+-]{1,40}$'
+  file: '^[A-Za-z0-9._/-]{1,200}$', week: '^[0-9]{4}-W[0-9]{2}$', package: '^[A-Za-z0-9@/._-]{1,100}$'
+  ghsa: '^GHSA(-[0-9a-z]{4}){3}$', severity: '^(high|critical)$', number: '^[0-9]{1,10}$'
+}
+
+def short-sha [sha: string]: nothing -> string { $sha | str substring 0..11 }
+
+# The runs on a default head whose jobs `detect-ci-red` reads: for each workflow the newest
+# completed run on the head, when it failed. `runs` are the rows of `gh run list`, each
+# {databaseId, conclusion, status, workflowName, updatedAt, url, headSha}.
+export def red-runs [head: record, runs: list<any>]: nothing -> list<any> {
+  $runs
+  | where {|run| $run.headSha == $head.sha and $run.status == "completed" }
+  | each {|run| $run | insert finished ($run.updatedAt | into datetime) }
+  | sort-by --reverse finished
+  | uniq-by workflowName
+  | where {|run| $run.conclusion == "failure" }
+}
+
+# What the `ci-red` detector finds on a repo's default head, from its `read-heads` record.
+# `facts` is {repo, runs, jobs, now}: the rows of `gh run list` for the head, and by run id
+# the jobs of each run `red-runs` names, each {name, conclusion}. A head no check ran on is
+# a note, never an issue. A run is red when one of its jobs failed (a run whose jobs were
+# only cancelled is not) and it finished over 30 minutes ago.
+#
+# A finding is {repo, kind, key, line, values}: `values` holds what its issue is written
+# from, null for a note.
+export def detect-ci-red [head: record, facts: record]: nothing -> list<any> {
+  if not $head.has_ci { return [] }
+  let short = short-sha $head.sha
+  if not $head.head_checked {
+    return [{repo: $facts.repo, kind: ci-red, key: $"unchecked:($short)", line: $"($facts.repo): the head ($short) ran no check", values: null}]
+  }
+  let failed_jobs = {|run|
+    $facts.jobs | get -o ($run.databaseId | into string) | default [] | where {|job| $job.conclusion == "failure" } | get name
+  }
+  let red = red-runs $head $facts.runs | where {|run|
+    ($facts.now - $run.finished) > $RED_AFTER and (do $failed_jobs $run | is-not-empty)
+  }
+  if ($red | is-empty) { return [] }
+  let names = $red | each {|run| do $failed_jobs $run } | flatten | uniq
+  [{
+    repo: $facts.repo, kind: ci-red, key: $short
+    line: $"($facts.repo): ($head.default_branch) red at ($short), failed jobs: ($names | str join ', ')"
+    values: {branch: $head.default_branch, sha: $head.sha, names: $names, url: ($red | first | get url)}
+  }]
+}
+
+# What the `security` detector finds: one finding for each open Dependabot alert of high or
+# critical severity. `alerts` are those of `alert-records`.
+export def detect-security [repo: string, alerts: list<any>]: nothing -> list<any> {
+  $alerts | where {|alert| ($alert.severity | lowercase) in [high critical] } | each {|alert|
+    let number = $alert.number | into string
+    {
+      repo: $repo, kind: security, key: $number
+      line: $"($repo): Dependabot alert ($number), ($alert.severity | lowercase), on ($alert.package)"
+      values: ($alert | update severity ($alert.severity | lowercase))
+    }
+  }
+}
+
+# The open Dependabot alerts that `gh api --paginate --slurp` gives, page by page, as
+# {number, severity, ghsa, package}.
+export def alert-records [pages: any]: nothing -> list<any> {
+  let alerts = $pages | reduce --fold [] {|page, all| $all ++ $page }
+    | require-each-fields "a Dependabot alert" [number security_advisory dependency]
+  mut records = []
+  for alert in $alerts {
+    let advisory = $alert.security_advisory | require-fields "an alert's advisory" [severity ghsa_id]
+    let package = $alert.dependency.package? | require-fields "an alert's package" [name]
+    $records = $records | append {number: $alert.number, severity: $advisory.severity, ghsa: $advisory.ghsa_id, package: $package.name}
+  }
+  $records
+}
+
+# Raises unless a value written into an upkeep issue matches the pattern of its kind.
+def require-value [kind: string, value: any]: nothing -> string {
+  let text = $value | into string
+  if not ($text =~ ($UPKEEP_VALUES | get $kind)) { error make {msg: $"the ($kind) ($text | to json --raw) does not fit its pattern"} }
+  $text
+}
+
+# The title and body of the issue a finding opens, from the fixed template of its kind. Raises
+# when a value does not match its pattern, so no text from outside reaches an issue unchecked.
+export def upkeep-issue [kind: string, finding: record]: nothing -> record {
+  let values = $finding.values
+  match $kind {
+    "ci-red" => {
+      let sha = require-value sha $values.sha
+      let branch = require-value branch $values.branch
+      mut names = []
+      for name in $values.names { $names = $names | append (require-value job $name) }
+      let runs_at = $"https://github.com/($finding.repo | lowercase)/actions/runs/"
+      let url = $values.url | into string
+      if not (($url | lowercase) starts-with $runs_at) { error make {msg: $"the run ($url | to json --raw) is not a run of ($finding.repo)"} }
+      require-value run_id ($url | str substring ($runs_at | str length)..) | ignore
+      {
+        title: $"[factory:ci-red] ($branch) red at (short-sha $sha)"
+        body: ("The default branch is red at `" + $sha + "`. Failed jobs: `" + ($names | str join ", ") + "`. Run: `" + $url
+          + "`. Make it green without weakening a check.\n")
+      }
+    }
+    "pins" => {
+      let week = require-value week $finding.key
+      mut files = []
+      for file in $values.files { $files = $files | append (require-value file $file) }
+      mut pins = []
+      for pin in $values.pins {
+        let line = $"(require-value tool $pin.tool) (require-value version $pin.requested) -> (require-value version $pin.bump)"
+        $pins = $pins | append ("`" + $line + "`")
+      }
+      let major = if $values.major { "yes" } else { "no" }
+      {
+        title: $"[factory:pins] ($pins | length) pins behind, week ($week)"
+        body: ("Bump these pins in `" + ($files | str join "`, `") + "` and change nothing else.\n\nMajor: " + $major + "\n\n"
+          + ($pins | str join "\n") + "\n")
+      }
+    }
+    "security" => {
+      let number = require-value number $values.number
+      let package = require-value package $values.package
+      let severity = require-value severity $values.severity
+      let ghsa = require-value ghsa $values.ghsa
+      {
+        title: $"[factory:security] alert ($number): ($package)"
+        body: ("Dependabot alert `" + $number + "` (`" + $severity + "`) on `" + $package + "`. Advisory: `" + $ghsa
+          + "`. Move to a fixed version.\n")
+      }
+    }
+    _ => { error make {msg: $"no issue template for ($kind)"} }
+  }
+}
+
+# The key a factory issue's title gives for an upkeep kind, or null when the title is not
+# one of that kind's.
+export def title-key [kind: string, title: string]: nothing -> any {
+  if not ($title starts-with $"[factory:($kind)] ") { return null }
+  $title | parse --regex ($KEY_PATTERNS | get $kind) | get -o 0.capture0
+}
+
+# What becomes of each finding on one repo: `open` an issue, `report` it as a line, or
+# `skip` it. `facts` is {issues, opened, policy, private}: the factory's issues in the repo,
+# open and closed, each {title, state}; the issues the detector opened before, each {repo,
+# kind, key}; the repo's policy (`policy-for`); and whether the repo is private.
+#
+# A repo whose `maintenance` is not `issues` (an excluded repo's reads `report`) and a note
+# only report, and so does a security finding on a public repo: an alert's number, package
+# and advisory go into nothing public. An issue of the finding's kind whose title gives the
+# same key, open or closed, or one the detector opened for that key, skips it, so a closed
+# issue is never opened again. A finding whose values do not fit the issue template is
+# reported, its line saying why. With `max_maintenance_open` issues of that kind open,
+# counting those this run opens, the finding is reported.
+#
+# Each finding comes back with `decision`, `issue` ({title, body} for one to open, else
+# null) and `label`: whether that issue gets the intake label, its kind being in the repo's
+# `auto_admit`.
+export def select-detections [findings: list<any>, facts: record]: nothing -> list<any> {
+  let policy = $facts.policy
+  let is_filing = $policy.maintenance == "issues"
+  mut opened = {}
+  mut decided = []
+  for finding in $findings {
+    let keyed = $facts.issues | each {|issue| $issue | insert key (title-key $finding.kind $issue.title) }
+      | where {|issue| $issue.key != null }
+    let is_recorded = $facts.opened | any {|entry|
+      $entry.repo == $finding.repo and $entry.kind == $finding.kind and $entry.key == $finding.key
+    }
+    let already = $opened | get -o $finding.kind | default 0
+    let open_count = ($keyed | where {|issue| $issue.state =~ '(?i)^open$' } | length) + $already
+    let is_public_alert = $finding.kind == "security" and not $facts.private
+    let is_reported = $finding.values == null or not $is_filing or $is_public_alert
+    let is_filed = $is_recorded or ($keyed | any {|issue| $issue.key == $finding.key })
+    let written = if $is_reported or $is_filed { {issue: null, error: null} } else {
+      try { {issue: (upkeep-issue $finding.kind $finding), error: null} } catch {|problem| {issue: null, error: ($problem.msg | str trim)} }
+    }
+    let decision = if $is_reported {
+      "report"
+    } else if $is_filed {
+      "skip"
+    } else if $written.error != null or $open_count >= $policy.factory.max_maintenance_open {
+      "report"
+    } else {
+      "open"
+    }
+    if $decision == "open" { $opened = $opened | upsert $finding.kind ($already + 1) }
+    let line = if $written.error != null { $"($finding.line) \(no issue: ($written.error)\)" } else { $finding.line }
+    $decided = $decided | append ($finding | merge {
+      line: $line, decision: $decision, issue: (if $decision == "open" { $written.issue })
+      label: ($decision == "open" and $finding.kind in $policy.auto_admit)
+    })
+  }
+  $decided
+}
+
+# The lines of doctor check 22 for one detector whose automation is enabled. `facts` is
+# {detector, automation, now}: what its state file holds ({} when there is none), and the
+# automation's {created_at, last_run_at}. Three failures in a row are a line. The weekly
+# `pins` is a line once 8 days pass since its last run, or, when it has never run, once its
+# automation has run or is 8 days old.
+export def detector-health [kind: string, facts: record]: nothing -> list<string> {
+  let errors = $facts.detector.consecutive_errors? | default 0
+  let failed = if $errors >= 3 {
+    [$"upkeep ($kind) failed ($errors) times in a row: ($facts.detector.last_error? | default 'no error was recorded')"]
+  } else { [] }
+  if $kind != "pins" { return $failed }
+  let ran = try { $facts.detector.last_run? | into datetime } catch { null }
+  let created = $facts.automation.created_at?
+  let is_due = $facts.automation.last_run_at? != null or ($created != null and ($facts.now - $created) >= 8day)
+  let stale = if $ran == null {
+    if $is_due { ["upkeep pins has never run"] } else { [] }
+  } else if ($facts.now - $ran) >= 8day {
+    [$"upkeep pins has not run since ($ran | format date '%Y-%m-%d')"]
+  } else { [] }
+  $failed ++ $stale
+}
+
+# The report lines a detector keeps, as {repo, kind, key, line, at}: those of this run, each
+# with the time `earlier` first saw it, else `now`. One repo, kind and key is one line.
+export def keep-findings [earlier: list<any>, found: list<any>, now: datetime]: nothing -> list<any> {
+  $found | uniq-by repo kind key | each {|finding|
+    let seen = $earlier | where {|entry|
+      $entry.repo == $finding.repo and $entry.kind == $finding.kind and $entry.key == $finding.key
+    } | get -o 0.at
+    {
+      repo: $finding.repo, kind: $finding.kind, key: $finding.key, line: $finding.line
+      at: ($seen | default ($now | format date "%Y-%m-%dT%H:%M:%S%:z"))
+    }
+  }
+}
+
 # The question of a merge ask, which names the head that the owner agrees to.
 export def merge-question [number: int, sha: string]: nothing -> string {
   $"Merge PR #($number) at ($sha | str substring 0..6)?"
@@ -3046,9 +3294,10 @@ export def work-records [result: any]: nothing -> list<any> {
 }
 
 # The automations Orca lists, as {automations, fired}, each a list of {id, name, bot_id,
-# enabled, rules, settings}: `rules` counts the event rules of its `on` list (none without one),
-# and `settings` is what `automation-settings` reads. A one-time reminder that has run
-# stays listed for up to a minute, and is under `fired`.
+# enabled, created_at, last_run_at, rules, settings}: the two times are null when Orca gives
+# none, `rules` counts the event rules of its `on` list (none without one), and `settings` is
+# what `automation-settings` reads. A one-time reminder that has run stays listed for up to a
+# minute, and is under `fired`.
 export def list-automations [orca: string]: nothing -> record {
   automation-records (orca-json $orca [automations list])
 }
@@ -3061,6 +3310,8 @@ export def automation-records [result: any]: nothing -> record {
     | each {|entry|
       {
         id: $entry.id, name: $entry.name, bot_id: $entry.bot?.botId?, enabled: ($entry.enabled? == true)
+        created_at: (if ($entry.createdAt? | describe) == "int" { $entry.createdAt | from-milliseconds })
+        last_run_at: (if ($entry.lastRunAt? | describe) == "int" { $entry.lastRunAt | from-milliseconds })
         rules: ($entry.on? | default [] | length), settings: (automation-settings $entry)
       }
     }

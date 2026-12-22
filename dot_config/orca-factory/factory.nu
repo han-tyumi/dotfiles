@@ -35,6 +35,9 @@ const OWN_POLICY = path self policy.toml
 # The doctor that the sweep runs once a day.
 const DOCTOR = path self doctor.nu
 
+# The detectors that the sweep runs: `ci-red` every run, `security` once a day.
+const UPKEEP = path self upkeep.nu
+
 # How long a run of the daily doctor counts.
 const DOCTOR_GAP = 24hr
 
@@ -1713,6 +1716,84 @@ def is-a-day-since [context: record, field: string, now: datetime]: nothing -> b
 
 def is-health-due [context: record, now: datetime]: nothing -> bool { is-a-day-since $context health_at $now }
 
+def day-text [time: datetime]: nothing -> string { $time | format date "%Y-%m-%d" }
+
+# Whether the daily `security` detector has had no clean run today: `sweep.json` records the day of
+# the last as `security_on`.
+def is-security-due [context: record, now: datetime]: nothing -> bool {
+  (sweep-record $context).security_on? != (day-text $now)
+}
+
+def mark-security-run [context: record, now: datetime] {
+  save-text $context $"($context.state)/sweep.json" (sweep-record $context | upsert security_on (day-text $now) | to json)
+}
+
+# Whether the owner's hold is on, under which the sweep runs no detector.
+def is-held [context: record]: nothing -> bool { $"($context.state)/hold" | path exists }
+
+# Runs `upkeep.nu detect` for one kind, with the sweep's commands, files and dry run. `facts`
+# is {kind, flag, usage}, `flag` `--check` or `--apply`.
+def run-detect [context: record, facts: record]: nothing -> record {
+  let usage = if $facts.usage != null { ["--usage" $facts.usage] } else { [] }
+  let dry_run = if $context.dry_run { ["--dry-run"] } else { [] }
+  run-ext $nu.current-exe [
+    "--no-config-file" $UPKEEP detect $facts.flag "--kind" $facts.kind "--orca" $context.orca "--gh" $context.gh
+    "--policy" $context.policy "--state" $context.state ...$usage ...$dry_run
+  ]
+}
+
+# What a child `upkeep.nu` said in words: its standard error on one line, else its exit code.
+def detect-words [run: record]: nothing -> string {
+  let words = $run.stderr | one-line
+  if $words != "" { $words } else { $"exit ($run.exit_code)" }
+}
+
+# Records in a detector's state file that its `upkeep.nu` ended in a way of its own, neither
+# done nor failed by its own account (a crash, a refusal, a wrong argument), so that doctor
+# check 22 counts it as it counts the detector's own failures. A state file that does not
+# parse is left as it is. `facts` is {kind, run}.
+def record-detect-error [context: record, facts: record] {
+  let file = $"($context.state)/upkeep/($facts.kind).json"
+  let detector = if ($file | path exists) { try { open --raw $file | from json } catch { null } } else { {} }
+  if ($detector | describe) !~ '^record' { return }
+  let text = $"upkeep.nu detect --kind ($facts.kind) exited ($facts.run.exit_code): (detect-words $facts.run)"
+  let counted = $detector | upsert last_error $text | upsert consecutive_errors (($detector.consecutive_errors? | default 0) + 1)
+  save-text $context $file ($counted | to json)
+}
+
+# A detector's precheck, as {found, clean}: whether `--apply` would open an issue, and whether
+# it ran with no failure and found nothing. A precheck that ends with neither 0 nor 1 is
+# recorded as an error and counts as nothing found.
+def detect-precheck [context: record, facts: record]: nothing -> record {
+  let run = run-detect $context ($facts | insert flag "--check")
+  if $run.exit_code not-in [0 1] {
+    print --stderr $"upkeep.nu detect --kind ($facts.kind) exited ($run.exit_code): (detect-words $run)"
+    record-detect-error $context {kind: $facts.kind, run: $run}
+    return {found: false, clean: false}
+  }
+  let printed = try { $run.stdout | lines | last | from json } catch { {} }
+  {found: ($run.exit_code == 0), clean: ($run.exit_code == 1 and $printed.failed? == 0)}
+}
+
+# Runs a detector with `--apply` and returns the line `sweep` prints: how many issues it
+# opened and lines it reported, with its failure when it failed, or null when it did none of
+# these. `facts` is {kind, usage, now}; a `security` run that did not fail is recorded as
+# today's. An end with neither 0 nor 1 is recorded as the detector's error.
+def apply-detect [context: record, facts: record]: nothing -> any {
+  let run = run-detect $context {kind: $facts.kind, flag: "--apply", usage: $facts.usage}
+  if $facts.kind == "security" and $run.exit_code == 0 { mark-security-run $context $facts.now }
+  if $run.exit_code not-in [0 1] { record-detect-error $context {kind: $facts.kind, run: $run} }
+  let printed = $run.stdout | lines | each {|line| try { $line | from json } catch { null } } | compact
+  let counts = {
+    opened: ($printed | where {|line| $line.done? == "opened" } | length)
+    reported: ($printed | where {|line| $line.done? == "reported" } | length)
+  }
+  if $run.exit_code != 0 {
+    return ({done: failed, part: $"detect ($facts.kind)"} | merge $counts | insert error (detect-words $run))
+  }
+  if $counts.opened > 0 or $counts.reported > 0 { {done: detect, kind: $facts.kind} | merge $counts }
+}
+
 # Whether the chat that runs the script is the bot's Home chat.
 def is-home [context: record, bot: string]: nothing -> bool {
   ($context.chat | is-not-empty) and (list-home-chat $context.orca $bot) == $context.chat
@@ -1776,15 +1857,20 @@ def tell-home [context: record, facts: record]: nothing -> any {
 
 # The sweep. `--check` exits 0 when `--apply` would act on a stalled line, when a health
 # file waits while the `Factory health` item has no open ask, when the daily doctor is due,
-# or when anything it runs fails; it exits 1 only when it ran cleanly and found nothing.
+# when the `ci-red` detector or, once a day, the `security` one would open an issue, or when
+# anything else it runs fails; it exits 1 only when it found nothing. A detector's failure
+# is the detector's to record (check 22), and counts as nothing found. A `security` precheck
+# that found nothing and failed in nothing records that detector's run for the day.
 #
 # `--apply` records each unrecorded link, writes a health file for a job whose chat is gone
 # or did not answer two nudges, mails every other quiet job's chat, and removes the health
 # file of an item it no longer lists so. It prints a line for each item as it is done, the
 # listed ones it left alone too, and goes on to the next item when one fails. A failure of
-# `stalled` itself skips that pass and runs the doctor at once. The doctor runs once a day,
+# `stalled` itself skips that pass and runs the doctor at once. Then it runs the `ci-red`
+# detector, and the `security` one when no run of it today went without a failure. The
+# doctor runs once a day,
 # and a waiting health file is told to Home. It exits 1 when a line failed. It raises no ask
-# on a job item and sets no job item's status.
+# on a job item and sets no job item's status. Under the owner's hold it runs no detector.
 def "main sweep" [
   --apply
   --check
@@ -1799,7 +1885,20 @@ def "main sweep" [
       let filed = health-files $context | select item code
       let actions = sweep-actions (stalled-lines $context $usage) {filed: $filed, now: (date now)}
       let is_acting = $actions | any {|action| $action.do != "none" }
-      $is_acting or (is-health-waiting $context $bot) or (is-health-due $context (date now))
+      let now = date now
+      if $is_acting or (is-health-waiting $context $bot) or (is-health-due $context $now) {
+        true
+      } else if (is-held $context) {
+        false
+      } else if (detect-precheck $context {kind: ci-red, usage: $usage}).found {
+        true
+      } else if not (is-security-due $context $now) {
+        false
+      } else {
+        let precheck = detect-precheck $context {kind: security, usage: $usage}
+        if $precheck.clean { mark-security-run $context $now }
+        $precheck.found
+      }
     } catch {|problem|
       print --stderr ($problem.msg | one-line)
       true
@@ -1841,14 +1940,19 @@ def "main sweep" [
     # back no more often than the daily one.
     let first = if $listed.error != null { $"factory.nu stalled failed: ($listed.error)" }
     let is_forced = $first != null and (is-a-day-since $context stalled_at $now)
+    let is_detecting = not (is-held $context)
     let later = [
+      {part: ci-red, due: $is_detecting}
+      {part: security, due: ($is_detecting and (is-security-due $context $now))}
       {part: doctor, due: ($is_forced or (is-health-due $context $now))}
       {part: mail, due: true}
     ]
     for step in ($later | where due) {
       let line = try {
-        if $step.part == "doctor" { check-health $context {usage: $usage, first: $first, now: $now} } else {
-          tell-home $context {bot: $bot, usage: $usage}
+        match $step.part {
+          "doctor" => (check-health $context {usage: $usage, first: $first, now: $now})
+          "mail" => (tell-home $context {bot: $bot, usage: $usage})
+          _ => (apply-detect $context {kind: $step.part, usage: $usage, now: $now})
         }
       } catch {|problem| {done: failed, part: $step.part, error: ($problem.msg | one-line)} }
       if $line == null { continue }

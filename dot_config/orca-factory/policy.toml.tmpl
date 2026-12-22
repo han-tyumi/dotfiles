@@ -58,6 +58,10 @@ intake = true
 merge_method = "squash"
 os = ["windows", "darwin"]
 events = "off"
+
+# What upkeep does with a finding: "off" reads nothing, "report" keeps it as a line on the
+# Orca side, and "issues" may open an issue in the repo. A security finding on a public repo
+# is never an issue: it stays a line, and nothing public names its alert.
 maintenance = "report"
 auto_admit = []
 request_comments = "none"
