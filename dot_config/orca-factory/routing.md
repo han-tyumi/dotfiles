@@ -36,8 +36,9 @@ models = "https://platform.claude.com/docs/en/models/overview.md"
 pricing = "https://platform.claude.com/docs/en/about-claude/pricing.md"
 ```
 
-`haiku_long` is Haiku's price for a prompt over 100,000 tokens. Orca 1.4.316 refuses the
-alias `haiku` with an effort, so a Haiku row names `claude-haiku-5-5`.
+`haiku_long` is Haiku's price for a prompt over 100,000 tokens. Orca 1.4.316 refuses the alias
+`haiku` with an effort, so a Haiku row names `claude-haiku-5-5`. No script reads `opus.api`
+or `sonnet.api`: the three `[pages]` give no 5.5 column for them, so a review checks them.
 
 ## What each effort level means
 

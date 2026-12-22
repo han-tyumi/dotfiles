@@ -1988,7 +1988,8 @@ export def title-key [kind: string, title: string]: nothing -> any {
 # only report, and so does a security finding on a public repo: an alert's number, package
 # and advisory go into nothing public. An issue of the finding's kind whose title gives the
 # same key, open or closed, or one the detector opened for that key, skips it, so a closed
-# issue is never opened again. A finding whose values do not fit the issue template is
+# issue is never opened again. While a `pins` issue is open, a new `pins` finding is reported:
+# the bumps wait for that issue. A finding whose values do not fit the issue template is
 # reported, its line saying why. With `max_maintenance_open` issues of that kind open,
 # counting those this run opens, the finding is reported.
 #
@@ -2011,6 +2012,7 @@ export def select-detections [findings: list<any>, facts: record]: nothing -> li
     let is_public_alert = $finding.kind == "security" and not $facts.private
     let is_reported = $finding.values == null or not $is_filing or $is_public_alert
     let is_filed = $is_recorded or ($keyed | any {|issue| $issue.key == $finding.key })
+    let is_pins_open = $finding.kind == "pins" and ($keyed | any {|issue| $issue.state =~ '(?i)^open$' })
     let written = if $is_reported or $is_filed { {issue: null, error: null} } else {
       try { {issue: (upkeep-issue $finding.kind $finding), error: null} } catch {|problem| {issue: null, error: ($problem.msg | str trim)} }
     }
@@ -2018,13 +2020,17 @@ export def select-detections [findings: list<any>, facts: record]: nothing -> li
       "report"
     } else if $is_filed {
       "skip"
-    } else if $written.error != null or $open_count >= $policy.factory.max_maintenance_open {
+    } else if $written.error != null or $is_pins_open or $open_count >= $policy.factory.max_maintenance_open {
       "report"
     } else {
       "open"
     }
     if $decision == "open" { $opened = $opened | upsert $finding.kind ($already + 1) }
-    let line = if $written.error != null { $"($finding.line) \(no issue: ($written.error)\)" } else { $finding.line }
+    let line = if $written.error != null {
+      $"($finding.line) \(no issue: ($written.error)\)"
+    } else if $decision == "report" and $is_pins_open {
+      $"($finding.line) \(a pins issue is open\)"
+    } else { $finding.line }
     $decided = $decided | append ($finding | merge {
       line: $line, decision: $decision, issue: (if $decision == "open" { $written.issue })
       label: ($decision == "open" and $finding.kind in $policy.auto_admit)
@@ -2067,6 +2073,355 @@ export def keep-findings [earlier: list<any>, found: list<any>, now: datetime]: 
       at: ($seen | default ($now | format date "%Y-%m-%dT%H:%M:%S%:z"))
     }
   }
+}
+
+# A version without one leading `v`.
+def without-v []: string -> string { str replace --regex '^v' '' }
+
+def first-part []: string -> string { without-v | split row "." | first }
+
+# How a release tag stands to a pin, after one leading `v` is stripped from each: `same`,
+# `behind` when the tag is higher, `ahead` when it is lower, or `unknown` when they differ
+# and either is not dotted numbers.
+export def version-order [pin: string, tag: string]: nothing -> string {
+  let pin_text = $pin | without-v
+  let tag_text = $tag | without-v
+  if $pin_text == $tag_text { return "same" }
+  let dotted = '^[0-9]+(\.[0-9]+)*$'
+  if not ($pin_text =~ $dotted) or not ($tag_text =~ $dotted) { return "unknown" }
+  let pin_numbers = $pin_text | split row "." | each { into int }
+  let tag_numbers = $tag_text | split row "." | each { into int }
+  let width = [($pin_numbers | length) ($tag_numbers | length)] | math max
+  for place in 0..<$width {
+    let pin_number = $pin_numbers | get -o $place | default 0
+    let tag_number = $tag_numbers | get -o $place | default 0
+    if $tag_number > $pin_number { return "behind" }
+    if $tag_number < $pin_number { return "ahead" }
+  }
+  "same"
+}
+
+# The path of a file inside a clone, with `/` between its parts, or null for a file outside
+# it. Both paths are compared with `\` as `/`, and with `--ignore-case` (Windows) in any case.
+export def clone-file [clone: string, path: any, --ignore-case]: nothing -> any {
+  if $path == null { return null }
+  let root = ($clone | str replace --all '\' '/' | str trim --right --char "/") + "/"
+  let file = $path | into string | str replace --all '\' '/'
+  let is_inside = if $ignore_case { ($file | lowercase) starts-with ($root | lowercase) } else { $file starts-with $root }
+  if $is_inside and ($file | str length) > ($root | str length) { $file | str substring ($root | str length).. }
+}
+
+# The pins of a clone that mise reads from files inside it, as {outdated, github}, each a
+# list of {tool, requested, bump, file} with `file` the path inside the clone. `reads` is
+# {outdated, current}: what `mise outdated --bump --json` and `mise ls --current --json -b
+# github` print, parsed. An outdated skill, an outdated entry with no `bump` (mise lists a
+# tool that is not installed even when its pin is current) and a file outside the clone are
+# left out. `github` holds the github-backed pins the outdated object does not name at all,
+# with a null `bump`.
+export def pin-entries [clone: string, reads: record]: nothing -> record {
+  let ignore_case = $nu.os-info.name == "windows"
+  let outdated = $reads.outdated | transpose tool entry
+  let outdated_tools = $outdated | each {|row| $row.tool }
+  mut behind = []
+  for row in $outdated {
+    if ($row.tool starts-with "skill:") or $row.entry.bump? == null { continue }
+    let file = clone-file $clone $row.entry.source?.path? --ignore-case=$ignore_case
+    if $file == null { continue }
+    $behind = $behind | append {tool: $row.tool, requested: ($row.entry.requested? | default "" | into string), bump: ($row.entry.bump | into string), file: $file}
+  }
+  mut github = []
+  for row in ($reads.current | transpose tool entries) {
+    if $row.tool in $outdated_tools { continue }
+    let entry = $row.entries | where {|listed| $listed.source?.path? != null } | get -o 0
+    let file = clone-file $clone $entry.source?.path? --ignore-case=$ignore_case
+    if $file == null or $entry.requested_version? == null { continue }
+    $github = $github | append {tool: $row.tool, requested: ($entry.requested_version | into string), bump: null, file: $file}
+  }
+  {outdated: $behind, github: $github}
+}
+
+# The GitHub repo a mise backend names, as `<owner>/<name>`, or null when it names none.
+export def backend-repo [backend: any]: nothing -> any {
+  let text = $backend | default "" | into string
+  if $text =~ '^github:[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$' { $text | str replace "github:" "" }
+}
+
+# Why a pin cannot go into an issue: the first of its tool, versions and file that does not
+# fit its pattern, or null when all fit.
+def pin-misfit [pin: record]: nothing -> any {
+  for field in [[name kind]; [tool tool] [requested version] [bump version] [file file]] {
+    let value = $pin | get $field.name | default "" | into string
+    if not ($value =~ ($UPKEEP_VALUES | get $field.kind)) { return $"its ($field.name) ($value | to json --raw) does not fit its pattern" }
+  }
+  null
+}
+
+# What the `pins` detector finds on a repo. `facts` is {outdated, released, now}: the
+# outdated entries of `pin-entries` whose files are tracked, and for each of its `github`
+# pins {tool, requested, file, tag, problem}, `tag` the newest release (null for none) and
+# `problem` why it could not be read (null when it was).
+#
+# The pins behind are one finding keyed by the ISO week of `now`, whose issue names each pin
+# as the config writes it and the value to write in its place: `bump`, or the tag without its
+# `v`. A release that does not compare, and a pin whose values do not fit the issue's
+# patterns, are report lines; the other pins are still filed.
+export def detect-pins [repo: string, facts: record]: nothing -> list<any> {
+  mut behind = $facts.outdated | each {|entry| $entry | select tool requested bump file }
+  mut notes = []
+  for pin in $facts.released {
+    let tag = $pin.tag | default none
+    let note = {repo: $repo, kind: pins, key: $"release:($pin.tool):($tag)", values: null}
+    if $pin.problem != null {
+      $notes = $notes | append ($note | insert line $"($repo): pin ($pin.tool) ($pin.requested) was not compared with a release: ($pin.problem)")
+    } else if $pin.tag == null {
+      $notes = $notes | append ($note | insert line $"($repo): pin ($pin.tool) ($pin.requested) has no release to compare with")
+    } else {
+      let order = version-order $pin.requested $pin.tag
+      if $order == "behind" {
+        $behind = $behind | append {tool: $pin.tool, requested: $pin.requested, bump: ($pin.tag | without-v), file: $pin.file}
+      } else if $order == "unknown" {
+        $notes = $notes | append ($note | insert line $"($repo): pin ($pin.tool) ($pin.requested) does not compare with the release ($pin.tag)")
+      }
+    }
+  }
+  let unfit = $behind | uniq-by tool | each {|pin| {pin: $pin, why: (pin-misfit $pin)} } | where {|entry| $entry.why != null }
+  for entry in $unfit {
+    $notes = $notes | append {
+      repo: $repo, kind: pins, key: $"unfit:($entry.pin.tool)", line: $"($repo): pin ($entry.pin.tool) was not filed: ($entry.why)", values: null
+    }
+  }
+  let pins = $behind | uniq-by tool | where {|pin| (pin-misfit $pin) == null }
+  if ($pins | is-empty) { return $notes }
+  let shown = $pins | each {|pin| $"($pin.tool) ($pin.requested) -> ($pin.bump)" } | str join ", "
+  let finding = {
+    repo: $repo, kind: pins, key: ($facts.now | format date "%G-W%V")
+    line: $"($repo): ($pins | length) pins behind: ($shown)"
+    values: {
+      files: ($pins | get file | uniq | sort)
+      major: ($pins | any {|pin| ($pin.requested | first-part) != ($pin.bump | first-part) })
+      pins: ($pins | select tool requested bump)
+    }
+  }
+  [$finding] ++ $notes
+}
+
+# The price columns of a row of the pricing page's model table, one named group for each
+# `[prices]` value of the Snapshot.
+const PRICE_CELLS = (
+  ' \| \$(?<input>[0-9.]+) / MTok \| \$(?<cache_write_5m>[0-9.]+) / MTok \| \$(?<cache_write_1h>[0-9.]+) / MTok'
+  + ' \| \$(?<cache_read>[0-9.]+) / MTok(?:<sup>[0-9]+</sup>)? \| \$(?<output>[0-9.]+) / MTok \|'
+)
+
+# The bullet of Claude Code's model configuration page that gives a model's default effort.
+const EFFORT_BULLET = '(?s)The model.s default effort:\s*\n(?:[ \t]*\*[^\n]*\n)*?[ \t]*\* `(?<claude_code>[a-z]+)`: [^\n]*\b'
+
+# The models overview's comparison table, from its header to its row of default efforts.
+const OVERVIEW_TABLE = '(?m)^\| Feature \|'
+const EFFORT_ROW = '[^\n]*\n(?:\|[^\n]*\n)*?\| \[Default effort\]\([^)\n]*\) \|'
+
+# The checks of the routing review's source pages, each {page, trigger, name, model, pattern}:
+# `page` a key of the Snapshot's `[pages]`, `name` a row of its `[default_effort]` (T2) or
+# `[prices]` (T3), and each named group of `pattern` a value of that row. `<model>` in a
+# pattern stands for the label the pages give the id that `model`, an `[aliases]` key, names
+# (`model-label`), so every pattern reads the row of the Snapshot's own model, never the
+# first row it meets, and a re-pinned Snapshot moves the anchors with it. The overview has no
+# 5.5 column for Opus and Sonnet, so their `api` efforts are not read from these pages.
+export const PAGE_CHECKS = [
+  {page: model_config, trigger: T2, name: fable, model: fable, pattern: ($EFFORT_BULLET + '<model>(?![.0-9])')}
+  {page: model_config, trigger: T2, name: opus, model: opus, pattern: ($EFFORT_BULLET + '<model>(?![.0-9])')}
+  {page: model_config, trigger: T2, name: sonnet, model: sonnet, pattern: ($EFFORT_BULLET + '<model>(?![.0-9])')}
+  {page: model_config, trigger: T2, name: haiku, model: haiku, pattern: ($EFFORT_BULLET + '<model>(?![.0-9])')}
+  {page: models, trigger: T2, name: fable, model: fable, pattern: ($OVERVIEW_TABLE + ' Claude <model> \|' + $EFFORT_ROW + ' `(?<api>[a-z]+)` \|')}
+  {
+    page: models, trigger: T2, name: haiku, model: haiku
+    pattern: ($OVERVIEW_TABLE + '(?:[^|\n]*\|){3} Claude <model> \|' + $EFFORT_ROW + '(?:[^|\n]*\|){3} `(?<api>[a-z]+)` \|')
+  }
+  {page: pricing, trigger: T3, name: fable, model: fable, pattern: ('(?m)^\| Claude <model>' + $PRICE_CELLS)}
+  {page: pricing, trigger: T3, name: opus, model: opus, pattern: ('(?m)^\| Claude <model>' + $PRICE_CELLS)}
+  {page: pricing, trigger: T3, name: sonnet, model: sonnet, pattern: ('(?m)^\| Claude <model>' + $PRICE_CELLS)}
+  {page: pricing, trigger: T3, name: haiku, model: haiku, pattern: ('(?m)^\| Claude <model> \(for prompts up to 100,000 tokens\)' + $PRICE_CELLS)}
+  {page: pricing, trigger: T3, name: haiku_long, model: haiku, pattern: ('(?m)^\| Claude <model> \(for prompts over 100,000 tokens\)' + $PRICE_CELLS)}
+]
+
+# The label the pages give a model id, `claude-opus-5-5` as `Opus 5.5` and `claude-opus-5` as
+# `Opus 5`, a date after the version left out. Raises for an id of another form.
+export def model-label [id: string]: nothing -> string {
+  let parts = $id | parse --regex '^claude-(?<family>[a-z]+)-(?<major>[0-9]+)(?:-(?<minor>[0-9]{1,2}))?(?:-[0-9]{8})?$' | get -o 0
+  if $parts == null { error make {msg: $"the Snapshot's alias id ($id | to json --raw) is not a Claude model id"} }
+  let version = if ($parts.minor | is-empty) { $parts.major } else { $"($parts.major).($parts.minor)" }
+  $"($parts.family | str capitalize) ($version)"
+}
+
+# Whether a value read from a page is the Snapshot's: prices as numbers, efforts as words.
+def is-same-value [trigger: string, read: string, known: any]: nothing -> bool {
+  if $known == null { return false }
+  if $trigger == "T3" {
+    let number = try { $read | into float } catch { null }
+    $number != null and $number == ($known | into float)
+  } else {
+    $read == ($known | into string)
+  }
+}
+
+# Whether the routing review's source pages are read on this run: `fetched_at`, the time they
+# last all answered, is missing, does not parse, is 30 days old, or is older than the
+# Snapshot's `checked` date. `facts` is {now, checked}.
+export def is-pages-due [fetched_at: any, facts: record]: nothing -> bool {
+  let fetched = try { $fetched_at | into datetime } catch { null }
+  if $fetched == null or ($facts.now - $fetched) >= 30day { return true }
+  let checked = try { $facts.checked | into datetime } catch { null }
+  $checked != null and $checked > $fetched
+}
+
+# A page as `http get --raw --full --allow-errors` gave it, as {status, body}, or null for no
+# answer: none at all, a server error or a rate limit, which say nothing of the page.
+export def page-answer [response: any]: nothing -> any {
+  if $response == null { return null }
+  let status = $response.status?
+  if ($status | describe) != "int" or $status == 429 or $status >= 500 { return null }
+  let raw = $response.body?
+  let body = if ($raw | describe) == "binary" { try { $raw | decode utf-8 } catch { "" } } else { $raw | default "" | into string }
+  {status: $status, body: $body}
+}
+
+# The source pages that have given no answer for 60 days, as {silent, found}: `silent` holds,
+# by page name, when each page that gave no answer this run first gave none since it last
+# answered, and `found` a line for each such page 60 days on. `earlier` is the `silent` of the
+# last read; `facts` is {pages, urls, now}: this run's answers by page name (`page-answer`)
+# and the pages' addresses.
+export def silent-pages [earlier: record, facts: record]: nothing -> record {
+  mut silent = {}
+  mut found = []
+  for page in ($facts.pages | transpose name answer) {
+    if $page.answer != null { continue }
+    let recorded = try { $earlier | get -o $page.name | into datetime } catch { null }
+    let since = $recorded | default $facts.now
+    $silent = $silent | insert $page.name ($since | format date "%Y-%m-%dT%H:%M:%S%:z")
+    if ($facts.now - $since) >= 60day {
+      let url = $facts.urls | get -o $page.name | default $page.name
+      $found = $found | append {
+        repo: "-", kind: routing, key: $"silent:($url):($facts.now | format date '%Y-%m')"
+        line: $"routing: source page gave no answer for 60 days, check by hand \(($url)\)", values: null
+      }
+    }
+  }
+  {silent: $silent, found: $found}
+}
+
+# The findings of the page checks: T2 and T3 for a value that differs from the Snapshot, and
+# a changed shape for a page that answered with a status other than 200 or that a pattern no
+# longer matches. `pages` holds, by page name, {status, body}, or null for a page that gave
+# no answer, which says nothing.
+export def page-findings [snapshot: record, pages: record, now: datetime]: nothing -> list<any> {
+  mut found = []
+  for page in ($pages | transpose name answer) {
+    if $page.answer == null { continue }
+    let url = $snapshot.pages | get -o $page.name | default $page.name
+    let changed = {
+      repo: "-", kind: routing, key: $"shape:($url):($now | format date '%Y-%m')"
+      line: $"routing: source page changed shape, check by hand \(($url)\)", values: null
+    }
+    if $page.answer.status != 200 {
+      $found = $found | append $changed
+      continue
+    }
+    mut is_changed = false
+    for check in ($PAGE_CHECKS | where page == $page.name) {
+      let label = model-label ($snapshot.aliases? | default {} | get -o $check.model | default "")
+      let pattern = $check.pattern | str replace --all "<model>" ($label | str replace --all "." '\.')
+      let read = $page.answer.body | parse --regex $pattern | get -o 0
+      if $read == null {
+        $is_changed = true
+        continue
+      }
+      let table = if $check.trigger == "T3" { $snapshot.prices? } else { $snapshot.default_effort? }
+      let known = $table | default {} | get -o $check.name | default {}
+      for value in ($read | transpose field text) {
+        if not (is-same-value $check.trigger $value.text ($known | get -o $value.field)) {
+          let key = $"($check.trigger):($check.name).($value.field)=($value.text)"
+          $found = $found | append {repo: "-", kind: routing, key: $key, line: $"routing: review due \(($key)\)", values: null}
+        }
+      }
+    }
+    if $is_changed { $found = $found | append $changed }
+  }
+  $found
+}
+
+# What the `routing` detector finds: one report line for each trigger of the routing review
+# that fired, keyed by the trigger and what fired, so a later firing is a new line. It never
+# opens an issue. `facts` is {models, series, fit, versions, proof, pages, now}:
+#
+# - `models`, Orca's claude models as `model-records` gives them (T1);
+# - `series`, the usage series `read-usage` names, empty when there is no reading (T4);
+# - `fit`, the newest two routing-fit files, oldest first, each {week, flags} (T5);
+# - `versions`, {orca, claude} as their `--version` prints them, and `proof`, the plumbing
+#   proof's record or null when there is none (T6);
+# - `pages`, by page name, {status, body} or null, or null itself when the pages were not
+#   read this run (T2, T3 and a changed shape, `page-findings`);
+# - `now`, against the Snapshot's `checked` date (T7).
+export def detect-routing [snapshot: record, facts: record]: nothing -> list<any> {
+  let fired = {|key| {repo: "-", kind: routing, key: $key, line: $"routing: review due \(($key)\)", values: null} }
+  mut found = []
+  for alias in ($snapshot.aliases? | default {} | transpose name id) {
+    let resolved = $facts.models | where {|model| $model.id == $alias.name } | get -o 0.resolved | default none
+    if $resolved != $alias.id { $found = $found | append (do $fired $"T1:($alias.name)=($resolved)") }
+  }
+  if $facts.pages != null { $found = $found ++ (page-findings $snapshot $facts.pages $facts.now) }
+  let known_series = $snapshot.series? | default []
+  if ($facts.series | is-not-empty) {
+    for series in ($facts.series | where {|name| $name not-in $known_series }) { $found = $found | append (do $fired $"T4:($series):appeared") }
+    for series in ($known_series | where {|name| $name not-in $facts.series }) { $found = $found | append (do $fired $"T4:($series):gone") }
+  }
+  if ($facts.fit | length) == 2 {
+    let newer = $facts.fit | last
+    for flag in ($newer.flags | where {|flag| $flag in ($facts.fit | first | get flags) }) {
+      $found = $found | append (do $fired $"T5:($flag):($newer.week)")
+    }
+  }
+  if $facts.proof != null and ($facts.proof.orca? != $facts.versions.orca or $facts.proof.claude? != $facts.versions.claude) {
+    $found = $found | append (do $fired $"T6:($facts.versions.orca)/($facts.versions.claude)")
+  }
+  let checked = $snapshot.checked? | default null
+  if $checked != null and ($facts.now - ($checked | into datetime)) >= 90day {
+    $found = $found | append (do $fired $"T7:($checked | into datetime | format date '%Y-%m-%d')")
+  }
+  $found
+}
+
+# The branches of a repo that count as stale: no open pull request, no worktree, and no commit
+# for 30 days. `branches` is what `branch-records` gives; `facts` is {worktree_branches, now},
+# the branch names the repo's worktrees are on. The default branch never counts.
+export def stale-branches [branches: record, facts: record]: nothing -> list<string> {
+  $branches.refs | where {|ref|
+    (
+      $ref.name != $branches.default_branch and $ref.open_prs == 0 and $ref.name not-in $facts.worktree_branches
+      and $ref.committed_at != null and ($facts.now - $ref.committed_at) > 30day
+    )
+  } | get name
+}
+
+def worktree-key []: string -> string { str replace --regex '^id:' '' | str replace --all '\' '/' | lowercase }
+
+# The worktrees that jobs made, as compared ids: those their dispatches record `created=yes`.
+def made-worktrees [jobs: list<any>]: nothing -> list<string> {
+  $jobs | each {|job|
+    $job.dispatches | where {|dispatch| $dispatch.created? == "yes" and $dispatch.worktree? != null } | get worktree
+  } | flatten | each { worktree-key }
+}
+
+# The worktrees that jobs of the bot made and that are still there after the job closed, as
+# the ids `list-worktrees` gives. `jobs` are the states of the bot's closed items.
+export def leftover-worktrees [worktrees: list<any>, jobs: list<any>]: nothing -> list<string> {
+  let made = made-worktrees ($jobs | where {|job| $job.has_job and $job.closed })
+  $worktrees | where {|worktree| not $worktree.is_main and (($worktree.id | worktree-key) in $made) } | get id
+}
+
+# The worktrees besides a main one that no open job made, as `list-worktrees` gives them: only
+# these can be left over from a closed job. `jobs` are the states of the bot's open jobs.
+export def unclaimed-worktrees [worktrees: list<any>, jobs: list<any>]: nothing -> list<any> {
+  let made = made-worktrees $jobs
+  $worktrees | where {|worktree| not $worktree.is_main and (($worktree.id | worktree-key) not-in $made) }
 }
 
 # The question of a merge ask, which names the head that the owner agrees to.
@@ -3293,6 +3648,24 @@ export def work-records [result: any]: nothing -> list<any> {
   }
 }
 
+# The worktrees Orca manages, as [{id, repo_id, branch, is_main}], `branch` without
+# `refs/heads/`. Raises when Orca cut the list short, so no count is made from part of it.
+export def list-worktrees [orca: string]: nothing -> list<any> {
+  worktree-records (orca-json $orca [worktree list "--limit" "500"])
+}
+
+export def worktree-records [result: any]: nothing -> list<any> {
+  let listed = $result | require-fields "worktree list" [worktrees]
+  if $listed.truncated? == true { error make {msg: "Orca output changed: worktree list truncated"} }
+  $listed.worktrees | require-each-fields "a worktree" [id repoId] | each {|worktree|
+    {
+      id: $worktree.id, repo_id: $worktree.repoId
+      branch: ($worktree.branch? | default "" | str replace --regex '^refs/heads/' '')
+      is_main: ($worktree.isMainWorktree? == true)
+    }
+  }
+}
+
 # The automations Orca lists, as {automations, fired}, each a list of {id, name, bot_id,
 # enabled, created_at, last_run_at, rules, settings}: the two times are null when Orca gives
 # none, `rules` counts the event rules of its `on` list (none without one), and `settings` is
@@ -3525,6 +3898,43 @@ export def pr-record [view: any, reads: record, policy: record]: nothing -> reco
     checks: (reduce-checks $reads.checks.bucket? $reads.head_age)
     failed_checks: ($reads.checks | where bucket in [fail cancel] | get name)
   }
+}
+
+# The branches of a repo, with the default branch's name: `branch-records` of every page of
+# the repository's `refs/heads/` refs.
+export def read-branches [gh: string, repo: string]: nothing -> record {
+  let place = $repo | parse "{owner}/{name}" | first
+  let query = (
+    'query($owner: String!, $name: String!, $endCursor: String) { repository(owner: $owner, name: $name) { '
+    + 'defaultBranchRef { name } refs(refPrefix: "refs/heads/", first: 100, after: $endCursor) { '
+    + 'pageInfo { hasNextPage endCursor } nodes { name target { ... on Commit { committedDate } } '
+    + 'associatedPullRequests(states: [OPEN]) { totalCount } } } } }'
+  )
+  let pages = gh-output $gh [
+    api graphql "--paginate" "--slurp" "-f" $"owner=($place.owner)" "-f" $"name=($place.name)" "-f" $"query=($query)"
+  ] | from json
+  branch-records $pages
+}
+
+# The pages of that query as {default_branch, refs}, each ref {name, committed_at, open_prs}:
+# `committed_at` null for a ref that points at no commit.
+export def branch-records [pages: any]: nothing -> record {
+  mut default_branch: any = null
+  mut refs = []
+  for page in $pages {
+    let repository = $page.data?.repository? | require-fields "the repository" [defaultBranchRef refs]
+    $default_branch = $repository.defaultBranchRef?.name?
+    let nodes = $repository.refs | require-fields "the refs" [nodes] | get nodes | require-each-fields "a ref" [name associatedPullRequests]
+    for node in $nodes {
+      let committed = $node.target?.committedDate?
+      $refs = $refs | append {
+        name: $node.name
+        committed_at: (if $committed != null { $committed | into datetime })
+        open_prs: ($node.associatedPullRequests.totalCount? | default 0)
+      }
+    }
+  }
+  {default_branch: $default_branch, refs: $refs}
 }
 
 # The head of a repo's default branch. A head without checks says nothing about the repo,

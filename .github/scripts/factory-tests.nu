@@ -2586,15 +2586,20 @@ def run-upkeep [arguments: list<string>, options: record = {}]: nothing -> recor
   $run | merge {calls: (calls-in $folder | each { str join " " }), folder: $folder}
 }
 
-# Every subcommand of `upkeep.nu` that is not built refuses, and `hold status` says
-# whether the owner's hold file is there.
+# Every subcommand of `upkeep.nu` that is not built refuses, `detect` with neither
+# `--check` nor `--apply` is misuse, and `hold status` says whether the owner's hold file is
+# there.
 def upkeep-cases []: nothing -> list<any> {
+  let misuse = [
+    [name state];
+    ["no hold" none]
+    ["a hold" held]
+  ] | each-case "upkeep.nu detect with no flag" {|case|
+    let run = run-upkeep [detect] {state: $case.state}
+    assert equal [$run.exit_code ($run.stdout | str trim) $run.calls] [2 ({refused: "Give one of --check and --apply."} | to json --raw) []]
+  }
   let refusals = [
     [name arguments part];
-    ["detect, checking" [detect "--check"] detect]
-    ["detect, applying" [detect "--apply"] detect]
-    ["detect, a weekly kind" [detect "--apply" "--kind" pins "--dry-run"] "detect --kind pins"]
-    ["detect, with no flag" [detect] detect]
     ["digest" [digest] digest]
     ["digest, checking" [digest "--check"] digest]
   ] | each-case "upkeep.nu not built" {|case|
@@ -2694,7 +2699,7 @@ def upkeep-cases []: nothing -> list<any> {
       assert str contains (open --raw $script) '| default "~/.local/state/orca-factory" | path expand'
     }
   }}
-  [...$refusals ...$arguments ...$statuses ...$broken ...$switches ...$hold_errors $default_state]
+  [...$misuse ...$refusals ...$arguments ...$statuses ...$broken ...$switches ...$hold_errors $default_state]
 }
 
 def ownership-cases []: nothing -> list<any> {

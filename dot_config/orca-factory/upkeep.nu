@@ -1,8 +1,7 @@
 #!/usr/bin/env nu
 
 # Finds work the owner did not ask for, and holds and lets go the factory's own starts.
-# `detect --kind ci-red` and `--kind security` are built; the weekly detectors and `digest`
-# are not.
+# `detect` is built; `digest` is not.
 #
 # `detect --check` prints one JSON object, `detect --apply` one for each finding it acted on
 # (or one that says there was none). `hold` prints plain lines on stdout. With --dry-run
@@ -18,8 +17,10 @@
 
 use lib.nu *
 
-# The policy file beside the script, read when `--policy` is not given.
+# The policy file beside the script, read when `--policy` is not given, and the routing
+# reference whose Snapshot the `routing` detector compares.
 const OWN_POLICY = path self policy.toml
+const OWN_ROUTING = path self routing.md
 
 def slashed []: string -> string { str replace --all '\' '/' }
 
@@ -42,9 +43,10 @@ def time-text [time: datetime]: nothing -> string { $time | format date "%Y-%m-%
 
 def announce [command: list<string>] { print --stderr $"Would run: ($command | to json --raw)" }
 
-# The detectors `detect --kind` names, and those of them that are built.
+# The detectors `detect --kind` names, and those `detect` runs without `--kind`: the weekly
+# set, whose `pins` also counts stale branches and leftover worktrees.
 const DETECTORS = [ci-red pins security routing]
-const BUILT_DETECTORS = [ci-red security]
+const WEEKLY_DETECTORS = [pins routing]
 
 # What a detector's state file holds before the detector first writes it. `opened` lists the
 # issues it opened, each {repo, kind, key, url}.
@@ -75,6 +77,10 @@ def detect-context [flags: record]: nothing -> record {
     orca: $flags.orca
     gh: $flags.gh
     git: $flags.git
+    mise: $flags.mise
+    claude: $flags.claude
+    usage: $flags.usage
+    routing: $OWN_ROUTING
     identity: ($flags.identity | default "~/.local/bin/agent-identity" | path expand | slashed)
     state: ($flags.state | default "~/.local/state/orca-factory" | path expand | slashed)
     policy: (load-policy ($flags.policy | default $OWN_POLICY))
@@ -102,13 +108,15 @@ def save-detector [context: record, detector: record] {
 }
 
 # Records a run of the detector: when it ran, the lines it keeps, the issues it opened, and its
-# failures, of which the newest is `last_error`. `run` is {now, findings, opened, failures,
-# is_clean}, `findings` null to keep the lines as they are. Only a clean run ends the count of
-# failures in a row: an `--apply` with no failure, or a `--check` with none that found nothing
-# to open, since a `--check` that finds an issue due says nothing of the `--apply` after it.
+# failures, of which the newest is `last_error`, and what else the detector keeps. `run` is
+# {now, findings, opened, failures, is_clean, extra}, `findings` null to keep the lines as they
+# are and `extra` the fields to write besides (`counts`, `fetched_at`). Only a clean run ends
+# the count of failures in a row: an `--apply` with no failure, or a `--check` with none that
+# found nothing to open, since a `--check` that finds an issue due says nothing of the
+# `--apply` after it.
 def record-run [context: record, run: record] {
   let detector = read-detector $context
-  let ran = $detector | upsert last_run (time-text $run.now) | upsert opened ($detector.opened ++ $run.opened)
+  let ran = $detector | upsert last_run (time-text $run.now) | upsert opened ($detector.opened ++ $run.opened) | merge $run.extra
   let kept = if $run.findings != null { $ran | upsert findings $run.findings } else { $ran }
   let counted = if ($run.failures | is-not-empty) {
     $kept | upsert last_error ($run.failures | last) | upsert consecutive_errors ($detector.consecutive_errors + 1)
@@ -125,27 +133,104 @@ def record-held [context: record, now: datetime] {
   save-detector $context (read-detector $context | upsert last_run (time-text $now))
 }
 
-# The repos upkeep reads, as {repo, policy}: all that Orca lists but those with no row, not
-# owned or with an invalid row, and those whose merged `maintenance` is `off`. An excluded
-# repo stays, and only reports.
+# The repos upkeep reads, as {repo, id, path, policy}: all that Orca lists but those with no
+# row, not owned or with an invalid row, and those whose merged `maintenance` is `off`. An
+# excluded repo stays, and only reports.
 def upkeep-repos [context: record]: nothing -> list<any> {
   listed-repos $context.orca $context.gh $context.policy | where {|clone|
     $clone.policy.reason not-in ["no row" "not owned" "invalid policy"] and $clone.policy.maintenance != "off"
-  } | select repo policy
+  } | select repo id path policy
 }
 
-# What the detector finds on one repo, from GitHub, as {found, private}: the findings, and
-# whether the repo is private.
-def find-on-repo [context: record, repo: string]: nothing -> record {
-  let head = read-heads $context.gh $repo
-  {found: (head-findings $context {repo: $repo, head: $head}), private: $head.private}
+# What the detector finds on one repo, as {found, private}: the findings, and whether the repo
+# is private. `clone` is a row of `upkeep-repos`.
+def find-on-repo [context: record, clone: record]: nothing -> record {
+  let head = read-heads $context.gh $clone.repo
+  {found: (head-findings $context {repo: $clone.repo, head: $head, clone: $clone.path}), private: $head.private}
 }
 
-# The findings of the detector on a repo's default head. `facts` is {repo, head}, the head as
-# `read-heads` gives it.
+# What mise prints as JSON for a clone, as {untrusted, value}: `untrusted` when mise refused
+# the clone's config as not trusted, which the detector reports and never changes. `facts` is
+# {clone, arguments}. Any other failure raises.
+def mise-json [context: record, facts: record]: nothing -> record {
+  let run = run-ext $context.mise [...$facts.arguments "-C" $facts.clone]
+  if $run.exit_code != 0 {
+    if ($run.stderr =~ 'are not trusted') { return {untrusted: true, value: null} }
+    error make {msg: $"mise ($facts.arguments | first) failed: ($run.stderr | one-line)"}
+  }
+  let text = $run.stdout | str trim
+  let parsed = if $text == "" { {} } else { try { $text | from json } catch { null } }
+  if ($parsed | describe) !~ '^record' { error make {msg: $"mise ($facts.arguments | first) printed no JSON object"} }
+  {untrusted: false, value: $parsed}
+}
+
+# The newest release of a GitHub repo, as {tag, problem}: `tag` null when it has none, and
+# `problem` what went wrong, or null.
+def newest-release [context: record, source: string]: nothing -> record {
+  let run = run-ext $context.gh [
+    release list "-R" $source "--limit" "1" "--exclude-drafts" "--exclude-pre-releases" "--json" tagName
+  ]
+  if $run.exit_code != 0 { return {tag: null, problem: $"gh release list failed: ($run.stderr | one-line)"} }
+  let listed = try { $run.stdout | from json } catch { null }
+  if ($listed | describe) !~ '^(list|table)' { return {tag: null, problem: "gh release list printed no list"} }
+  {tag: ($listed | get -o 0.tagName), problem: null}
+}
+
+# What the `pins` detector finds in a repo's clone, which it reads only while the clone is at
+# the default head. `facts` is {repo, head, clone}: the head as `read-heads` gives it and the
+# clone's path. A pin counts only from a file git tracks in the clone and that has no local
+# change, since mise reads the file as it is on disk. Each github-backed pin
+# that `mise outdated` does not name is compared with its repo's newest release, read once
+# per repo.
+def pin-findings [context: record, facts: record]: nothing -> list<any> {
+  let clone = $facts.clone
+  let note = {|key, line| [{repo: $facts.repo, kind: pins, key: $key, line: $line, values: null}] }
+  let at = run-ext $context.git ["-C" $clone rev-parse HEAD]
+  if $at.exit_code != 0 { error make {msg: $"git rev-parse HEAD failed in ($clone): ($at.stderr | one-line)"} }
+  if ($at.stdout | str trim) != $facts.head.sha {
+    let short = $facts.head.sha | str substring 0..11
+    return (do $note $"skipped:($short)" $"pins: skipped, ($clone) is not at ($facts.head.default_branch)")
+  }
+  let untrusted = do $note untrusted $"($facts.repo): mise config not trusted on this machine"
+  let outdated = mise-json $context {clone: $clone, arguments: [outdated "--bump" "--json" "--no-global"]}
+  if $outdated.untrusted { return $untrusted }
+  let current = mise-json $context {clone: $clone, arguments: [ls "--current" "--json" "--no-global" "-b" github]}
+  if $current.untrusted { return $untrusted }
+  let entries = pin-entries $clone {outdated: $outdated.value, current: $current.value}
+  mut tracked = []
+  for file in ($entries.outdated ++ $entries.github | get file | uniq) {
+    let is_tracked = (run-ext $context.git ["-C" $clone ls-files "--error-unmatch" $file]).exit_code == 0
+    let changed = if $is_tracked { run-ext $context.git ["-C" $clone status "--porcelain" "--" $file] }
+    if $is_tracked and $changed.exit_code == 0 and ($changed.stdout | str trim) == "" { $tracked = $tracked | append $file }
+  }
+  let tracked_files = $tracked
+  mut releases = {}
+  mut released = []
+  for pin in ($entries.github | where {|entry| $entry.file in $tracked_files }) {
+    let tool = run-ext $context.mise [tool $pin.tool "--json" "-C" $clone]
+    let backend = if $tool.exit_code == 0 { try { $tool.stdout | from json | get -o backend } catch { null } }
+    let source = backend-repo $backend
+    let release = if $tool.exit_code != 0 {
+      {tag: null, problem: $"mise tool failed: ($tool.stderr | one-line)"}
+    } else if $source == null {
+      {tag: null, problem: $"the backend ($backend | default none) is not a GitHub repo"}
+    } else if $source in ($releases | columns) {
+      $releases | get $source
+    } else {
+      newest-release $context $source
+    }
+    if $source != null and $source not-in ($releases | columns) { $releases = $releases | insert $source $release }
+    $released = $released | append ($pin | select tool requested file | merge $release)
+  }
+  detect-pins $facts.repo {outdated: ($entries.outdated | where {|entry| $entry.file in $tracked_files }), released: $released, now: (date now)}
+}
+
+# The findings of the detector on a repo's default head. `facts` is {repo, head, clone}, the
+# head as `read-heads` gives it and the clone's path.
 def head-findings [context: record, facts: record]: nothing -> list<any> {
   let repo = $facts.repo
   let head = $facts.head
+  if $context.kind == "pins" { return (pin-findings $context $facts) }
   if $context.kind == "ci-red" {
     if not $head.has_ci or not $head.head_checked { return (detect-ci-red $head {repo: $repo, runs: [], jobs: {}, now: (date now)}) }
     let runs = gh-output $context.gh [
@@ -211,8 +296,134 @@ def open-issue [context: record, facts: record]: nothing -> string {
   gh-output $context.gh $command | str trim
 }
 
-# Finds, decides and, with `apply`, opens. Returns {lines, kept, opened, failures}: what to
-# print for each finding, the report lines to keep, the issues opened, and the failures.
+# The states of the bot's closed items, read six at a time. The first read that fails raises
+# its error.
+def closed-jobs [context: record]: nothing -> list<any> {
+  let numbers = list-closed-items $context.orca $context.policy.factory.bot (0 | into datetime)
+  let read = $numbers | par-each --keep-order --threads 6 {|number|
+    try { {job: (parse-state (read-item $context.orca $number)), error: null} } catch {|problem| {job: null, error: $problem.msg} }
+  }
+  for entry in $read { if $entry.error != null { error make {msg: $entry.error} } }
+  $read | get job
+}
+
+# The two counts the digest prints, by repo, as {counts, failures}: `counts` a list of {repo,
+# stale_branches, leftover_worktrees}, each null where it could not be read, or null itself
+# when the worktrees could not be listed. The bot's closed items are read once, and only when
+# a repo has a worktree besides its main one that no open job made.
+def read-counts [context: record, repos: list<any>]: nothing -> record {
+  let listed = try { {worktrees: (list-worktrees $context.orca), error: null} } catch {|problem| {worktrees: [], error: ($problem.msg | one-line)} }
+  if $listed.error != null { return {counts: null, failures: [$"counts: ($listed.error)"]} }
+  let ids = $repos | get id
+  let candidates = $listed.worktrees | where {|worktree| not $worktree.is_main and $worktree.repo_id in $ids }
+  let leftover = if ($candidates | is-empty) { {ids: [], error: null} } else {
+    try {
+      let unclaimed = unclaimed-worktrees $candidates (list-job-items $context.orca $context.policy.factory.bot)
+      {ids: (if ($unclaimed | is-empty) { [] } else { leftover-worktrees $unclaimed (closed-jobs $context) }), error: null}
+    } catch {|problem| {ids: [], error: ($problem.msg | one-line)} }
+  }
+  mut failures = if $leftover.error != null { [$"counts: ($leftover.error)"] } else { [] }
+  mut counts = []
+  let now = date now
+  for clone in $repos {
+    let own = $listed.worktrees | where {|worktree| $worktree.repo_id == $clone.id }
+    let stale = try {
+      {count: (stale-branches (read-branches $context.gh $clone.repo) {worktree_branches: ($own | get branch), now: $now} | length), error: null}
+    } catch {|problem| {count: null, error: ($problem.msg | one-line)} }
+    if $stale.error != null { $failures = $failures | append $"($clone.repo): stale branches: ($stale.error)" }
+    $counts = $counts | append {
+      repo: $clone.repo, stale_branches: $stale.count
+      leftover_worktrees: (if $leftover.error == null { $own | where {|worktree| $worktree.id in $leftover.ids } | length })
+    }
+  }
+  {counts: $counts, failures: $failures}
+}
+
+# The routing review's source pages, by their name in the Snapshot's `[pages]`, each
+# {status, body}, or null for a page that gave no answer (`page-answer`). The request carries
+# nothing but the page's public address.
+def fetch-pages [snapshot: record]: nothing -> record {
+  mut pages = {}
+  for page in ($snapshot.pages? | default {} | transpose name url) {
+    let response = try { http get --raw --full --allow-errors --max-time 30sec $page.url } catch { null }
+    $pages = $pages | insert $page.name (page-answer $response)
+  }
+  $pages
+}
+
+# The newest two routing-fit files, oldest first, each {week, flags}. A file that does not
+# parse raises.
+def routing-fit-files [context: record]: nothing -> list<any> {
+  let files = glob $"($context.state)/routing-fit/*.json" | sort | last 2
+  mut fit = []
+  for file in $files {
+    let read = try { open --raw $file | from json } catch { null }
+    if ($read | describe) !~ '^record' { error make {msg: $"the routing-fit file ($file | slashed) does not parse"} }
+    $fit = $fit | append {week: ($file | path parse | get stem), flags: ($read.flags? | default [])}
+  }
+  $fit
+}
+
+# What `orca --version` and `claude --version` print, as {orca, claude}.
+def tool-versions [context: record]: nothing -> record {
+  mut versions = {}
+  for tool in [[name command]; [orca $context.orca] [claude $context.claude]] {
+    let run = run-ext $tool.command ["--version"]
+    if $run.exit_code != 0 { error make {msg: $"($tool.name) --version failed: ($run.stderr | one-line)"} }
+    $versions = $versions | insert $tool.name ($run.stdout | str trim)
+  }
+  $versions
+}
+
+# The plumbing proof, or null when there is none or it does not parse: doctor reports both.
+def read-proof [context: record]: nothing -> any {
+  let read = try { open --raw $"($context.state)/routing-proof.json" | from json } catch { null }
+  if ($read | describe) =~ '^record' { $read }
+}
+
+# Runs the `routing` detector, which only reports, and returns what `run-detector` returns.
+# The source pages are read when `is-pages-due` says so, and `fetched_at` is set only when
+# every page answered. Until then the page lines of earlier runs stay, and `silent` keeps when
+# each page that gave no answer first gave none (`silent-pages`).
+def run-routing [context: record, now: datetime]: nothing -> record {
+  let detector = read-detector $context
+  let read = try {
+    let snapshot = read-snapshot $context.routing
+    let is_due = is-pages-due $detector.fetched_at? {now: $now, checked: $snapshot.checked?}
+    let pages = if $is_due { fetch-pages $snapshot }
+    let urls = $snapshot.pages? | default {}
+    let silence = if $pages != null { silent-pages ($detector.silent? | default {}) {pages: $pages, urls: $urls, now: $now} }
+    let facts = {
+      models: (list-models $context.orca), series: (read-usage $context.usage $now).series
+      fit: (routing-fit-files $context), versions: (tool-versions $context), proof: (read-proof $context)
+      pages: $pages, now: $now
+    }
+    let has_every_page = $pages != null and ($pages | values | all {|answer| $answer != null })
+    let earlier_pages = if $has_every_page { [] } else {
+      $detector.findings | where {|entry| ($entry.key? | default "") =~ '^(T2|T3|shape|silent):' } | each {|entry| $entry | insert values null }
+    }
+    let silent_found = if $silence != null { $silence.found } else { [] }
+    {
+      found: ((detect-routing $snapshot $facts) ++ $silent_found ++ $earlier_pages), error: null
+      extra: (
+        (if $has_every_page { {fetched_at: (time-text $now)} } else { {} })
+        | merge (if $silence != null { {silent: $silence.silent} } else { {} })
+      )
+    }
+  } catch {|problem| {found: [], extra: {}, error: ($problem.msg | one-line)} }
+  if $read.error != null {
+    return {lines: [], kept: $detector.findings, opened: [], failures: [$"routing: ($read.error)"], extra: {}}
+  }
+  let found = $read.found | uniq-by key
+  {
+    lines: ($found | each {|finding| {repo: $finding.repo, kind: $finding.kind, key: $finding.key, done: reported, line: $finding.line} })
+    kept: $found, opened: [], failures: [], extra: $read.extra
+  }
+}
+
+# Finds, decides and, with `apply`, opens. Returns {lines, kept, opened, failures, extra}: what
+# to print for each finding, the report lines to keep, the issues opened, the failures, and
+# what else the detector keeps (`pins` keeps the two counts).
 def run-detector [context: record, apply: bool]: nothing -> record {
   let detector = read-detector $context
   let repos = upkeep-repos $context
@@ -224,7 +435,7 @@ def run-detector [context: record, apply: bool]: nothing -> record {
   mut tail: any = null
   for clone in $repos {
     let read = try {
-      let head = find-on-repo $context $clone.repo
+      let head = find-on-repo $context $clone
       let has_issue_values = $head.found | any {|finding|
         $finding.values != null and ($head.private or $finding.kind != "security")
       }
@@ -267,59 +478,80 @@ def run-detector [context: record, apply: bool]: nothing -> record {
       }
     }
   }
-  {lines: $lines, kept: $kept, opened: $opened_issues, failures: $failures}
+  let counted = if $context.kind == "pins" { read-counts $context $repos } else { {counts: null, failures: []} }
+  let extra = if $counted.counts != null { {counts: $counted.counts} } else { {} }
+  {lines: $lines, kept: $kept, opened: $opened_issues, failures: ($failures ++ $counted.failures), extra: $extra}
 }
 
-# Runs one detector over the repos. `--check` is the precheck: it records the report lines
-# and exits 0 only when `--apply` would open an issue. `--apply` opens those issues as well.
-# A repo that cannot be read is a failure that keeps its earlier lines and leaves the other
-# repos be. Without `--kind` the weekly set is meant, which is not built.
+# Runs the detectors over the repos: the one `--kind` names, else the weekly set. `--check` is
+# the precheck: it records the report lines and exits 0 only when `--apply` would open an
+# issue. `--apply` opens those issues as well. A repo that cannot be read is a failure that
+# keeps its earlier lines and leaves the other repos be, and a detector whose state file
+# cannot be read is a failure that leaves the other detectors be.
 def "main detect" [
   --check
   --apply
   --kind: string
   --usage: path
   --git: path = "git"
+  --mise: path = "mise"
+  --claude: path = "claude"
   --identity: path  # The script that prints the agent's identity, by default ~/.local/bin/agent-identity.
   --orca: path = "orca", --gh: path = "gh", --state: path, --policy: path, --dry-run
 ] {
-  if $kind == null { refuse-unbuilt "upkeep.nu detect" }
-  if $kind not-in $DETECTORS { misuse $"--kind is one of ($DETECTORS | str join ', ')." }
-  if $kind not-in $BUILT_DETECTORS { refuse-unbuilt $"upkeep.nu detect --kind ($kind)" }
+  if $kind != null and $kind not-in $DETECTORS { misuse $"--kind is one of ($DETECTORS | str join ', ')." }
   if $check == $apply { misuse "Give one of --check and --apply." }
-  let context = try {
-    detect-context {orca: $orca, gh: $gh, git: $git, identity: $identity, state: $state, policy: $policy, kind: $kind, dry_run: $dry_run}
-  } catch {|problem|
+  let kinds = if $kind == null { $WEEKLY_DETECTORS } else { [$kind] }
+  let flags = {
+    orca: $orca, gh: $gh, git: $git, mise: $mise, claude: $claude, usage: $usage, identity: $identity, state: $state
+    policy: $policy, kind: ($kinds | first), dry_run: $dry_run
+  }
+  let base = try { detect-context $flags } catch {|problem|
     print --stderr ($problem.msg | one-line)
     exit 1
   }
   let now = date now
   let shown = {|line| print ($line | merge (if $dry_run { {dry_run: true} } else { {} }) | to json --raw) }
-  if $check and ($"($context.state)/hold" | path exists) {
-    run-command {|| record-held $context $now }
+  if $check and ($"($base.state)/hold" | path exists) {
+    for each_kind in $kinds {
+      try { record-held ($base | update kind $each_kind) $now } catch {|problem| print --stderr ($problem.msg | one-line) }
+    }
     do $shown {due: false, reason: held}
     exit 1
   }
-  let outcome = try { run-detector $context $apply } catch {|problem|
-    {lines: [], kept: null, opened: [], failures: [($problem.msg | one-line)]}
+  mut lines = []
+  mut failures = []
+  for each_kind in $kinds {
+    let context = $base | update kind $each_kind
+    let outcome = try {
+      if $each_kind == "routing" { run-routing $context $now } else { run-detector $context $apply }
+    } catch {|problem|
+      {lines: [], kept: null, opened: [], failures: [($problem.msg | one-line)], extra: {}}
+    }
+    let is_clean = $apply or ($outcome.lines | all {|line| $line.done != "due" })
+    let unrecorded = try {
+      let findings = if $outcome.kept != null { keep-findings (read-detector $context).findings $outcome.kept $now }
+      record-run $context {
+        now: $now, findings: $findings, opened: $outcome.opened, failures: $outcome.failures, is_clean: $is_clean
+        extra: $outcome.extra
+      }
+      []
+    } catch {|problem| [($problem.msg | one-line)] | where {|text| $text not-in $outcome.failures } }
+    $lines = $lines ++ $outcome.lines
+    $failures = $failures ++ $outcome.failures ++ $unrecorded
   }
-  let findings = if $outcome.kept != null { keep-findings (read-detector $context).findings $outcome.kept $now }
-  let due = $outcome.lines | where {|line| $line.done == "due" }
-  let is_clean = $apply or ($due | is-empty)
-  run-command {||
-    record-run $context {now: $now, findings: $findings, opened: $outcome.opened, failures: $outcome.failures, is_clean: $is_clean}
-  }
-  for failure in $outcome.failures { print --stderr $failure }
+  for failure in $failures { print --stderr $failure }
+  let due = $lines | where {|line| $line.done == "due" }
   if $check {
     do $shown {
       due: ($due | is-not-empty), open: ($due | length)
-      reported: ($outcome.lines | where {|line| $line.done == "reported" } | length), failed: ($outcome.failures | length)
+      reported: ($lines | where {|line| $line.done == "reported" } | length), failed: ($failures | length)
     }
     exit (if ($due | is-not-empty) { 0 } else { 1 })
   }
-  for line in $outcome.lines { do $shown $line }
-  if ($outcome.lines | is-empty) { do $shown {done: nothing} }
-  if ($outcome.failures | is-not-empty) { exit 1 }
+  for line in $lines { do $shown $line }
+  if ($lines | is-empty) { do $shown {done: nothing} }
+  if ($failures | is-not-empty) { exit 1 }
 }
 
 def --wrapped "main digest" [...arguments: string] { refuse-unbuilt "upkeep.nu digest" }
