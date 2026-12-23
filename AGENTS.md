@@ -597,9 +597,10 @@ Neovim config is managed as an external git submodule (`dot_config/external_nvim
   Remote Login (SSH) at activation; on macOS 26, SSH also unlocks FileVault after a
   restart, but only over the LAN, because Tailscale isn't up before login. The
   layer's `remote-access-apps` launchd agent opens Tailscale and Orca at login. The shared
-  `lid` CLI (`lid awake` / `lid sleep`) toggles `pmset disablesleep` through a sudoers
-  rule scoped to exactly those two calls, so a closed MacBook stays reachable. The
-  GPD's side is in `docs/windows.md` (Device layer → Remote access)
+  `lid` CLI (`lid awake` / `lid sleep`, `lid status` to read it) toggles
+  `pmset disablesleep` through a sudoers rule scoped to exactly those two calls, so a
+  closed MacBook stays reachable. The GPD's side is in `docs/windows.md` (Device
+  layer → Remote access)
 - Homebrew auto-updates and upgrades on activation
 - `modules/shared/home.nix` runs an hourly APFS snapshot as a Home Manager launchd
   agent (`org.nix-community.home.apfs-snapshot`), keeping a 7-day window. It needs
