@@ -266,7 +266,7 @@ def read-live-pr [context: record, state: record, policy: record]: nothing -> an
     announce [$context.gh pr ready $"($pr.number)" "-R" $state.repo]
     return $pr
   }
-  read-pr $context.gh $state.pr.url $policy --ready-at $verdict.sha
+  read-pr $context.gh $state.pr.url $policy --ready-at $verdict.sha --state $context.state --author $state.author
 }
 
 def read-pr-state [context: record, url: string]: nothing -> string {
@@ -548,16 +548,18 @@ def read-handoff [context: record, command: string, file: path]: nothing -> reco
   $job | update request_file $request_file
 }
 
-# Whether an account wrote an issue. Nothing else of the issue is read.
-def is-by [context: record, issue: record, login: string]: nothing -> bool {
+# Whether one of these authors wrote an issue. Nothing else of the issue is read.
+def is-by [context: record, issue: record, authors: list<string>]: nothing -> bool {
   let view = gh-output $context.gh [issue view $"($issue.number)" "-R" $issue.repo "--json" author] | from json
-  $view.author.login? == $login
+  $view.author.login? in $authors
 }
 
 # Why an issue may not become a job, or null. The bot's open items are asked for only when the
-# account that runs the factory wrote the issue, and the issue's text is not read.
+# account that runs the factory or the factory's own app wrote the issue, and the issue's text
+# is not read.
 def issue-refusal [context: record, issue: record, login: string, bot: string]: nothing -> any {
-  if not (is-by $context $issue $login) { return $"the issue is not by ($login)" }
+  let authors = [$login (app-author $context.state)] | compact
+  if not (is-by $context $issue $authors) { return $"the issue is not by ($authors | each { shown-author } | str join ' or ')" }
   let item = list-linking-items $context.orca $bot $issue.url | get -o 0
   if $item != null { $"duplicate of item ($item)" }
 }
@@ -614,6 +616,13 @@ def handoff-field [job: record]: nothing -> record {
   {handoff: ($job.request_file | path basename | str replace --regex '-request\.md$' '')}
 }
 
+# Who writes the job's commits and pull request, as the field of its record: the factory's
+# GitHub App when one is set up. Without the field it is the job's login.
+def author-field [context: record]: nothing -> record {
+  let author = app-author $context.state
+  if $author == null { {} } else { {author: $author} }
+}
+
 # Makes the job's item from its handoff. An issue is refused as `admit` refuses it.
 def "main open" [
   --handoff: path
@@ -648,7 +657,7 @@ def "main open" [
     try {
       record-fact $context $item job ({
         repo: $job.repo, issue: ($place.url? | default none), login: $login, previous: $job.previous, kind: $job_kind
-      } | merge (if $row != null { {row: $row} } else { {} }) | merge (handoff-field $job))
+      } | merge (if $row != null { {row: $row} } else { {} }) | merge (handoff-field $job) | merge (author-field $context))
     } catch {|problem|
       let cancel = change-orca $context [
         bot item cancel $"($item)" "--reason" "The job could not be recorded." "--json"
@@ -722,7 +731,7 @@ def read-reported-pr [context: record, state: record, url: string]: nothing -> a
   let started_at = $state.dispatches | where role == implement | first | get at
   let is_new = $view.state == "OPEN" and ($view.createdAt | into datetime) > $started_at - $CLOCK_DIFFERENCE
   let is_own = (
-    $view.author.login == $state.login
+    $view.author.login == $state.author
     and not $view.isCrossRepository
     and $view.baseRefName == (read-heads $context.gh $state.repo).default_branch
     and ($state.pr != null or $is_new)
@@ -1178,7 +1187,7 @@ def rerun-unstarted [context: record, state: record, pr: record]: nothing -> lis
   $pr.unstarted_runs | each {|run|
     let arguments = [run rerun $run "--failed" "-R" $state.repo]
     if $context.dry_run { announce [$context.gh ...$arguments]; return null }
-    let rerun = run-ext $context.gh $arguments
+    let rerun = write-with-gh $context $state.repo $arguments --author $state.author
     if $rerun.exit_code != 0 { $"The checks of run ($run) were not started again: ($rerun.stderr | one-line)" }
   } | compact
 }

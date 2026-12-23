@@ -280,13 +280,21 @@ def head-findings [context: record, facts: record]: nothing -> list<any> {
   }
 }
 
-# The factory's issues in a repo, open and closed, as {title, state}: the newest 100.
+# The factory's issues in a repo, open and closed, as {title, state}: the newest 100 by the
+# owner, and those by the factory's own app when one is set up.
 def factory-issues [context: record, facts: record]: nothing -> list<any> {
-  gh-output $context.gh [
-    issue list "-R" $facts.repo "--state" all "--author" $facts.login "--search" "factory in:title sort:created-desc"
-    "--limit" "100"
-    "--json" "number,title,state"
-  ] | from json | require-each-fields "an issue" [title state]
+  let app = app-author $context.state
+  let authors = [["--author" $facts.login]] ++ (if $app != null { [["--app" ($app | path basename)]] } else { [] })
+  mut issues = []
+  for author in $authors {
+    let found = gh-output $context.gh [
+      issue list "-R" $facts.repo "--state" all ...$author "--search" "factory in:title sort:created-desc"
+      "--limit" "100"
+      "--json" "number,title,state"
+    ] | from json | require-each-fields "an issue" [title state]
+    $issues = $issues ++ $found
+  }
+  $issues
 }
 
 # The line that ends an issue the factory opens: on Windows `Assisted-by` with what
@@ -319,7 +327,9 @@ def open-issue [context: record, facts: record]: nothing -> string {
   }
   mkdir ($body_file | path dirname)
   $"($facts.issue.body)($facts.tail)" | save --force --raw $body_file
-  gh-output $context.gh $command | str trim
+  let created = write-with-gh $context $facts.repo $command
+  if $created.exit_code != 0 { error make {msg: $"gh issue create failed: ($created.stderr | str trim)"} }
+  $created.stdout | str trim
 }
 
 # The states of the bot's closed items, read six at a time. The first read that fails raises

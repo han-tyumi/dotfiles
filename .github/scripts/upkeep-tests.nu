@@ -256,7 +256,7 @@ def run-detect [arguments: list<string>, options: record = {}]: nothing -> recor
       "--claude" (stand-in-path $folder claude)
     ]
   }
-  let run = with-env (path-first $folder) {
+  let run = with-env (as-bot-stand-in $folder | merge (path-first $folder)) {
     cd $folder
     run-ext $nu.current-exe [
       "--no-config-file" $"($folder)/upkeep.nu" ...$arguments "--policy" $"($folder)/policy.toml" ...$detect_flags
@@ -889,6 +889,20 @@ def detect-cases []: nothing -> list<any> {
       assert equal $run.bodies [{name: "upkeep-ci-red.md", text: $"($template)($attribution)"}]
       let admitted = run-detect [detect "--apply" "--kind" ci-red] ((red-options) | insert rows {$REPO: {maintenance: issues, auto_admit: [ci-red]}})
       assert equal $admitted.changes [$"gh issue create -R ($REPO) --title [factory:ci-red] main red at ($short) --body-file ($admitted.state)/bodies/upkeep-ci-red.md --label factory"]
+    }}
+    {name: "detect --apply: with an app set up, the app opens the issue, and one it filed counts", run: {||
+      let run = run-detect [detect "--apply" "--kind" ci-red] ((red-options) | insert state_text $APP_FILE)
+      assert equal $run.exit_code 0 $run.stderr
+      assert equal (calls-as-app $run.folder | each { unstamped }) ($run.changes | each {|call| $"token-for-($REPO): ($call)" })
+      assert equal ($run.changes | length) 1
+      let filed = {
+        call: $"gh issue list -R ($REPO) --state all --app octo-bot "
+        replies: [(reply ([(issue-row $"[factory:ci-red] main red at ($short)" CLOSED)] | to json))]
+      }
+      let again = run-detect [detect "--apply" "--kind" ci-red] ((red-options) | merge {state_text: $APP_FILE, answers: [$filed]})
+      assert equal [$again.exit_code $again.changes] [0 []]
+      let plain = run-detect [detect "--apply" "--kind" ci-red] (red-options)
+      assert equal (calls-as-app $plain.folder) []
     }}
     {name: "detect --apply: an issue already filed for the head, even closed, opens nothing", run: {||
       let closed = {$REPO: [(issue-row $"[factory:ci-red] main red at ($short)" CLOSED)]}

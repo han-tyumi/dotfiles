@@ -245,8 +245,8 @@ worktrees, and asks you before anything merges.
 - **The scripts** — `dot_config/orca-factory/` → `~/.config/orca-factory/`:
   `factory.nu` (jobs), `intake.nu`, `upkeep.nu` (detectors, the digest, the hold),
   `provision.nu` (the bot's automations; run by hand), `doctor.nu` (read-only checks),
-  `lib.nu`, `guard-push` (the push guard below), the rendered `policy.toml` and
-  `routing.md`. Their state is under `~/.local/state/orca-factory/`. Both CI jobs run
+  `lib.nu`, `as-bot` (the factory's own GitHub identity, below), `guard-push` (the push
+  guard below), the rendered `policy.toml` and `routing.md`. Their state is under `~/.local/state/orca-factory/`. Both CI jobs run
   `.github/scripts/*-tests.nu`, and the Windows job checks the rendered policy's rows.
 - **Who writes what** — chezmoi alone writes `SOUL.md`, `skills/`, the bot's two
   settings files, the worker skill and `~/.config/orca-factory` (except
@@ -275,6 +275,18 @@ worktrees, and asks you before anything merges.
   git -C <clone> config hook.factory-guard-push.event pre-push
   git -C <clone> config hook.factory-guard-push.command '~/.config/orca-factory/guard-push'
   ```
+- **Its own GitHub identity** — with a GitHub App set up on the machine, the factory's
+  commits, pushes, PRs and comments are the app's (`<slug>[bot]`), through `as-bot`.
+  Merges, and the issues and chats you write, stay yours. The app is a private one on
+  your account, with write access to contents, issues, pull requests, actions and
+  workflows, no webhook, and installed on the factory's repos only. Its two files go in
+  `~/.local/state/orca-factory/app/`, by hand and never in this repo: `app.json`
+  (`{"slug", "client_id", "bot_id"}`, where `bot_id` is the `id` that
+  `gh api 'users/<slug>[bot]'` prints) and `key.pem`, the private key. Without
+  `app.json` the factory acts under your login, and does not see what the app opened, so
+  every machine that runs the factory needs both files. A job keeps the identity it was
+  opened with. A repo that joins needs the app installed on it too: `doctor.nu` fails
+  when it is not, and `doctor.nu --repo` has a line for it.
 - **Your side** — the digest is posted on the `Factory digest` item when something
   changed since the last one, and on the week's first run; the factory's own asks
   arrive on the `Factory health` item. `nu ~/.config/orca-factory/upkeep.nu hold on`

@@ -1692,7 +1692,7 @@ def start-cases []: nothing -> list<any> {
 def header-of [changes: record = {}, row: record = {}]: nothing -> list<string> {
   brief-header ({
     role: implement, item: 12, k: 1, row: standard, kind: change, repo: $REPO, default_branch: main
-    login: octo-dev, home: "C:/Users/dev", policy: (repo-policy $row), source: $ISSUE_URL
+    login: octo-dev, author: octo-dev, home: "C:/Users/dev", policy: (repo-policy $row), source: $ISSUE_URL
     report_file: ".scratch/factory/12/1-implement.md", lenses: []
   } | merge $changes) | lines
 }
@@ -1718,6 +1718,13 @@ def brief-header-cases []: nothing -> list<any> {
         "Check command: none"
       ]
       assert (($lines | last) starts-with "Untrusted text: the request is this brief")
+    }}
+    {name: "brief-header: an implementer who acts as the app is told through which script", run: {||
+      let acting = {author: "app/octo-bot"}
+      let line = "Acts as: octo-bot[bot], through C:/Users/dev/.config/orca-factory/as-bot"
+      assert ($line in (header-of $acting))
+      assert not (do $has_line (header-of) "Acts as:")
+      assert not (do $has_line (header-of ($acting | merge {role: review, pr_url: $PR_URL, branch: fix-parser})) "Acts as:")
     }}
     {name: "brief-header: the other roles are read-only", run: {||
       for role in [plan investigate review] {
@@ -2540,7 +2547,7 @@ def run-factory [arguments: list<string>, options: record = {}]: nothing -> reco
   let run = with-env ({
     ORCA_AGENT_SESSION_ID: ($chat | default "")
     GIT_CONFIG_GLOBAL: $"($folder)/no-git-config"
-  } | merge (path-first $folder)) {
+  } | merge (as-bot-stand-in $folder $options.app_refusal?) | merge (path-first $folder)) {
     if $chat == null { hide-env ORCA_AGENT_SESSION_ID }
     run-ext $nu.current-exe [
       "--no-config-file" $script ...($arguments | with-usage $folder [[admit] [start]] | each { str replace --all "<dir>" $folder })
@@ -4078,7 +4085,7 @@ def followup-cases []: nothing -> list<any> {
   }
   $texts ++ $refused ++ [
     {name: "header-text: one sentence for each reason", run: {||
-      let place = {repo: $REPO, login: octo-dev}
+      let place = {repo: $REPO, author: octo-dev}
       let sentences = [
         first-line header-line role-line sha row lenses findings ran verdict-must verdict-ran no-report pr
       ] | each {|reason| header-text $reason [docs verify] $place }
@@ -4094,7 +4101,7 @@ def followup-cases []: nothing -> list<any> {
       let rejected = $sources | parse --regex 'do \$reject (?<reason>[a-z-]+)' | get reason
       let reasons = $raised ++ $rejected | uniq
       assert equal ($reasons | length) 12
-      let place = {repo: $REPO, login: octo-dev}
+      let place = {repo: $REPO, author: octo-dev}
       for reason in $reasons {
         assert equal (report-reason $reason) $reason
         assert (($reason == "first-line") == ((header-text $reason [] $place) == (header-text hello [] $place)))
@@ -6195,7 +6202,7 @@ def definition-cases []: nothing -> list<any> {
   let texts = [
     [name to steps options text];
     ["changelog" implement $PASSED $MISSING "This change needs an entry in `CHANGELOG.md`. Add it, push, and report with the new head."]
-    ["title" implement $PASSED $titled $"The pull request title must match `($TITLE_PATTERN)`. Change it with `gh pr edit`, and report."]
+    ["title" implement $PASSED $titled $"The pull request title must match `($TITLE_PATTERN)`. Change it as your role file says, and report."]
     ["ran" review $ran_needed {} $"PR: `($PR_URL)`. Run the check command at the head, and report again with `Ran:`."]
     ["must" review [...$REVIEWED $"($PASS) must=1"] {} $"PR: `($PR_URL)`. Your `pass` carries a `must`. Review the head again and report."]
   ] | each-case "followup --kind dod: the text of a line" {|case|
@@ -6776,7 +6783,7 @@ def run-doctor [arguments: list<string>, options: record = {}]: nothing -> recor
   let policy_text = $options.policy_text? | default (with-rows $rows | update factory.source_dir $source | to toml)
   $policy_text | save $"($folder)/policy.toml"
 
-  let run = with-env ({GIT_CONFIG_GLOBAL: $git_config} | merge (path-first $folder)) {
+  let run = with-env ({GIT_CONFIG_GLOBAL: $git_config} | merge (as-bot-stand-in $folder $options.app_refusal?) | merge (path-first $folder)) {
     let inherited = $env | columns | where {|name|
       $name in [CLAUDE_CODE_EFFORT_LEVEL ANTHROPIC_MODEL CLAUDE_CODE_SUBAGENT_MODEL] or $name =~ '^ANTHROPIC_DEFAULT_\w+_MODEL$'
     }
@@ -7469,6 +7476,21 @@ def doctor-cases []: nothing -> list<any> {
       let gone = $"($env.CASE_FOLDERS | slashed-path)/no-such-clone"
       let unread = run-doctor [] {clone_path: $gone}
       assert equal $unread.lines [$"27. ($REPO): git could not read the clone at ($gone)"] $unread.stderr
+    }}
+    {name: "doctor 28: the app must be able to write to each repo, when one is set up", run: {||
+      let refusal = "as-bot: the app is not installed on octo-dev/widgets"
+      let refused = run-doctor [] {app_refusal: $refusal, state_files: $APP_FILE}
+      assert equal $refused.lines [$"28. ($REPO): ($refusal)"] $refused.stderr
+      assert equal (run-doctor [] {state_files: $APP_FILE}).lines []
+      for case in [[refusal line]; [null "GitHub App: octo-bot[bot] may work here"] [$refusal $"GitHub App: ($refusal)"]] {
+        let joining = run-doctor ["--repo" octo-dev/widgets] {app_refusal: $case.refusal, state_files: $APP_FILE}
+        assert ($case.line in ($joining.stdout | lines)) $joining.stdout
+      }
+      assert not ((run-doctor ["--repo" octo-dev/widgets]).stdout has "GitHub App:")
+      assert equal (run-doctor [] {app_refusal: $refusal}).lines []
+      let broken = run-doctor [] {state_files: {"app/app.json": "{}"}}
+      assert equal ($broken.lines | length) 1
+      assert ($broken.lines.0 ends-with "app/app.json names no app.") $broken.stdout
     }}
     {name: "doctor: makes no write (the stand-in's calls hold reads only)", run: {||
       let clean = run-doctor []
@@ -8787,6 +8809,255 @@ def health-cases []: nothing -> list<any> {
   ]
 }
 
+# Jobs whose commits and pull request the factory's own GitHub App writes.
+def app-cases []: nothing -> list<any> {
+  let app_job = $"($JOB) author=app/octo-bot"
+  let app_file = {"state/app/app.json": ($APP_FILE | values | first)}
+  let by_app = {author: "app/octo-bot"}
+  let implementing = [$app_job ...($IMPLEMENTING | skip 1)]
+  let passed = [$app_job ...($PASSED | skip 1)]
+  let open_issue = [open "--handoff" "<dir>/handoff.md" "--title" "widgets: mend the parser" "--done-means-file" "<dir>/done.md"]
+  [
+    {name: "app: a job names its author, and one without keeps its login", run: {||
+      assert equal (build-state [$app_job] | select login author) {login: octo-dev, author: "app/octo-bot"}
+      assert equal (build-state [$JOB]).author octo-dev
+    }}
+    {name: "app: app-author reads the state folder, and a broken file is an error", run: {||
+      let state = mktemp --tmpdir-path $env.CASE_FOLDERS --directory
+      assert equal (app-author $state) null
+      mkdir $"($state)/app"
+      $APP_FILE | values | first | save $"($state)/app/app.json"
+      assert equal (app-author $state) "app/octo-bot"
+      for text in ["{" "{}" '{"slug":"Octo Bot"}'] {
+        $text | save --force $"($state)/app/app.json"
+        assert error { app-author $state }
+      }
+      assert equal ("app/octo-bot" | shown-author) "octo-bot[bot]"
+      assert equal ("octo-dev" | shown-author) octo-dev
+    }}
+    {name: "app: open records the app as the job's author, and takes an issue the app wrote", run: {||
+      for author in [octo-dev "app/octo-bot"] {
+        let run = run-factory $open_issue {files: ($ISSUE_MAIL | merge $app_file), answers: (issue-answers {} $author)}
+        assert-ended $run 0 {item: 12}
+        assert equal ($run.changes | last) $"orca bot item comment 12 --text FACTORY ($ISSUE_JOB) author=app/octo-bot --json"
+      }
+      let other = run-factory $open_issue {files: ($ISSUE_MAIL | merge $app_file), answers: (issue-answers {} passer-by)}
+      assert-ended $other 0 {decision: refused, reason: "the issue is not by octo-dev or octo-bot[bot]"}
+      let no_app = run-factory $open_issue {files: $ISSUE_MAIL, answers: (issue-answers {} "app/octo-bot")}
+      assert-ended $no_app 0 {decision: refused, reason: "the issue is not by octo-dev"}
+    }}
+    {name: "app: record takes the pull request of the job's author alone", run: {||
+      for case in [
+        [steps pr recorded];
+        [$implementing $by_app true] [$implementing {author: octo-dev} false] [$implementing {author: "app/other"} false]
+        [$IMPLEMENTING $by_app false] [$IMPLEMENTING {} true]
+      ] {
+        let run = run-factory $RECORD {steps: $case.steps, files: ({"report.md": (job-report implement)} | merge $app_file), pr: $case.pr}
+        assert-ended $run 0 {recorded: $case.recorded}
+      }
+    }}
+    {name: "app: land-decision takes the pull request of the job's author alone", run: {||
+      let own = land-of $passed {pr: $by_app}
+      assert not equal $own.reason? "the pull request is not by octo-bot[bot]"
+      assert equal (land-of $passed).reason "the pull request is not by octo-bot[bot]"
+    }}
+    {name: "app: a draft is marked ready and checks start again as the app, and the owner merges", run: {||
+      let ready = run-factory $NEXT {steps: $passed, pr: ($by_app | insert draft true), files: $app_file}
+      assert-ended $ready 0 {action: land}
+      assert equal (calls-as-app $ready.folder) ["token-for-octo-dev/widgets: gh pr ready 7 -R octo-dev/widgets"]
+
+      let rerun = run-factory $WAIT {steps: $passed, pr: ($by_app | insert checks unstarted), files: $app_file}
+      assert equal (calls-as-app $rerun.folder) [$"token-for-octo-dev/widgets: ($RERUN)"]
+
+      let merge = run-land [$app_job ...($AGREED | skip 1)] {pr: $by_app, files: $app_file}
+      assert ($merge.changes | any { $in starts-with "gh pr merge 7 " }) $merge.stdout
+      assert equal (calls-as-app $merge.folder) []
+    }}
+    {name: "app: nothing is written as the owner when the app gives no token", run: {||
+      let options = {steps: $passed, pr: ($by_app | insert draft true), files: $app_file, app_refusal: "GitHub gave no token"}
+      let run = run-factory $NEXT $options
+      assert equal $run.exit_code 1
+      assert ($run.stderr has "GitHub gave no token") $run.stderr
+      assert equal $run.changes []
+    }}
+    {name: "app: a job keeps the identity it was opened with", run: {||
+      let owners = run-factory $NEXT {steps: $PASSED, pr: {draft: true}, files: $app_file}
+      assert equal $owners.changes ["gh pr ready 7 -R octo-dev/widgets"]
+      assert equal (calls-as-app $owners.folder) []
+
+      let gone = run-factory $NEXT {steps: $passed, pr: ($by_app | insert draft true)}
+      assert equal [$gone.exit_code $gone.changes] [1 []]
+      assert ($gone.stderr has "the job acts as octo-bot[bot], which is not set up on this machine") $gone.stderr
+    }}
+    {name: "app: with no app set up, the account of gh writes", run: {||
+      let run = run-factory $NEXT {steps: $PASSED, pr: {draft: true}}
+      assert equal $run.changes ["gh pr ready 7 -R octo-dev/widgets"]
+      assert equal (calls-as-app $run.folder) []
+    }}
+  ]
+}
+
+const AS_BOT = path self ../../dot_config/orca-factory/executable_as-bot
+
+# Stands in for GitHub's API and for gh. It writes the header of each request beside the
+# address it went to, and answers from the files installation, user and grant.
+const API_STAND_IN = r#'here="$(dirname "$0")"
+for address in "$@"; do :; done
+{ echo "$address"; cat; echo; } >> "$here/requests"
+case "$address" in
+  */installation) answer="$here/installation" ;;
+  */users/*) answer="$here/user" ;;
+  *) answer="$here/grant" ;;
+esac
+[ -s "$answer" ] || exit 22
+cat "$answer"
+'#
+
+# A clone with a linked worktree, an app folder with a new key, and the stand-ins.
+def app-place [options: record = {}]: nothing -> record {
+  let folder = mktemp --tmpdir-path $env.CASE_FOLDERS --directory | str replace --all '\' '/'
+  let clone = $"($folder)/clone"
+  let tree = $"($folder)/tree"
+  ^git init --quiet --initial-branch main $clone
+  ^git -C $clone remote add origin ($options.origin? | default "git@github.com:octo-dev/widgets.git")
+  git-commit $clone | ignore
+  ^git -C $clone worktree add --quiet -b f12-job $tree
+  mkdir $"($folder)/app" $"($folder)/bin"
+  $APP_FILE | values | first | save $"($folder)/app/app.json"
+  $"#!/bin/sh\n($API_STAND_IN)" | save --raw $"($folder)/bin/curl"
+  "#!/bin/sh\necho \"$GH_TOKEN: $*\"\n" | save --raw $"($folder)/bin/gh"
+  if $nu.os-info.name != "windows" { ^chmod +x $"($folder)/bin/curl" $"($folder)/bin/gh" }
+  {access_tokens_url: "https://api.github.com/app/installations/42/access_tokens", app_slug: ($options.slug? | default octo-bot)}
+  | to json | save $"($folder)/bin/installation"
+  {login: "octo-bot[bot]", id: ($options.bot_id? | default 77), url: "https://api.github.com/users/octo-bot"} | to json | save $"($folder)/bin/user"
+  let grant = {
+    token: "ghs_test", expires_at: "2026-01-05T10:00:00Z"
+    permissions: ({contents: write, issues: write, pull_requests: write, actions: write, workflows: write, metadata: read} | merge ($options.permissions? | default {}))
+    repositories: [{name: widgets, permissions: {admin: false}}]
+  }
+  if not ($options.no_grant? | default false) { $grant | to json | save $"($folder)/bin/grant" }
+  let made = run-as-bot-in $folder $clone ['openssl genrsa -out "$ORCA_FACTORY_APP/key.pem" 2048 2>/dev/null'] --is-command
+  assert equal $made.exit_code 0 $made.stderr
+  {folder: $folder, clone: $clone, tree: $tree}
+}
+
+# Runs as-bot, or a shell command, in a folder with the stand-ins first on the path. Git's
+# bash puts its own folders first, so the path is set inside it.
+def run-as-bot-in [folder: string, place: string, arguments: list<string>, --is-command]: nothing -> record {
+  let shell = if $nu.os-info.name == "windows" { find-bash (^git --exec-path) } else { "sh" }
+  let command = if $is_command { $arguments | first } else { 'exec sh "$script" "$@"' }
+  let start = 'bin="$(cd "$1" && pwd -P)/bin"; PATH="$bin:$PATH"; export PATH; cd "$2"; script="$3"; shift 3; '
+  let script = $AS_BOT | str replace --all '\' '/'
+  with-env {ORCA_FACTORY_APP: $"($folder)/app", GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: $"($folder)/no-git-config"} {
+    run-ext $shell ["-c" $"($start)($command)" as-bot $folder $place $script ...(if $is_command { [] } else { $arguments })]
+  }
+}
+
+def as-bot-cases []: nothing -> list<any> {
+  [
+    {name: "as-bot token: a signed proof buys a token of that repo alone", run: {||
+      let place = app-place
+      let run = run-as-bot-in $place.folder $place.tree [token octo-dev/widgets]
+      assert equal ($run | update stdout { str trim }) {stdout: ghs_test, stderr: "", exit_code: 0}
+      let requests = open --raw $"($place.folder)/bin/requests" | lines
+      assert equal ($requests | where $it starts-with "https:") [
+        "https://api.github.com/repos/octo-dev/widgets/installation" "https://api.github.com/app/installations/42/access_tokens"
+      ]
+      let proof = $requests | parse "Authorization: Bearer {header}.{claims}.{signature}" | first
+      let claims = $proof.claims | decode base64 --url --nopad | decode utf-8 | from json
+      assert equal $claims.iss "Iv1.test"
+      assert equal ($claims.exp - $claims.iat) 600
+      assert equal ($proof.header | decode base64 --url --nopad | decode utf-8 | from json) {alg: RS256, typ: JWT}
+      assert (($proof.signature | decode base64 --url --nopad | bytes length) == 256)
+    }}
+    {name: "as-bot setup: the worktree commits as the app, and the clone as before", run: {||
+      let place = app-place
+      let run = run-as-bot-in $place.folder $place.tree [setup]
+      assert equal ($run | update stdout { str trim }) {stdout: "octo-bot[bot]", stderr: "", exit_code: 0}
+      let again = run-as-bot-in $place.folder $place.tree [setup]
+      assert equal $again.exit_code 0 $again.stderr
+      let config = {|where, key|
+        run-ext git ["-C" $where config (if $where == $place.tree { "--worktree" } else { "--local" }) "--get-all" $key] | get stdout | lines
+      }
+      assert equal (do $config $place.tree user.email) ["77+octo-bot[bot]@users.noreply.github.com"]
+      assert equal (do $config $place.tree user.name) ["octo-bot[bot]"]
+      assert equal (do $config $place.tree commit.gpgsign) ["false"]
+      assert equal (do $config $place.clone user.name) []
+      assert equal (^git -C $place.tree remote get-url --push origin) "https://github.com/octo-dev/widgets.git"
+      assert equal (^git -C $place.clone remote get-url --push origin) "git@github.com:octo-dev/widgets.git"
+      assert equal (do $config $place.tree credential.https://github.com.helper | first) ""
+      assert equal (do $config $place.tree credential.https://github.com.helper | length) 2
+
+      let filled = run-as-bot-in $place.folder $place.tree ['printf "protocol=https\nhost=github.com\n\n" | GIT_TERMINAL_PROMPT=0 git credential fill'] --is-command
+      assert ($filled.stdout has "username=x-access-token\npassword=ghs_test") $filled.stderr
+    }}
+    {name: "as-bot setup: refuses the main checkout, and changes nothing without a token", run: {||
+      let place = app-place {no_grant: true}
+      let main = run-as-bot-in $place.folder $place.clone [setup]
+      assert equal [$main.exit_code ($main.stderr | str trim)] [1 "as-bot: this is the clone's main checkout, not a linked worktree"]
+      let refused = run-as-bot-in $place.folder $place.tree [setup]
+      assert equal [$refused.exit_code ($refused.stderr | str trim)] [1 "as-bot: GitHub gave no token for octo-dev/widgets"]
+      assert equal (run-ext git ["-C" $place.tree config "--worktree" "--get" user.name]).stdout ""
+    }}
+    {name: "as-bot gh: runs with the token, and never merges", run: {||
+      let place = app-place {origin: "https://github.com/octo-dev/widgets"}
+      let run = run-as-bot-in $place.folder $place.tree [gh pr create "--title" "fix: a b"]
+      assert equal ($run | update stdout { str trim }) {stdout: "ghs_test: pr create --title fix: a b", stderr: "", exit_code: 0}
+      let merge = run-as-bot-in $place.folder $place.tree [gh pr merge "7"]
+      assert equal [$merge.exit_code $merge.stdout] [1 ""]
+      for act in [
+        [pr "-R" octo-dev/widgets merge "7"] [pr review "7" "--approve"] [api "-X" PUT repos/octo-dev/widgets/pulls/7/merge]
+        [api graphql "-f" "query=mutation { mergePullRequest(input: {}) { clientMutationId } }"]
+      ] {
+        let run = run-as-bot-in $place.folder $place.tree [gh ...$act]
+        assert equal [$run.exit_code $run.stdout] [1 ""] ($act | str join " ")
+      }
+    }}
+    {name: "as-bot setup: fails when Git would still go round the app", run: {||
+      let past = "as-bot: origin does not reach github.com as the app"
+      for case in [
+        [origin setting value words];
+        ["https://octo-dev:secret@github.com/octo-dev/widgets" null null "as-bot: origin holds a password, which Git would use instead of the app's token"]
+        ["https://github.com/octo-dev/widgets" "url.git@github.com:.insteadOf" "https://github.com/" $"($past), but goes to git@github.com:octo-dev/widgets"]
+        ["git@github.com:octo-dev/widgets" "url.git@github.com-work:octo-dev/.insteadOf" "git@github.com:octo-dev/" $"($past), but goes to git@github.com-work:octo-dev/widgets"]
+        ["https://github.com/octo-dev/widgets" remote.origin.pushurl "ssh://git@example.com/widgets" $"($past), but goes to ssh://git@example.com/widgets"]
+      ] {
+        let place = app-place {origin: $case.origin}
+        if $case.setting != null { ^git -C $place.clone config $case.setting $case.value }
+        let run = run-as-bot-in $place.folder $place.tree [setup]
+        assert equal ($run | update stderr { str trim }) {stdout: "", stderr: $case.words, exit_code: 1}
+      }
+    }}
+    {name: "as-bot: app.json must name the app GitHub knows", run: {||
+      let renamed = app-place {slug: octo-robot}
+      let token = run-as-bot-in $renamed.folder $renamed.tree [token octo-dev/widgets]
+      assert equal ($token | update stderr { str trim }) {stdout: "", stderr: "as-bot: the app is not named octo-bot, as app.json says", exit_code: 1}
+      let other = app-place {bot_id: 778}
+      let check = run-as-bot-in $other.folder $other.tree [check octo-dev/widgets]
+      assert equal ($check | update stderr { str trim }) {stdout: "", stderr: "as-bot: the id of octo-bot[bot] is not 77, as app.json says", exit_code: 1}
+    }}
+    {name: "as-bot check: names each access that is missing", run: {||
+      let whole = app-place
+      assert equal (run-as-bot-in $whole.folder $whole.tree [check octo-dev/widgets]) {stdout: "", stderr: "", exit_code: 0}
+      let part = app-place {permissions: {issues: read, workflows: read}}
+      let run = run-as-bot-in $part.folder $part.tree [check octo-dev/widgets]
+      assert equal [$run.exit_code ($run.stderr | str trim)] [1 "as-bot: the app may not write on octo-dev/widgets: issues workflows"]
+      let none = app-place {no_grant: true}
+      let refused = run-as-bot-in $none.folder $none.tree [check octo-dev/widgets]
+      assert equal [$refused.exit_code ($refused.stderr | str trim)] [1 "as-bot: GitHub gave no token for octo-dev/widgets"]
+    }}
+    {name: "as-bot: refuses an origin elsewhere and a name that is no repo", run: {||
+      let place = app-place {origin: "https://example.com/octo-dev/widgets"}
+      let elsewhere = run-as-bot-in $place.folder $place.tree [setup]
+      assert equal [$elsewhere.exit_code ($elsewhere.stderr | str trim)] [1 "as-bot: origin is not on github.com"]
+      for name in [widgets "octo-dev/widgets/x" "octo-dev/wid gets" "/widgets"] {
+        assert equal (run-as-bot-in $place.folder $place.tree [token $name]).exit_code 1
+      }
+      assert not ($"($place.folder)/bin/requests" | path exists)
+    }}
+  ]
+}
+
 def main [] {
   let folder = mktemp --tmpdir --directory | path expand
   let policy_file = $folder | path join policy.toml
@@ -8799,7 +9070,7 @@ def main [] {
     (forgery-cases) (fail-type-cases) (dod-cases) (crew-cases) (transition-cases) (answer-cases) (resume-cases) (early-wake-cases) (combined-cases) (start-cases)
     (brief-header-cases) (land-cases) (adapter-cases)
     (stand-in-cases) (refusal-cases) (upkeep-cases) (ownership-cases) (intake-cases) (record-cases) (next-cases) (worker-cases) (look-first-cases) (push-guard-cases) (followup-cases)
-    (wait-cases) (second-job-cases) (owner-words-cases) (issue-cases) (definition-cases) (ask-cases) (landing-cases) (closing-cases) (answered-cases) (changed-output-cases) (dry-run-cases) (usage-cases)
+    (wait-cases) (second-job-cases) (app-cases) (as-bot-cases) (owner-words-cases) (issue-cases) (definition-cases) (ask-cases) (landing-cases) (closing-cases) (answered-cases) (changed-output-cases) (dry-run-cases) (usage-cases)
     (doctor-cases) (provision-cases) (routing-check-cases) (sweep-cases) (health-cases)
   ] | flatten
   let failures = $cases | par-each --keep-order {|case|

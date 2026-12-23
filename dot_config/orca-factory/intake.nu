@@ -127,15 +127,20 @@ def intake-repos [context: record]: nothing -> list<string> {
   | where {|clone| not $clone.policy.excluded and $clone.policy.intake != false } | get repo
 }
 
-# The open issues by the owner that carry the intake label, as {url, number, repo, title}.
-# A row whose link is no plain link to an issue is left out.
+# The open issues by the owner or the factory's own app that carry the intake label, as {url,
+# number, repo, title}. A row whose link is no plain link to an issue is left out.
 def search-issues [context: record]: nothing -> list<any> {
   let label = $context.policy.factory.intake_label
-  let run = run-ext $context.gh [
-    search issues "--author" "@me" "--label" $label "--state" open "--limit" "50" "--json" "url,number,repository,title"
-  ]
-  if $run.exit_code != 0 { error make {msg: $"gh search issues failed: ($run.stderr | one-line)"} }
-  let rows = $run.stdout | from json | require-each-fields "an issue of the search" [url number repository title]
+  let app = app-author $context.state
+  let authors = [["--author" "@me"]] ++ (if $app != null { [["--app" ($app | path basename)]] } else { [] })
+  mut rows = []
+  for author in $authors {
+    let run = run-ext $context.gh [
+      search issues ...$author "--label" $label "--state" open "--limit" "50" "--json" "url,number,repository,title"
+    ]
+    if $run.exit_code != 0 { error make {msg: $"gh search issues failed: ($run.stderr | one-line)"} }
+    $rows = $rows ++ ($run.stdout | from json | require-each-fields "an issue of the search" [url number repository title])
+  }
   mut issues = []
   for row in $rows {
     let place = issue-place $row.url
@@ -157,7 +162,7 @@ def read-issue [context: record, issue: record]: nothing -> record {
 def move-label [context: record, issue: record, labels: record] {
   let command = [issue edit $"($issue.number)" "-R" $issue.repo "--remove-label" $labels.from "--add-label" $labels.to]
   if $context.dry_run { return (announce [$context.gh ...$command]) }
-  let run = run-ext $context.gh $command
+  let run = write-with-gh $context $issue.repo $command
   if $run.exit_code != 0 { error make {msg: $"gh issue edit ($issue.number) -R ($issue.repo) failed: ($run.stderr | one-line)"} }
 }
 

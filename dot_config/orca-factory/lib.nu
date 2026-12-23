@@ -12,6 +12,7 @@ const IMPLEMENT_ROWS = [trivial routine standard complex]
 const REVIEW_ROWS = [light deep risk]
 const LENS_KEYS = [approach docs verify security deps workflow ui]
 export const OWNER_REQUEST = "owner request"
+const OWN_AS_BOT = path self as-bot
 
 # Stands in a changed-path list for the paths GitHub left out.
 const INCOMPLETE_LIST = "(file list incomplete)"
@@ -1006,6 +1007,7 @@ export def parse-state [item: record]: nothing -> record {
     links: $item.links
     repo: $job.repo?
     login: $job.login?
+    author: ($job.author? | default $job.login?)
     source: (if ($job.issue? | default "none") == "none" { $OWNER_REQUEST } else { $job.issue })
     previous: ($job.previous? | default "none")
     handoff: ($job.handoff? | default "none")
@@ -3045,8 +3047,8 @@ export def land-decision [state: record, pr: record, context: record]: nothing -
     "the pull request moved after its review"
   } else if $pr.state != "OPEN" {
     $"the pull request is ($pr.state)"
-  } else if $pr.author != $state.login {
-    $"the pull request is not by ($state.login)"
+  } else if $pr.author != $state.author {
+    $"the pull request is not by ($state.author | shown-author)"
   } else if $pr.cross_repository {
     "the pull request comes from another repository"
   } else if $pr.base != $state.pr.base or $pr.branch != $state.pr.branch {
@@ -3109,7 +3111,7 @@ export def cut-comments [bodies: list<string>, limit: int]: nothing -> record {
 
 # The header of a worker's brief, which only the script writes.
 #
-# `fields` is {role, item, k, row, kind, repo, default_branch, login, home, policy,
+# `fields` is {role, item, k, row, kind, repo, default_branch, login, author, home, policy,
 # source, report_file, lenses}, where a null `default_branch` leaves its field out, with `pr_url` and `branch` for a reviewer, `repro`
 # (a report's path) when its review runs a reproduction again, and `earlier_report` (the path
 # of the plan or the investigation before it) for an implementer.
@@ -3129,6 +3131,9 @@ export def brief-header [fields: record]: nothing -> string {
   } else { [] }
   let implement_lines = if $fields.role == "implement" {
     [
+      (if $fields.author != $fields.login {
+        $"Acts as: ($fields.author | shown-author), through ($fields.home)/.config/orca-factory/as-bot"
+      })
       (if $fields.earlier_report? != null { $"Earlier report: ($fields.earlier_report)" })
       (if $policy.title_pattern? != null { $"PR title: must match ($policy.title_pattern)" })
       (if $policy.changelog? != null and $fields.kind not-in $UPKEEP_KINDS { $"Changelog: ($policy.changelog)" })
@@ -3174,7 +3179,7 @@ export def expected-lenses [state: record, worker: record]: nothing -> list<stri
 }
 
 # What is wrong with a report that was rejected, in one sentence for the worker that wrote
-# it. `place` is {repo, login}.
+# it. `place` is {repo, author}.
 export def header-text [reason: string, lenses: list<string>, place: record]: nothing -> string {
   match $reason {
     "header-line" => "`Role`, `Outcome`, `Class`, `Risk`, `Assumptions` and `Next` must each be present with a value the format allows."
@@ -3188,7 +3193,7 @@ export def header-text [reason: string, lenses: list<string>, place: record]: no
     "verdict-must" => "`changes` needs at least one `must`, and `pass` allows none."
     "verdict-ran" => "`pass` does not go with `Ran: fail`: a failing check is a `must`."
     "no-report" => "`worker_done` must carry `--report-path` with the absolute path of a file that exists."
-    "pr" => $"The pull request must be the one this job opened: in `($place.repo)`, by `($place.login)`, against the repo's default branch."
+    "pr" => $"The pull request must be the one this job opened: in `($place.repo)`, by `($place.author | shown-author)`, against the repo's default branch."
     _ => "The file must be plain UTF-8 text, and its first line exactly `FACTORY-REPORT v1`."
   }
 }
@@ -3254,7 +3259,7 @@ export def followup-plan [state: record, policy: record, to: string, kind: strin
     "checks" => $"These checks failed on `($state.pr.url)`: `($failed_checks | str join ', ' | str replace --all --regex '\s+' ' ')`. Change only what makes them fail, push, and report with the new head. If a check's log cannot be read, or its cause is not in the repo, change nothing and report `Outcome: blocked`, with the reason in `Next`."
     "dod" => (match $missed.line {
       "changelog" => $"This change needs an entry in `($policy.changelog)`. Add it, push, and report with the new head."
-      "title" => $"The pull request title must match `($policy.title_pattern)`. Change it with `gh pr edit`, and report."
+      "title" => $"The pull request title must match `($policy.title_pattern)`. Change it as your role file says, and report."
       "ran" => $"PR: `($state.pr.url)`. Run the check command at the head, and report again with `Ran:`."
       "must" => $"PR: `($state.pr.url)`. Your `pass` carries a `must`. Review the head again and report."
     })
@@ -3267,7 +3272,7 @@ export def followup-plan [state: record, policy: record, to: string, kind: strin
     "rereview" => $"PR: `($state.pr.url)`. Branch: `($state.pr.branch)`. The branch moved. Fetch, review the new head against your findings in `($verdict.path)`, and report."
     "header" => ([
       $"Your report was rejected: `($rejected.reason)`."
-      (header-text $rejected.reason $lenses ($state | select repo login))
+      (header-text $rejected.reason $lenses ($state | select repo author))
       "Send it again. The file must begin with the FACTORY-REPORT header with every line your role file lists (a review: `Findings`, `Ran`, and a `Lenses` answer for each lens this header names); every sha is the full 40 characters; worker_done must carry `--report-path`."
     ] | str join " ")
     "nudge" => "You stopped without worker_done. Continue, then report."
@@ -3281,6 +3286,7 @@ export def followup-plan [state: record, policy: record, to: string, kind: strin
     repo: $state.repo
     default_branch: $state.pr?.base?
     login: $state.login
+    author: $state.author
     home: $facts.home
     policy: $policy
     source: $state.source
@@ -3438,6 +3444,7 @@ export def start-plan [state: record, policy: record, flags: record, facts: reco
     repo: $state.repo
     default_branch: $facts.default_branch
     login: $facts.login
+    author: $state.author
     home: $facts.home
     policy: $policy
     source: $state.source
@@ -3553,6 +3560,48 @@ export def gh-output [gh: string, arguments: list<string>]: nothing -> string {
   let run = run-ext $gh $arguments
   if $run.exit_code != 0 { error make {msg: $"gh ($arguments | first 2 | str join ' ') failed: ($run.stderr | str trim)"} }
   $run.stdout
+}
+
+# The factory's own GitHub App as gh names its author, `app/<slug>`, or null when none is set
+# up in the state folder. A file that does not parse is an error, so that nothing is written
+# as the owner by mistake.
+export def app-author [state: string]: nothing -> any {
+  let file = $"($state)/app/app.json"
+  if not ($file | path exists) { return null }
+  let slug = try { open --raw $file | from json | get slug } catch { "" }
+  if $slug !~ '^[a-z0-9-]+$' { error make {msg: $"($file) names no app."} }
+  $"app/($slug)"
+}
+
+# An author as GitHub's pages show it: an app's with `[bot]` after its name.
+export def shown-author []: string -> string { str replace --regex '^app/(.+)$' '${1}[bot]' }
+
+# Runs `as-bot`, which holds what the factory does as its GitHub App.
+export def run-as-bot [state: string, arguments: list<string>]: nothing -> record {
+  let shell = if $nu.os-info.name == "windows" {
+    let exec_path = run-ext git ["--exec-path"]
+    if $exec_path.exit_code != 0 { return ($exec_path | update stderr $"git --exec-path failed: ($exec_path.stderr | str trim)") }
+    find-bash $exec_path.stdout
+  } else { "sh" }
+  with-env {ORCA_FACTORY_APP: $"($state)/app"} {
+    run-ext $shell [($env.ORCA_FACTORY_AS_BOT? | default $OWN_AS_BOT | str replace --all '\' '/') ...$arguments]
+  }
+}
+
+# Runs a `gh` command that writes to a repo, as the factory's GitHub App or as the account gh
+# is signed in with. `--author` is the author of the job it is for; without it, the app
+# writes when one is set up. `context` is {gh, state}. The owner's own decisions, such as a
+# merge, do not go through here.
+export def write-with-gh [context: record, repo: string, arguments: list<string>, --author: string]: nothing -> record {
+  let app = app-author $context.state
+  let writer = if $author != null { $author } else { $app }
+  if $writer == null or $writer !~ '^app/' { return (run-ext $context.gh $arguments) }
+  if $writer != $app {
+    return {stdout: "", stderr: $"the job acts as ($writer | shown-author), which is not set up on this machine", exit_code: 1}
+  }
+  let token = run-as-bot $context.state [token $repo]
+  if $token.exit_code != 0 { return ($token | update stdout "") }
+  with-env {GH_TOKEN: ($token.stdout | str trim)} { run-ext $context.gh $arguments }
 }
 
 # The commands of Orca the factory runs, each with the flags it gives them. Doctor check 2
@@ -4425,8 +4474,10 @@ const JOB_LINK = '/actions/runs/(?<run>\d+)/job/(?<job>\d+)'
 #
 # `policy` is what `policy-for` returns. `--ready-at` names the commit a review passed:
 # an open draft whose head it is gets marked ready first, so that checks which skip drafts
-# run.
-export def read-pr [gh: string, url: string, policy: record, --ready-at: string]: nothing -> record {
+# run. `--state` is the state folder and `--author` the job's author, which does it.
+export def read-pr [
+  gh: string, url: string, policy: record, --ready-at: string, --state: string, --author: string
+]: nothing -> record {
   let place = $url | parse "https://github.com/{owner}/{name}/pull/{number}" | get -o 0
   if $place == null { error make {msg: $"Not a pull request URL: ($url)"} }
   let repo = $"($place.owner)/($place.name)"
@@ -4439,7 +4490,8 @@ export def read-pr [gh: string, url: string, policy: record, --ready-at: string]
     "--jq" ".[] | .filename, (.previous_filename // empty)"
   ] | lines
   if $ready_at != null and $view.isDraft and $view.state == "OPEN" and $view.headRefOid == $ready_at {
-    gh-output $gh [pr ready $place.number "-R" $repo] | ignore
+    let ready = write-with-gh {gh: $gh, state: $state} $repo [pr ready $place.number "-R" $repo] --author $author
+    if $ready.exit_code != 0 { error make {msg: $"gh pr ready failed: ($ready.stderr | str trim)"} }
   }
   let checks = check-records (run-ext $gh [pr checks $place.number "-R" $repo "--json" "name,bucket,link"])
     | each {|check| if (is-unstarted $gh $repo $check) { $check | update bucket unstarted } else { $check } }

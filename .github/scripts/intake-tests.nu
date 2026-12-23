@@ -140,7 +140,7 @@ def run-intake [arguments: list<string>, options: record = {}]: nothing -> recor
   for file in ($options.ages? | default {} | transpose name age | sort-by --reverse name) {
     touch --modified --timestamp ((date now) - $file.age) $"($state)/($file.name)"
   }
-  let run = with-env (path-first $folder) {
+  let run = with-env (as-bot-stand-in $folder | merge (path-first $folder)) {
     run-ext $nu.current-exe [
       "--no-config-file" $INTAKE ...$arguments "--policy" $"($folder)/policy.toml" "--usage" $"($folder)/usage.json"
       "--orca" (stand-in-path $folder orca) "--gh" (stand-in-path $folder gh) "--state" $state
@@ -542,6 +542,20 @@ def claim-cases []: nothing -> list<any> {
       assert equal ($after_drop.intake.claims | get (issue-url 5) | reject claimed_at) {requeues: 0, dropped: false}
       let live = run-intake [claim "--send"] {views: $both, intake: {claims: {(issue-url 5): (claim-of 1hr)}}, jobs: []}
       assert equal [$live.printed $live.changes] [[{claimed: 0, reason: "no issue waits"}] []]
+    }}
+    {name: "claim: with an app set up, its issues wait too, and it moves the label", run: {||
+      let answers = [
+        {call: "gh search issues --author @me", replies: [(reply ([(issue 6)] | to json))]}
+        {call: "gh search issues --app octo-bot", replies: [(reply ([(issue 5)] | to json))]}
+      ]
+      let run = run-intake [claim "--send"] {files: $APP_FILE, issues: [(issue 5) (issue 6)], answers: $answers}
+      assert equal ($run.printed | get number | sort) [5 6] $run.stderr
+      assert equal (calls-as-app $run.folder | sort) ([5 6] | each {|number|
+        $"token-for-octo-dev/widgets: gh issue edit ($number) -R octo-dev/widgets --remove-label factory --add-label factory-claimed"
+      })
+      let plain = run-intake [claim "--send"]
+      assert equal ($plain.calls | where $it starts-with "gh search issues" | length) 1
+      assert equal (calls-as-app $plain.folder) []
     }}
     {name: "claim: a failure counts as check's does, and only a claim that fails in nothing ends the count", run: {||
       let refused = {call: "gh issue edit 5 ", replies: [(reply "" 1 "label not found\n")]}

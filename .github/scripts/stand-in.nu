@@ -43,7 +43,7 @@ export const STAND_IN = r#'def --wrapped main [...arguments: string] {
   let stamp = date now | into int | fill --alignment right --character "0" --width 20
   let name = $"($stamp)-(random chars --length 8).json"
   let unfinished = $folder | path join $"($name).part"
-  {arguments: $arguments, session: $env.ORCA_AGENT_SESSION_ID?} | to json --raw | save $unfinished
+  {arguments: $arguments, session: $env.ORCA_AGENT_SESSION_ID?, token: $env.GH_TOKEN?} | to json --raw | save $unfinished
   mv $unfinished ($calls_folder | path join $name)
 
   let begins = {|call, answer| ($call | str join " ") starts-with $answer.call }
@@ -99,6 +99,24 @@ export def calls-in [folder: string]: nothing -> list<any> {
 # The chat each call of the stand-in ran in, in the order of the calls, null outside a chat.
 export def sessions-in [folder: string]: nothing -> list<any> {
   stand-in-records $folder | get session
+}
+
+# The calls that ran with the token `as-bot-stand-in` gives, each as one line.
+export def calls-as-app [folder: string]: nothing -> list<string> {
+  stand-in-records $folder | where {|call| $call.token? != null and $call.token starts-with "token-for-" }
+  | each {|call| $"($call.token): ($call.arguments | str join ' ' | str replace --all '\' '/')" }
+}
+
+# The factory's app as its state folder names it, and the file that holds it.
+export const APP_FILE = {"app/app.json": '{"slug":"octo-bot","client_id":"Iv1.test","bot_id":77}'}
+
+# The environment that has a stand-in for `as-bot` beside the one for `gh`. Its token names
+# the repo it is for, and `refusal` makes every call fail with that text.
+export def as-bot-stand-in [folder: string, refusal: any = null]: nothing -> record {
+  let file = $folder | path join as-bot
+  let answer = if $refusal == null { 'echo "token-for-$2"' } else { $"echo '($refusal)' >&2; exit 1" }
+  $"#!/bin/sh\n($answer)\n" | save --force $file
+  {ORCA_FACTORY_AS_BOT: $file}
 }
 
 def stand-in-records [folder: string]: nothing -> list<any> {

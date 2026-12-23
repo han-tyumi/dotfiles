@@ -72,6 +72,10 @@ It labels the tool; it does not attest authorship. The commit still authors as
 the person accountable for the change, and `Co-authored-by:` stays reserved for
 a human co-author.
 
+The one exception is a session whose brief names a bot to act as (an `Acts as:`
+line): its commits, pushes, PRs and comments are the bot's, made the way its
+instructions say, and its commits still carry the trailer.
+
 An agent never submits an `APPROVE` review: a ruleset counts an approval the
 moment it lands, and a later comment cannot undo it.
 
@@ -86,4 +90,8 @@ instead of writing. The failure it catches is a missing token: `gh` then uses
 whatever credentials are stored and exits successfully, so the write lands as
 that account with nothing in the output to say the token was never used. An
 expired or malformed token fails on its own with a 401.
+
+A session whose brief has an `Acts as:` line makes that check with the script the
+line names instead: its `setup` must print the name on the line. A GitHub App's
+token cannot read `user`, and plain `gh` there still answers as the person.
 

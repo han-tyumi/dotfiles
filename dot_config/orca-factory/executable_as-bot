@@ -1,0 +1,212 @@
+#!/bin/sh
+# Acts on GitHub as the factory's own GitHub App instead of as its owner.
+#
+#   as-bot setup              makes this worktree commit and push as the app
+#   as-bot gh <arguments>     runs gh as the app, in this worktree's repo
+#   as-bot token <owner/repo> prints a token that lasts an hour and reaches that repo only
+#   as-bot check <owner/repo> fails unless `app.json` is right and the app has the access
+#                             the factory needs there
+#   as-bot credential <owner/repo> <get|store|erase>   Git's credential helper
+#
+# The app's folder holds `app.json` ({slug, client_id, bot_id}) and its private key,
+# `key.pem`. No token is written to disk or put on a command line.
+set -eu
+
+# Git for Windows runs this with bash, where a failure inside `$(...)` stops the script only
+# in POSIX mode.
+[ -z "${BASH_VERSION:-}" ] || set -o posix
+
+app_folder="${ORCA_FACTORY_APP:-$HOME/.local/state/orca-factory/app}"
+api=https://api.github.com
+needed_permissions="contents issues pull_requests actions workflows"
+
+fail() {
+  echo "as-bot: $*" >&2
+  exit 1
+}
+
+# A text or number of the flat JSON in `app.json`.
+app_field() {
+  value="$(sed -n "s/.*\"$1\"[[:space:]]*:[[:space:]]*\"\{0,1\}\([A-Za-z0-9._-]*\).*/\1/p" "$app_folder/app.json" | head -n 1)"
+  [ -n "$value" ] || fail "$app_folder/app.json has no $1"
+  printf '%s' "$value"
+}
+
+require_app() {
+  [ -f "$app_folder/app.json" ] || fail "no app is set up in $app_folder"
+  [ -f "$app_folder/key.pem" ] || fail "the app's key.pem is missing from $app_folder"
+}
+
+require_repo() {
+  case "$1" in
+    */*/* | /* | */ | *[!A-Za-z0-9._/-]*) fail "not an owner/repo: $1" ;;
+    */*) ;;
+    *) fail "not an owner/repo: $1" ;;
+  esac
+}
+
+base64url() { openssl base64 -A | tr '+/' '-_' | tr -d '='; }
+
+# The app's own signed proof, which only asks for installation tokens. It starts a minute
+# in the past, since GitHub refuses one from a clock ahead of its own.
+app_proof() {
+  client_id="$(app_field client_id)"
+  now="$(date +%s)"
+  claims="$(printf '{"iat":%s,"exp":%s,"iss":"%s"}' "$((now - 60))" "$((now + 540))" "$client_id" | base64url)"
+  unsigned="$(printf '{"alg":"RS256","typ":"JWT"}' | base64url).$claims"
+  signature="$(printf '%s' "$unsigned" | openssl dgst -sha256 -sign "$app_folder/key.pem" -binary | base64url)"
+  [ -n "$signature" ] || fail "the app's key could not sign"
+  printf '%s.%s' "$unsigned" "$signature"
+}
+
+# Calls GitHub with the proof or a token, whose header goes to curl on stdin.
+call_github() {
+  bearer="$1"
+  shift
+  printf 'Authorization: Bearer %s\nAccept: application/vnd.github+json\n' "$bearer" |
+    curl --silent --show-error --fail --max-time 30 -H @- "$@"
+}
+
+# GitHub's answer to a request for a token of one repo.
+installation_grant() {
+  require_app
+  require_repo "$1"
+  proof="$(app_proof)"
+  slug="$(app_field slug)"
+  installation="$(call_github "$proof" "$api/repos/$1/installation")" ||
+    fail "the app is not installed on $1, or GitHub did not answer"
+  printf '%s' "$installation" | grep -q "\"app_slug\"[[:space:]]*:[[:space:]]*\"$slug\"" ||
+    fail "the app is not named $slug, as app.json says"
+  path="$(printf '%s' "$installation" | grep -o 'app/installations/[0-9]*/access_tokens' | head -n 1)"
+  [ -n "$path" ] || fail "GitHub named no installation for $1"
+  call_github "$proof" --data "{\"repositories\":[\"${1#*/}\"]}" "$api/$path" ||
+    fail "GitHub gave no token for $1"
+}
+
+grant_token() {
+  token="$(printf '%s' "$1" | tr -d '\r\n' | sed -n 's/.*"token"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p')"
+  [ -n "$token" ] || fail "GitHub's answer holds no token"
+  printf '%s' "$token"
+}
+
+repo_token() {
+  grant="$(installation_grant "$1")"
+  grant_token "$grant"
+}
+
+# The owner/repo that this worktree's origin names.
+origin_repo() {
+  url="$(git config --get remote.origin.url)" || fail "this folder has no origin"
+  case "$url" in
+    https://*:*@github.com/*) fail "origin holds a password, which Git would use instead of the app's token" ;;
+    https://github.com/*) repo="${url#https://github.com/}" ;;
+    https://*@github.com/*) repo="${url#https://*@github.com/}" ;;
+    git@github.com:*) repo="${url#git@github.com:}" ;;
+    ssh://git@github.com/*) repo="${url#ssh://git@github.com/}" ;;
+    *) fail "origin is not on github.com" ;;
+  esac
+  repo="${repo%/}"
+  repo="${repo%.git}"
+  require_repo "$repo"
+  printf '%s' "$repo"
+}
+
+setup() {
+  require_app
+  repo="$(origin_repo)"
+  slug="$(app_field slug)"
+  bot_id="$(app_field bot_id)"
+
+  # The settings go in this worktree alone, so the clone's other worktrees and its owner's
+  # own checkout keep theirs.
+  [ "$(cd "$(git rev-parse --git-dir)" && pwd -P)" != "$(cd "$(git rev-parse --git-common-dir)" && pwd -P)" ] ||
+    fail "this is the clone's main checkout, not a linked worktree"
+  repo_token "$repo" >/dev/null
+  self="$(cd "$(dirname "$0")" && pwd -P)/$(basename "$0")"
+  git config extensions.worktreeConfig true
+  git config --worktree user.name "$slug[bot]"
+  git config --worktree user.email "$bot_id+$slug[bot]@users.noreply.github.com"
+  git config --worktree commit.gpgsign false
+  git config --worktree --replace-all url.https://github.com/.insteadOf git@github.com:
+  git config --worktree --add url.https://github.com/.insteadOf ssh://git@github.com/
+
+  # The empty helper drops the ones configured before it, so Git never falls back to the
+  # owner's login.
+  git config --worktree --replace-all credential.https://github.com.helper ""
+  git config --worktree --add credential.https://github.com.helper "!sh '$self' credential $repo"
+
+  # Another `insteadOf` or `pushurl` could still send Git round the helper.
+  for address in "$(git remote get-url origin)" "$(git remote get-url --push --all origin)"; do
+    case "$address" in
+      *"
+"* | https://*:*@*) fail "origin does not reach github.com as the app" ;;
+      https://github.com/* | https://*@github.com/*) ;;
+      *) fail "origin does not reach github.com as the app, but goes to $address" ;;
+    esac
+  done
+  echo "$slug[bot]"
+}
+
+check() {
+  grant="$(installation_grant "$1")"
+  missing=""
+  for permission in $needed_permissions; do
+    printf '%s' "$grant" | grep -q "\"$permission\"[[:space:]]*:[[:space:]]*\"write\"" || missing="$missing $permission"
+  done
+  [ -z "$missing" ] || fail "the app may not write on $1:$missing"
+
+  slug="$(app_field slug)"
+  bot_id="$(app_field bot_id)"
+  token="$(grant_token "$grant")"
+  bot="$(call_github "$token" "$api/users/$slug%5Bbot%5D")" || fail "GitHub did not say who $slug[bot] is"
+  printf '%s' "$bot" | grep -q "\"id\"[[:space:]]*:[[:space:]]*$bot_id[^0-9]" ||
+    fail "the id of $slug[bot] is not $bot_id, as app.json says"
+}
+
+# The app could merge and approve, but both are the owner's to do. This stops a slip, not a
+# program set on it.
+refuse_owner_acts() {
+  case "${1:-}" in
+    pr)
+      for argument in "$@"; do
+        case "$argument" in
+          merge | --approve) fail "a merge or an approval is the owner's to make" ;;
+        esac
+      done
+      ;;
+    api)
+      for argument in "$@"; do
+        case "$argument" in
+          */merge | *mergePullRequest*) fail "a merge is the owner's to make" ;;
+        esac
+      done
+      ;;
+  esac
+}
+
+command="${1:-}"
+[ $# -eq 0 ] || shift
+case "$command" in
+  setup) setup ;;
+  token)
+    token="$(repo_token "${1:?owner/repo}")"
+    echo "$token"
+    ;;
+  check) check "${1:?owner/repo}" ;;
+  credential)
+    [ "${2:-}" = get ] || exit 0
+    token="$(repo_token "$1")"
+    printf 'username=x-access-token\npassword=%s\n' "$token"
+    ;;
+  gh)
+    refuse_owner_acts "$@"
+    repo="$(origin_repo)"
+    GH_TOKEN="$(repo_token "$repo")"
+    export GH_TOKEN
+    exec gh "$@"
+    ;;
+  *)
+    echo "Usage: as-bot <setup|gh|token|check|credential>" >&2
+    exit 2
+    ;;
+esac

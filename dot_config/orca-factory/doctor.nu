@@ -627,6 +627,17 @@ def check-nul-ignored [context: record]: nothing -> list<any> {
   $findings
 }
 
+# Whether the factory's GitHub App, when one is set up, may write to each repo the factory
+# works in.
+def check-app [context: record]: nothing -> list<any> {
+  let author = try { app-author $context.state } catch {|problem| return [(failure $problem.msg)] }
+  if $author == null { return [] }
+  allowed-clones $context | each {|clone|
+    let run = run-as-bot $context.state [check $clone.repo]
+    if $run.exit_code != 0 { failure $"($clone.repo): (last-words $run)" }
+  } | compact
+}
+
 # The checks, in order: each its number (with the step, for check 23), the command that
 # makes its lines, and whether it reads the policy.
 const CHECKS = [
@@ -642,6 +653,7 @@ const CHECKS = [
   ["24" check-standing true] ["25" check-waiting-chats true]
   ["26" check-protection true]
   ["27" check-nul-ignored true]
+  ["28" check-app true]
 ]
 
 def run-check [name: string, context: record]: nothing -> list<any> {
@@ -679,6 +691,7 @@ def run-check [name: string, context: record]: nothing -> list<any> {
     "check-standing" => (check-standing $context)
     "check-protection" => (check-protection $context)
     "check-nul-ignored" => (check-nul-ignored $context)
+    "check-app" => (check-app $context)
   }
 }
 
@@ -707,6 +720,8 @@ def repo-lines [context: record, repo: string]: nothing -> list<string> {
   let protection = branch-protection $rules $classic --private=$is_private
   let agents = repo-file $context $repo AGENTS.md
   let contributing = repo-file $context $repo CONTRIBUTING.md
+  let app = app-author $context.state
+  let app_check = if $app != null { run-as-bot $context.state [check $repo] }
   [
     (if $heads.has_ci {
       $"CI: runs on ($branch)"
@@ -721,7 +736,9 @@ def repo-lines [context: record, repo: string]: nothing -> list<string> {
     $"squash merge commit: title ($view.squash_merge_commit_title?), message ($view.squash_merge_commit_message?)"
     $"delete branch on merge: (if $view.delete_branch_on_merge? == true { 'on' } else { 'off' })"
     $"default branch ($branch): ($protection.words)"
-  ] ++ (if $agents != null { push-lines AGENTS.md $agents } else { [] }) ++ (
+  ] ++ (if $app_check != null {
+    [$"GitHub App: (if $app_check.exit_code == 0 { $'($app | shown-author) may work here' } else { last-words $app_check })"]
+  } else { [] }) ++ (if $agents != null { push-lines AGENTS.md $agents } else { [] }) ++ (
     if $contributing != null { push-lines CONTRIBUTING.md $contributing } else { [] }
   )
 }
