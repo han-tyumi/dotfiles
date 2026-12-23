@@ -107,14 +107,16 @@ def unstamped []: string -> string {
   str replace --all --regex 'upkeep-([a-z-]+)-[0-9]{8}-[0-9]{6}-[A-Za-z0-9]{6}\.md' 'upkeep-$1.md'
 }
 
-# The Snapshot block of a routing.md that a test writes, with `checked` today and the aliases
-# and series the stand-in gives, changed by `changes`.
+# The Snapshot block of a routing.md that a test writes, with `checked` today, the series the
+# stand-in gives and the versions, ids and aliases of the shipped Snapshot, which the stand-in
+# gives too, changed by `changes`.
 def snapshot-text [changes: record = {}]: nothing -> string {
+  let shipped = shipped-snapshot
   let snapshot = {
     checked: (date now | format date "%Y-%m-%d" | into datetime)
-    orca: "1.4.316", claude: "2.1.351 (Claude Code)", ids: [claude-haiku-5-5]
+    orca: $shipped.orca, claude: $shipped.claude, ids: $shipped.ids
     series: [$USAGE_KEYS.weekly $USAGE_KEYS.fable]
-    aliases: {opus: claude-opus-5-5, fable: claude-fable-5-2, sonnet: claude-sonnet-5-5, haiku: claude-haiku-5-5}
+    aliases: $shipped.aliases
     pages: {model_config: "http://127.0.0.1:9/model-config.md", models: "http://127.0.0.1:9/overview.md", pricing: "http://127.0.0.1:9/pricing.md"}
   } | merge $changes
   $"# Routing reference\n\n```toml\n($snapshot | to toml)```\n"
@@ -205,9 +207,9 @@ def run-detect [arguments: list<string>, options: record = {}]: nothing -> recor
     {call: "orca repo list", replies: [(repo-list $repos)]}
     {call: "orca worktree list", replies: [(accepted {worktrees: $worktrees, truncated: false})]}
     {call: "orca bot item list", replies: [(accepted {items: []})]}
-    {call: "orca agent models", replies: [(reply (fixture agent-models.json | to json))]}
-    {call: "orca --version", replies: [(reply "1.4.316\n")]}
-    {call: "claude --version", replies: [(reply "2.1.351 (Claude Code)\n")]}
+    {call: "orca agent models", replies: [(reply (snapshot-models (shipped-snapshot) | to json))]}
+    {call: "orca --version", replies: [(reply $"((shipped-snapshot).orca)\n")]}
+    {call: "claude --version", replies: [(reply $"((shipped-snapshot).claude)\n")]}
     {call: "gh api user", replies: [(reply "octo-dev\n")]}
     {call: "git --exec-path", replies: [(reply $"($env.REAL_GIT_EXEC_PATH)\n")]}
     ...$tools
@@ -512,16 +514,26 @@ def fixture-pages []: nothing -> record {
 # The facts of `detect-routing` that fire nothing against the shipped Snapshot, changed by
 # `changes`.
 def routing-facts [changes: record = {}]: nothing -> record {
-  let versions = {orca: "1.4.316", claude: "2.1.351 (Claude Code)"}
+  let snapshot = shipped-snapshot
+  let versions = {orca: $snapshot.orca, claude: $snapshot.claude}
   {
-    models: (model-records (fixture agent-models.json | get result)), series: [$USAGE_KEYS.weekly $USAGE_KEYS.fable]
+    models: (model-records (snapshot-models $snapshot | get result)), series: [$USAGE_KEYS.weekly $USAGE_KEYS.fable]
     fit: [], versions: $versions, proof: ($versions | insert unproven []), pages: null, now: 2027-01-10T09:00:00+00:00
   } | merge $changes
 }
 
 # Claude's models as Orca lists them with `opus` resolving to another id.
-def repinned-models [opus: string = "claude-opus-5-6"]: nothing -> list<any> {
+def repinned-models [opus: string]: nothing -> list<any> {
   (routing-facts).models | each {|model| if $model.id == "opus" { $model | update resolved $opus } else { $model } }
+}
+
+# The labels the pages give the Snapshot's `opus` and the other Opus row of the fixture
+# pricing page, with that row's id, as {own, beside, beside_id}.
+def opus-labels []: nothing -> record {
+  let own = model-label (shipped-snapshot).aliases.opus
+  let rows = (fixture-pages).pricing.body | parse --regex '(?m)^\| Claude (?<label>Opus [0-9]+\.[0-9]+) \|' | get label
+  let beside = $rows | where {|label| $label != $own } | first
+  {own: $own, beside: $beside, beside_id: ($beside | lowercase | str replace --all --regex '[ .]' '-' | $"claude-($in)")}
 }
 
 def routing-keys [changes: record = {}]: nothing -> list<string> {
@@ -622,32 +634,77 @@ def routing-cases []: nothing -> list<any> {
     }}
     {name: "detect-routing: T1, an alias that resolves to another id, each new id a finding of its own", run: {||
       let moved = {|id| (routing-facts).models | each {|model| if $model.id == "opus" { $model | update resolved $id } else { $model } } }
-      assert equal (routing-keys {models: (do $moved claude-opus-5-6)}) ["T1:opus=claude-opus-5-6"]
-      assert equal (routing-keys {models: (do $moved claude-opus-5-7)}) ["T1:opus=claude-opus-5-7"]
+      assert equal (routing-keys {models: (do $moved claude-opus-9-8)}) ["T1:opus=claude-opus-9-8"]
+      assert equal (routing-keys {models: (do $moved claude-opus-9-9)}) ["T1:opus=claude-opus-9-9"]
       assert equal (routing-keys {models: ((routing-facts).models | where id != sonnet)}) ["T1:sonnet=none"]
-      let finding = detect-routing (shipped-snapshot) (routing-facts {models: (do $moved claude-opus-5-6)})
-      assert equal $finding [{repo: "-", kind: routing, key: "T1:opus=claude-opus-5-6", line: "routing: review due (T1:opus=claude-opus-5-6)", values: null}]
+      let finding = detect-routing (shipped-snapshot) (routing-facts {models: (do $moved claude-opus-9-8)})
+      assert equal $finding [{repo: "-", kind: routing, key: "T1:opus=claude-opus-9-8", line: "routing: review due (T1:opus=claude-opus-9-8)", values: null}]
     }}
-    {name: "detect-routing: T2 and T3 read the Snapshot's own rows, never the 5.6 rows beside them", run: {||
+    {name: "detect-routing: T2 and T3 read the Snapshot's own rows, never the rows beside them", run: {||
       let pages = fixture-pages
+      let opus = opus-labels
       let changed = {|page, from, to| $pages | upsert $page {status: 200, body: ($pages | get $page | get body | str replace $from $to)} }
       let effort = do $changed models '| `high` | `medium` |' '| `xhigh` | `medium` |'
       assert equal (routing-keys {pages: $effort}) ["T2:fable.api=xhigh"]
-      let priced = do $changed pricing '| Claude Opus 5.5 | $4 / MTok' '| Claude Opus 5.5 | $5 / MTok'
+      let priced = do $changed pricing $"| Claude ($opus.own) | $4 / MTok" $"| Claude ($opus.own) | $5 / MTok"
       assert equal (routing-keys {pages: $priced}) ["T3:opus.input=5"]
-      let newer = do $changed pricing '| Claude Opus 5.6 | $4 / MTok | $5 / MTok' '| Claude Opus 5.6 | $6 / MTok | $7 / MTok'
-      assert equal (routing-keys {pages: $newer}) []
+      let beside = do $changed pricing $"| Claude ($opus.beside) | $4 / MTok | $5 / MTok" $"| Claude ($opus.beside) | $6 / MTok | $7 / MTok"
+      assert equal (routing-keys {pages: $beside}) []
       let haiku = do $changed pricing '$0.05 / MTok | $2.50 / MTok' '$0.05 / MTok | $3 / MTok'
       assert equal (routing-keys {pages: $haiku}) ["T3:haiku_long.output=3"]
       let bullet = do $changed model_config '* `xhigh`: Opus 4.7' '* `xhigh`: Opus 4.7 and Haiku 5.5'
       let moved = $bullet | upsert model_config {status: 200, body: ($bullet.model_config.body | str replace ', and Haiku 5.5' '')}
       assert equal (routing-keys {pages: $moved}) ["T2:haiku.claude_code=xhigh"]
     }}
+    {name: "detect-routing: a model-config bullet takes a range that starts below or at the Snapshot's version, compared as numbers, never one above it; the exact label wins, then the highest range", run: {||
+      let snapshot = {
+        aliases: {fable: claude-fable-5-2, opus: claude-opus-5-6, sonnet: claude-sonnet-5-6, haiku: claude-haiku-5-5}
+        default_effort: {fable: {claude_code: medium}, opus: {claude_code: medium}, sonnet: {claude_code: medium}, haiku: {claude_code: medium}}
+        pages: {model_config: "https://example.com/model-config.md"}
+      }
+      let page = {|medium, high| $"5. The model's default effort:\n\n   * `medium`: Fable 5.2, ($medium), Sonnet 5.5 and later, and Haiku 5.5\n   * `high`: ($high)\n" }
+      let keys = {|medium, high| page-findings $snapshot {model_config: {status: 200, body: (do $page $medium $high)}} 2027-01-10T09:00:00+00:00 | get key }
+      let shape = ["shape:https://example.com/model-config.md:2027-01"]
+      assert equal (do $keys "Opus 5.6" "other models") []
+      assert equal (do $keys "Opus 5.5 and later" "other models") []
+      assert equal (do $keys "Opus 5 and later" "other models") []
+      assert equal (do $keys "Opus 5.6 and later" "other models") []
+      assert equal (do $keys "Opus 5.7 and later" "other models") $shape
+      assert equal (do $keys "Opus 5.10 and later" "other models") $shape
+      assert equal (do $keys "Opus 5.66" "other models") $shape
+      assert equal (do $keys "Opus 5.7 and later" "Opus 5.5 and later") ["T2:opus.claude_code=high"]
+      assert equal (do $keys "Opus 5.5 and later" "Opus 5.6") ["T2:opus.claude_code=high"]
+      assert equal (do $keys "Opus 5 and later" "Opus 5.5 and later") ["T2:opus.claude_code=high"]
+      assert equal (do $keys "Opus 5.5 and later" "Opus 5 and later") []
+      let anchors = label-anchors "Opus 5.6" "Opus 5 and later, Opus 5.5 and later, Opus 5.7 and later, Opus 5.10 and later, Opus 5.5 and later"
+      assert equal $anchors ['Opus 5\.6(?![.0-9])' 'Opus 5\.5 and later' 'Opus 5 and later']
+    }}
+    {name: "detect-routing: T2 reads the overview's Opus and Sonnet columns, each by its own place", run: {||
+      let pages = fixture-pages
+      let snapshot = shipped-snapshot
+      let row = '| `high` | `medium` | `medium` | `medium` |'
+      assert str contains $pages.models.body $row
+      let effort = {|changed| routing-keys {pages: ($pages | upsert models {status: 200, body: ($pages.models.body | str replace $row $changed)})} }
+      assert equal (do $effort '| `high` | `xhigh` | `medium` | `medium` |') ["T2:opus.api=xhigh"]
+      assert equal (do $effort '| `high` | `medium` | `low` | `medium` |') ["T2:sonnet.api=low"]
+      let moved = $snapshot | upsert default_effort.opus.api max | upsert default_effort.sonnet.api max
+      let read = detect-routing $moved (routing-facts {pages: $pages}) | get key
+      assert equal $read [$"T2:opus.api=($snapshot.default_effort.opus.api)" $"T2:sonnet.api=($snapshot.default_effort.sonnet.api)"]
+      let header = $pages.models.body | str replace $"| Claude (model-label $snapshot.aliases.opus) |" '| Claude Opus 9.9 |'
+      assert equal (routing-keys {pages: ($pages | upsert models {status: 200, body: $header})}) [$"shape:($snapshot.pages.models):2027-01"]
+      let opus = model-label $snapshot.aliases.opus
+      let sonnet = model-label $snapshot.aliases.sonnet
+      let cells = $"| Claude ($opus) | Claude ($sonnet) |"
+      assert str contains $pages.models.body $cells
+      let swapped = $pages.models.body | str replace $cells $"| Claude ($sonnet) | Claude ($opus) |"
+      assert equal (routing-keys {pages: ($pages | upsert models {status: 200, body: $swapped})}) [$"shape:($snapshot.pages.models):2027-01"]
+    }}
     {name: "detect-routing: a page that no longer matches or does not answer 200 changed shape, and one with no answer says nothing", run: {||
       let pages = fixture-pages
       let url = (shipped-snapshot).pages.pricing
       let shape = $"shape:($url):2027-01"
-      let dashed = $pages | upsert pricing {status: 200, body: ($pages.pricing.body | str replace '| Claude Opus 5.5 |' '| Claude Opus 5-5 |')}
+      let own = (opus-labels).own
+      let dashed = $pages | upsert pricing {status: 200, body: ($pages.pricing.body | str replace $"| Claude ($own) |" $"| Claude ($own | str replace '.' '-') |")}
       assert equal (routing-keys {pages: $dashed}) [$shape]
       let reworded = $pages | upsert pricing {status: 200, body: ($pages.pricing.body | str replace --all "MTok" "million tokens")}
       assert equal (routing-keys {pages: $reworded}) [$shape]
@@ -669,8 +726,8 @@ def routing-cases []: nothing -> list<any> {
       assert equal (routing-keys {fit: ($fit | last 1)}) []
     }}
     {name: "detect-routing: T6, a tool version other than the plumbing proof's, and none without a proof", run: {||
-      let versions = {orca: "1.4.320", claude: "2.1.351 (Claude Code)"}
-      assert equal (routing-keys {versions: $versions}) ["T6:1.4.320/2.1.351 (Claude Code)"]
+      let versions = {orca: "1.4.999", claude: (shipped-snapshot).claude}
+      assert equal (routing-keys {versions: $versions}) [$"T6:1.4.999/($versions.claude)"]
       assert equal (routing-keys {versions: $versions, proof: null}) []
     }}
     {name: "detect-routing: T7, ninety days since the Snapshot was checked", run: {||
@@ -690,12 +747,13 @@ def routing-cases []: nothing -> list<any> {
     }}
     {name: "detect-routing: a re-pinned Snapshot reads its new model's rows, and Opus 5 is not Opus 5.5", run: {||
       let pages = fixture-pages | upsert model_config null | upsert models null
-      let repinned = shipped-snapshot | upsert aliases.opus claude-opus-5-6
-      let keys = {|body| detect-routing $repinned (routing-facts {models: (repinned-models), pages: ($pages | upsert pricing {status: 200, body: $body})}) | get key }
+      let opus = opus-labels
+      let repinned = shipped-snapshot | upsert aliases.opus $opus.beside_id
+      let keys = {|body| detect-routing $repinned (routing-facts {models: (repinned-models $opus.beside_id), pages: ($pages | upsert pricing {status: 200, body: $body})}) | get key }
       let body = $pages.pricing.body
       assert equal (do $keys $body) []
-      assert equal (do $keys ($body | str replace '| Claude Opus 5.6 | $4 / MTok' '| Claude Opus 5.6 | $5 / MTok')) ["T3:opus.input=5"]
-      assert equal (do $keys ($body | str replace '| Claude Opus 5.5 | $4 / MTok' '| Claude Opus 5.5 | $5 / MTok')) []
+      assert equal (do $keys ($body | str replace $"| Claude ($opus.beside) | $4 / MTok" $"| Claude ($opus.beside) | $5 / MTok")) ["T3:opus.input=5"]
+      assert equal (do $keys ($body | str replace $"| Claude ($opus.own) | $4 / MTok" $"| Claude ($opus.own) | $5 / MTok")) []
       let bullet = fixture-pages | get model_config.body
       let older = shipped-snapshot | upsert aliases.opus claude-opus-5
       let older_facts = routing-facts {models: (repinned-models claude-opus-5), pages: {model_config: {status: 200, body: $bullet}}}
@@ -1036,15 +1094,17 @@ def weekly-cases []: nothing -> list<any> {
       assert str contains $failed.detector.last_error "worktree list truncated"
     }}
     {name: "detect --kind routing: a trigger is a line on the Orca side, never an issue", run: {||
-      let run = run-detect [detect "--apply" "--kind" routing] {snapshot: {aliases: {opus: claude-opus-5-4}}}
+      let shipped = shipped-snapshot
+      let run = run-detect [detect "--apply" "--kind" routing] {snapshot: {aliases: {opus: claude-opus-9-9}}}
       assert equal $run.exit_code 0 $run.stderr
-      assert equal $run.printed [{repo: "-", kind: routing, key: "T1:opus=claude-opus-5-5", done: reported, line: "routing: review due (T1:opus=claude-opus-5-5)"}]
-      assert equal ($run.routing.findings | get key) ["T1:opus=claude-opus-5-5"]
+      let key = $"T1:opus=($shipped.aliases.opus)"
+      assert equal $run.printed [{repo: "-", kind: routing, key: $key, done: reported, line: $"routing: review due \(($key)\)"}]
+      assert equal ($run.routing.findings | get key) [$key]
       assert not ($run.calls | any {|call| $call starts-with "gh " })
-      let proof = {"routing-proof.json": {orca: "1.4.300", claude: "2.1.351 (Claude Code)", at: "2026-12-01", unproven: []}}
+      let proof = {"routing-proof.json": {orca: "1.4.300", claude: $shipped.claude, at: "2026-12-01", unproven: []}}
       let stale = run-detect [detect "--check" "--kind" routing] {state_files: $proof}
       assert equal [$stale.exit_code $stale.printed.0.reported] [1 1]
-      assert equal ($stale.routing.findings | get key) ["T6:1.4.316/2.1.351 (Claude Code)"]
+      assert equal ($stale.routing.findings | get key) [$"T6:($shipped.orca)/($shipped.claude)"]
     }}
     {name: "detect --kind routing: pages that give no answer give no line and leave fetched_at unset", run: {||
       let run = run-detect [detect "--check" "--kind" routing] {routing: null}

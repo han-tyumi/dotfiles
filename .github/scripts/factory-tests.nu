@@ -6508,8 +6508,16 @@ def agents-of [sessions: list<string>]: nothing -> record {
   accepted {agents: ($sessions | each {|session| {orcaSessionId: $session, kind: claude, title: "An agent"} }), truncated: false}
 }
 
+# The versions the doctor's stand-in prints: the Orca the policy was tested on and the
+# Claude Code the Snapshot was checked with.
+def doctor-versions []: nothing -> record {
+  {orca: $env.SHIPPED_POLICY.factory.tested_orca_version, claude: (shipped-snapshot).claude}
+}
+
 # The plumbing proof of a machine where every pair ran as written.
-const DOCTOR_PROOF = {orca: "1.4.316", claude: "2.1.351 (Claude Code)", at: "2026-01-05T09:00:00Z", unproven: []}
+def doctor-proof []: nothing -> record {
+  doctor-versions | merge {at: "2026-01-05T09:00:00Z", unproven: []}
+}
 
 # A usage readings file whose two series the factory reads were last read at `at`.
 def fresh-usage-file [at: datetime]: nothing -> string {
@@ -6629,7 +6637,7 @@ def run-doctor [arguments: list<string>, options: record = {}]: nothing -> recor
   }
   let lead = if "lead" in $options { $options.lead } else { $env.SHIPPED_POLICY.lead | select model effort }
   if $lead != null { mkdir $state; $lead | to json | save $"($state)/lead.json" }
-  let proof = if "proof" in $options { $options.proof } else { $DOCTOR_PROOF }
+  let proof = if "proof" in $options { $options.proof } else { (doctor-proof) }
   if $proof != null {
     mkdir $state
     if ($proof | describe) == "string" { $proof } else { $proof | to json } | save $"($state)/routing-proof.json"
@@ -6638,12 +6646,12 @@ def run-doctor [arguments: list<string>, options: record = {}]: nothing -> recor
   $usage | save $"($folder)/usage.json"
   let defaults = [
     {call: "orca bot list", replies: [(accepted $BOT_LIST)]}
-    {call: "orca agent models", replies: [(reply (fixture agent-models.json | to json))]}
+    {call: "orca agent models", replies: [(reply (snapshot-models (shipped-snapshot) | to json))]}
     {call: "orca orchestration worker-show", replies: [(reply (fixture worker-show.launch.json | to json))]}
-    {call: "claude --version", replies: [(reply "2.1.351 (Claude Code)\n")]}
+    {call: "claude --version", replies: [(reply $"((doctor-versions).claude)\n")]}
     {call: "orca automations list", replies: [(accepted {automations: $listed, firedWaits: ($options.fired? | default [])})]}
     {call: "orca automations runs", replies: [(accepted {runs: []})]}
-    {call: "orca --version", replies: [(reply "1.4.316\n")]}
+    {call: "orca --version", replies: [(reply $"((doctor-versions).orca)\n")]}
     {call: "orca bot work list", replies: [(accepted {items: [], botName: "Munt Machine", workspaces: []})]}
     ...(open-job-items [])
     {call: "orca auth status", replies: [(reply ({ok: true, result: {state: signed-in, storage: {kind: os-keychain}}} | to json))]}
@@ -6702,15 +6710,16 @@ def run-doctor [arguments: list<string>, options: record = {}]: nothing -> recor
 # the `old_worker` row that breaks check 12.
 def broken-options []: nothing -> record {
   let old_worker = work-row ctx_old working 8day
+  let haiku = (shipped-snapshot).aliases.haiku
   let stuck_run = {runNumber: 4, status: pending, startedAt: (((date now) - 16min | into int) // 1_000_000)}
   {
     old_worker: $old_worker
     automations: {|entries| $entries | update 0.bot.runsIn chat | append (other-entry stray bot-1 80) }
     lead: {model: sonnet, effort: low}
-    proof: ($DOCTOR_PROOF | update unproven ["claude-haiku-5-5/medium"])
+    proof: ((doctor-proof) | update unproven [$"($haiku)/medium"])
     usage_age: 3hr
     answers: [
-      {call: "orca agent models", replies: [(reply (fixture agent-models.json | update result.models { where {|model| $model.id != "claude-haiku-5-5" } } | to json))]}
+      {call: "orca agent models", replies: [(reply (snapshot-models (shipped-snapshot) | update result.models { where {|model| $model.id != $haiku } } | to json))]}
       {call: "orca automations runs --id auto-sweep", replies: [(accepted {runs: [$stuck_run]})]}
       {call: "orca --version", replies: [(reply "1.4.999\n")]}
       {call: "gh auth status", replies: [(reply "" 1 "You are not logged into any GitHub hosts. To log in, run: gh auth login\n")]}
@@ -6743,9 +6752,10 @@ def broken-options []: nothing -> record {
 # The line each check prints in a run with `broken-options`.
 def broken-lines [run: record, options: record]: nothing -> list<string> {
   let others = routing-models $env.SHIPPED_POLICY | where {|model| $model != "opus" }
+  let haiku = (shipped-snapshot).aliases.haiku
   let bot = $run.bot
   [
-    "1. warning: Orca is 1.4.999; the factory was tested on 1.4.316"
+    $"1. warning: Orca is 1.4.999; the factory was tested on ((doctor-versions).orca)"
     "2. orca bot item set --help lacks --force"
     "4. gh is not signed in: You are not logged into any GitHub hosts. To log in, run: gh auth login"
     $"5. ($bot)/SOUL.md is not managed"
@@ -6769,15 +6779,15 @@ def broken-lines [run: record, options: record]: nothing -> list<string> {
     "19. orca auth status reads signed-out, not signed-in"
     "19. warning: Orca offers no github ci_finished event"
     "20. warning: orca orchestration send --help no longer says 'Status never wakes'"
-    "23b. orca agent models has no entry of its own for claude-haiku-5-5, so its efforts are unknown"
+    $"23b. orca agent models has no entry of its own for ($haiku), so its efforts are unknown"
     "23d. ANTHROPIC_MODEL is set in the environment: it outranks the routing table"
     "23d. maxEffortLevel in settings.json is high, below xhigh"
     $"23d. availableModels in settings.json leaves out ($others | str join ', ')"
     "23d. warning: CLAUDE_CODE_SUBAGENT_MODEL is set in settings.json"
     $"23e. the lead pair in ($run.state)/lead.json is sonnet low, not opus medium: run provision.nu"
     "23f. could not run: Orca output changed: item show has no events."
-    "23g. warning: plumbing proof is for 1.4.316 and 2.1.351 (Claude Code), not 1.4.999 and 2.1.351 (Claude Code): run it again"
-    "23g. warning: plumbing proof lacks claude-haiku-5-5/medium: run it for them"
+    $"23g. warning: plumbing proof is for ((doctor-versions).orca) and ((doctor-versions).claude), not 1.4.999 and ((doctor-versions).claude): run it again"
+    $"23g. warning: plumbing proof lacks ($haiku)/medium: run it for them"
     "23h. warning: gate reading stale: Fable rows are running on their fallback"
     "25. the chat 'Job: octo-dev/widgets' of Munt Machine waits on a person"
     $"26. warning: ($REPO): the default branch main is unprotected: its plan offers no branch protection"
@@ -6891,11 +6901,11 @@ def doctor-cases []: nothing -> list<any> {
     }}
     {name: "doctor: a warning alone exits 0; any failure exits 1", run: {||
       let newer = {call: "orca --version", replies: [(reply "1.4.999\n")]}
-      let newer_proof = $DOCTOR_PROOF | update orca "1.4.999"
+      let newer_proof = (doctor-proof) | update orca "1.4.999"
       let warned = run-doctor [] {answers: [$newer], source: offline, proof: $newer_proof}
       assert equal $warned.exit_code 0 $warned.stderr
       assert equal ($warned.lines | length) 2 $warned.stdout
-      assert equal $warned.lines.0 "1. warning: Orca is 1.4.999; the factory was tested on 1.4.316"
+      assert equal $warned.lines.0 $"1. warning: Orca is 1.4.999; the factory was tested on ((doctor-versions).orca)"
       assert ($warned.lines.1 starts-with "8. warning: the dotfiles source could not reach origin: ") $warned.lines.1
       let refused = github-refusal 502 "Server Error" | update stderr { $in + "Try again later.\n" }
       let unread = run-doctor [] {answers: (protection-answers $refused (not-protected))}
@@ -6906,7 +6916,7 @@ def doctor-cases []: nothing -> list<any> {
       assert equal [$missing.exit_code $missing.lines] [1 [$"8. the dotfiles source ($missing.source) is missing"]]
       let signed_out = {call: "gh auth status", replies: [(reply "" 1 "not logged in\n")]}
       let failed = run-doctor [] {answers: [$newer $signed_out], proof: $newer_proof}
-      assert equal [$failed.exit_code $failed.lines] [1 ["1. warning: Orca is 1.4.999; the factory was tested on 1.4.316" "4. gh is not signed in: not logged in"]]
+      assert equal [$failed.exit_code $failed.lines] [1 [$"1. warning: Orca is 1.4.999; the factory was tested on ((doctor-versions).orca)" "4. gh is not signed in: not logged in"]]
     }}
     {name: "doctor --quiet: failures first, then warnings, cut at five with \"and <n> more\"", run: {||
       let options = broken-options
@@ -6916,8 +6926,8 @@ def doctor-cases []: nothing -> list<any> {
       assert equal $quiet.lines [...($expected | slice 1..4) $"and (($expected | length) - 4) more: run doctor.nu"]
       let newer = {call: "orca --version", replies: [(reply "1.4.999\n")]}
       let signed_out = {call: "gh auth status", replies: [(reply "" 1 "not logged in\n")]}
-      let short = run-doctor ["--quiet"] {answers: [$newer $signed_out], proof: ($DOCTOR_PROOF | update orca "1.4.999")}
-      assert equal $short.lines ["4. gh is not signed in: not logged in" "1. warning: Orca is 1.4.999; the factory was tested on 1.4.316"]
+      let short = run-doctor ["--quiet"] {answers: [$newer $signed_out], proof: ((doctor-proof) | update orca "1.4.999")}
+      assert equal $short.lines ["4. gh is not signed in: not logged in" $"1. warning: Orca is 1.4.999; the factory was tested on ((doctor-versions).orca)"]
       let findings = 1..5 | each {|check| {check: $"($check)", level: fail, text: "broken"} }
       assert equal (doctor-lines $findings true | length) 5
       assert equal (doctor-lines ($findings | append {check: "6", level: warn, text: "old"}) true | last) "and 2 more: run doctor.nu"
@@ -7093,13 +7103,14 @@ def doctor-cases []: nothing -> list<any> {
       assert equal $other.lines [$"23e. the lead pair in ($other.state)/lead.json is opus high, not opus medium: run provision.nu"]
     }}
     {name: "doctor: check 3 fails a model Orca does not offer, once; one Orca offers by its resolvedModel alone passes 3 and fails 23b; 23a prints routing-lint's lines", run: {||
-      let models = fixture agent-models.json | update result.models { where {|model| $model.id != sonnet } }
+      let models = snapshot-models (shipped-snapshot) | update result.models { where {|model| $model.id != sonnet } }
       let run = run-doctor [] {answers: [{call: "orca agent models", replies: [(reply ($models | to json))]}]}
       assert equal $run.lines ["3. orca agent models lists no sonnet"] $run.stderr
       assert equal ($run.calls | where {|call| $call starts-with "orca agent models --agent" } | length) 1
-      let aliased = fixture agent-models.json | update result.models { where {|model| $model.id != claude-haiku-5-5 } }
+      let haiku = (shipped-snapshot).aliases.haiku
+      let aliased = snapshot-models (shipped-snapshot) | update result.models { where {|model| $model.id != $haiku } }
       let resolved = run-doctor [] {answers: [{call: "orca agent models", replies: [(reply ($aliased | to json))]}]}
-      assert equal $resolved.lines ["23b. orca agent models has no entry of its own for claude-haiku-5-5, so its efforts are unknown"] $resolved.stderr
+      assert equal $resolved.lines [$"23b. orca agent models has no entry of its own for ($haiku), so its efforts are unknown"] $resolved.stderr
       let routing = $env.SHIPPED_POLICY.routing | update implement.routine.effort low | update plan.job.effort max
       let linted = run-doctor [] {rows: {routing: $routing}}
       assert equal $linted.lines [
@@ -7108,13 +7119,13 @@ def doctor-cases []: nothing -> list<any> {
       assert-reads-only $linted
     }}
     {name: "doctor 23b: a missing effort fails; another resolvedModel warns", run: {||
-      let models = fixture agent-models.json
+      let models = snapshot-models (shipped-snapshot)
         | update result.models { each {|model| if $model.id == sonnet { $model | update efforts { where {|effort| $effort.value != high } } } else { $model } } }
-        | update result.models { each {|model| if $model.id == opus { $model | update resolvedModel claude-opus-5-6 } else { $model } } }
+        | update result.models { each {|model| if $model.id == opus { $model | update resolvedModel claude-opus-9-9 } else { $model } } }
       let run = run-doctor [] {answers: [{call: "orca agent models", replies: [(reply ($models | to json))]}]}
       assert equal $run.lines [
         "23b. orca agent models lists no high for sonnet"
-        "23b. warning: opus resolves to claude-opus-5-6, not the Snapshot's claude-opus-5-5"
+        $"23b. warning: opus resolves to claude-opus-9-9, not the Snapshot's ((shipped-snapshot).aliases.opus)"
       ] $run.stderr
       assert equal $run.exit_code 1
     }}
@@ -7125,6 +7136,7 @@ def doctor-cases []: nothing -> list<any> {
         reply (fixture worker-show.launch.json | update result.worker.startOptions.launch {requested: $requested, effective: $effective} | to json)
       }
       let ago = ((date now) - 1day | into int) // 1_000_000
+      let pinned = (shipped-snapshot).aliases
       let items = [
         {call: "orca bot item list --bot Munt Machine --status", replies: [(accepted {items: [{number: 20, closedAt: $ago, updatedAt: $ago}]})]}
         {call: "orca bot item list", replies: [(accepted {items: [{number: 12}]})]}
@@ -7134,27 +7146,27 @@ def doctor-cases []: nothing -> list<any> {
       let medium = run-doctor [] {
         answers: ($items | append [
           {call: "orca orchestration worker-show --dispatch ctx_1", replies: [(do $launched {model: sonnet, effort: medium} {model: sonnet, effort: medium})]}
-          {call: "orca orchestration worker-show --dispatch ctx_2", replies: [(do $launched {model: opus, effort: high} {model: claude-opus-5-5, effort: high})]}
+          {call: "orca orchestration worker-show --dispatch ctx_2", replies: [(do $launched {model: opus, effort: high} {model: $pinned.opus, effort: high})]}
         ])
       }
       assert equal ($medium.lines | where {|line| $line starts-with "23f" }) ["23f. implement standard ran off-row: requested sonnet medium"] $medium.stderr
       assert ("orca orchestration worker-show --dispatch ctx_1 --full --json" in $medium.calls)
-      let transcript = fixture transcripts.json | get main.0 | update message.model claude-opus-5-5 | update effort medium | to json --raw
+      let transcript = fixture transcripts.json | get main.0 | update message.model $pinned.opus | update effort medium | to json --raw
       let first = run-doctor [] {
         files: {$".claude/projects/C--work-widgets/($session).jsonl": $"($transcript)
 "}
         answers: ($items | append [
-          {call: "orca orchestration worker-show --dispatch ctx_1", replies: [(do $launched {model: sonnet, effort: high} {model: claude-sonnet-5-5, effort: high})]}
+          {call: "orca orchestration worker-show --dispatch ctx_1", replies: [(do $launched {model: sonnet, effort: high} {model: $pinned.sonnet, effort: high})]}
           {call: "orca orchestration worker-show --dispatch ctx_2", replies: [(do $launched {model: opus, effort: high} {model: opus, effort: high})]}
         ])
       }
-      assert equal ($first.lines | where {|line| $line starts-with "23f" }) ["23f. review deep ran off-row: first response claude-opus-5-5 medium"] $first.stderr
+      assert equal ($first.lines | where {|line| $line starts-with "23f" }) [$"23f. review deep ran off-row: first response ($pinned.opus) medium"] $first.stderr
       let right = $transcript | from json | update effort high | to json --raw
       let passed = run-doctor [] {
         files: {$".claude/projects/C--work-widgets/($session).jsonl": $"($right)
 "}
         answers: ($items | append [
-          {call: "orca orchestration worker-show --dispatch ctx_1", replies: [(do $launched {model: sonnet, effort: high} {model: claude-sonnet-5-5, effort: high})]}
+          {call: "orca orchestration worker-show --dispatch ctx_1", replies: [(do $launched {model: sonnet, effort: high} {model: $pinned.sonnet, effort: high})]}
           {call: "orca orchestration worker-show --dispatch ctx_2", replies: [(do $launched {model: opus, effort: high} {model: opus, effort: high})]}
         ])
       }
@@ -7171,6 +7183,7 @@ def doctor-cases []: nothing -> list<any> {
       let ran = {|model, effort| do $launched {model: $model, effort: $effort} {model: $model, effort: $effort} }
       let open_twelve = {|item| [{call: "orca bot item list", replies: [(accepted {items: [{number: 12}]})]} {call: "orca bot item show 12", replies: (do $page $item)}] }
       let off_lines = {|run| $run.lines | where {|line| $line starts-with "23f" } }
+      let pinned = (shipped-snapshot).aliases
 
       let followed = do $job 12 [$JOB "dispatch k=1 role=implement row=standard"] in-progress
         | update links { each {|link| if $link.ref == ctx_1 { $link | update latest ctx_9 } else { $link } } }
@@ -7183,9 +7196,9 @@ def doctor-cases []: nothing -> list<any> {
       assert (not ($own.calls | any {|call| $call starts-with "orca orchestration worker-show --dispatch ctx_9" }))
 
       let effective = run-doctor [] {answers: ((do $open_twelve (do $job 12 [$JOB "dispatch k=1 role=implement row=standard"] in-progress)) ++ [
-        {call: "orca orchestration worker-show --dispatch ctx_1", replies: [(do $launched {model: sonnet, effort: high} {model: claude-sonnet-5-5, effort: medium})]}
+        {call: "orca orchestration worker-show --dispatch ctx_1", replies: [(do $launched {model: sonnet, effort: high} {model: $pinned.sonnet, effort: medium})]}
       ])}
-      assert equal (do $off_lines $effective) ["23f. implement standard ran off-row: launched claude-sonnet-5-5 medium"] $effective.stderr
+      assert equal (do $off_lines $effective) [$"23f. implement standard ran off-row: launched ($pinned.sonnet) medium"] $effective.stderr
 
       let twice = do $job 12 [$JOB "dispatch k=1 role=implement row=standard" "dispatch k=2 role=implement row=standard"] in-progress
       let newest = run-doctor [] {answers: ((do $open_twelve $twice) ++ [
@@ -7203,8 +7216,8 @@ def doctor-cases []: nothing -> list<any> {
       }
       assert equal (do $off_lines $main_rows) [] $main_rows.stderr
 
-      let snapshot_id = fixture transcripts.json | get main.0 | update message.model claude-opus-5-5 | update effort high | to json --raw
-      let models = fixture agent-models.json | update result.models { each {|model| if $model.id == opus { $model | update resolvedModel claude-opus-5-6 } else { $model } } }
+      let snapshot_id = fixture transcripts.json | get main.0 | update message.model $pinned.opus | update effort high | to json --raw
+      let models = snapshot-models (shipped-snapshot) | update result.models { each {|model| if $model.id == opus { $model | update resolvedModel claude-opus-9-9 } else { $model } } }
       let named = run-doctor [] {
         files: {$".claude/projects/C--work-widgets/($session).jsonl": $"($snapshot_id)
 "}
@@ -7239,13 +7252,34 @@ def doctor-cases []: nothing -> list<any> {
       ] $skipped.stderr
       assert-reads-only $skipped
     }}
+    {name: "doctor 23f: a dispatch from before the plumbing proof is left out; one after it, or with a proof time that does not read, is checked", run: {||
+      let item = build-item [$JOB "dispatch k=1 role=implement row=standard"] --extra {number: 12, title: "job 12", status: in-progress}
+      let launch = {requested: {model: sonnet, effort: medium}, effective: {model: sonnet, effort: medium}}
+      let answers = [
+        {call: "orca bot item list", replies: [(accepted {items: [{number: 12}]})]}
+        {call: "orca bot item show 12", replies: [(item-page $item)]}
+        {call: "orca orchestration worker-show --dispatch ctx_1", replies: [(reply (fixture worker-show.launch.json | update result.worker.startOptions.launch $launch | to json))]}
+      ]
+      let off_lines = {|run| $run.lines | where {|line| $line starts-with "23f" } }
+      let proven_at = {|at| (doctor-proof) | update at ($at | format date "%Y-%m-%dT%H:%M:%SZ") }
+      let off = ["23f. implement standard ran off-row: requested sonnet medium"]
+      let repinned_after = run-doctor [] {answers: $answers, proof: (do $proven_at ($START + 1day))}
+      assert equal (do $off_lines $repinned_after) [] $repinned_after.stderr
+      let repinned_before = run-doctor [] {answers: $answers, proof: (do $proven_at ($START - 1day))}
+      assert equal (do $off_lines $repinned_before) $off $repinned_before.stderr
+      let unread = run-doctor [] {answers: $answers, proof: ((doctor-proof) | update at "soon")}
+      assert equal (do $off_lines $unread) $off $unread.stderr
+      let missing = run-doctor [] {answers: $answers, proof: null}
+      assert equal (do $off_lines $missing) $off $missing.stderr
+    }}
     {name: "doctor 23g: a proof for other versions, and one with unproven pairs, each warn; 23h: a reading over two hours old warns", run: {||
-      let other = run-doctor [] {proof: ($DOCTOR_PROOF | update claude "2.1.300 (Claude Code)")}
+      let other = run-doctor [] {proof: ((doctor-proof) | update claude "2.1.300 (Claude Code)")}
       assert equal [$other.exit_code $other.lines] [0 [
-        "23g. warning: plumbing proof is for 1.4.316 and 2.1.300 (Claude Code), not 1.4.316 and 2.1.351 (Claude Code): run it again"
+        $"23g. warning: plumbing proof is for ((doctor-versions).orca) and 2.1.300 \(Claude Code\), not ((doctor-versions).orca) and ((doctor-versions).claude): run it again"
       ]] $other.stderr
-      let unproven = run-doctor [] {proof: ($DOCTOR_PROOF | update unproven [claude-haiku-5-5/medium opus/xhigh])}
-      assert equal $unproven.lines ["23g. warning: plumbing proof lacks claude-haiku-5-5/medium, opus/xhigh: run it for them"]
+      let haiku = (shipped-snapshot).aliases.haiku
+      let unproven = run-doctor [] {proof: ((doctor-proof) | update unproven [$"($haiku)/medium" opus/xhigh])}
+      assert equal $unproven.lines [$"23g. warning: plumbing proof lacks ($haiku)/medium, opus/xhigh: run it for them"]
       let missing = run-doctor [] {proof: null}
       assert equal $missing.lines [$"23g. warning: plumbing proof is missing from ($missing.state)/routing-proof.json: run it"]
       let broken = run-doctor [] {proof: "{\"orca\": "}
@@ -7664,13 +7698,14 @@ def with-route [path: cell-path, value: any]: nothing -> record {
 
 def routing-check-cases []: nothing -> list<any> {
   [
-    {name: "routing.md: at most 80 lines, a Snapshot that parses with fable_weight alone in [rates], and no cost reading in any phrasing", run: {||
+    {name: "routing.md: at most 80 lines, a Snapshot that parses with fable_weight alone in [rates], agrees with the policy on Haiku and Orca's version, and no cost reading in any phrasing", run: {||
       let text = open --raw $ROUTING_MD
       assert (($text | lines | length) <= 80)
       let snapshot = snapshot-record $text
       assert equal ($snapshot.rates | columns) [fable_weight]
       assert equal ($snapshot.pages | columns) [model_config models pricing]
-      assert equal ($snapshot.aliases | get haiku) claude-haiku-5-5
+      assert equal ($snapshot.aliases | get haiku) $env.SHIPPED_POLICY.runs.model
+      assert equal $snapshot.orca $env.SHIPPED_POLICY.factory.tested_orca_version
       assert (not ($text has "fable_point"))
       assert (not ($text =~ $COST_READING))
       assert ((open --raw $EVAL_YML) has $"'($COST_READING)'")
@@ -7719,10 +7754,10 @@ def routing-check-cases []: nothing -> list<any> {
       assert equal (do $lint (with-route runs.model fable)) [{level: fail, text: "runs: [runs] may not be fable"}]
       let newer_haiku = $snapshot | update aliases.haiku claude-haiku-5-6 | update ids [claude-haiku-5-5 claude-haiku-5-6]
       assert equal (routing-lint (with-route runs.model haiku) $newer_haiku) [
-        {level: fail, text: "runs: the alias haiku takes no effort in Orca; name claude-haiku-5-6"}
+        {level: fail, text: "runs: name Haiku by its full id, claude-haiku-5-6"}
       ]
       assert equal (do $lint (with-route runs.model haiku)) [
-        {level: fail, text: "runs: the alias haiku takes no effort in Orca; name claude-haiku-5-5"}
+        {level: fail, text: $"runs: name Haiku by its full id, ($snapshot.aliases.haiku)"}
       ]
       assert equal (do $lint (with-route lead.model fable)) [{level: fail, text: "lead: [lead] may not be fable"}]
       assert equal (do $lint (with-route routing.implement.routine.effort low)) [
@@ -7730,12 +7765,27 @@ def routing-check-cases []: nothing -> list<any> {
       ]
       assert equal (do $lint (with-route lead.effort low)) []
       assert equal (routing-lint $env.SHIPPED_POLICY ($snapshot | update ids [])) [
-        {level: fail, text: "runs: model claude-haiku-5-5 is not fable, opus, sonnet or a Snapshot id"}
+        {level: fail, text: $"runs: model ($env.SHIPPED_POLICY.runs.model) is not fable, opus, sonnet or a Snapshot id"}
       ]
+      let haiku = $snapshot.aliases.haiku
+      let ends = "is a Haiku id, and a Haiku worker ends its turn without worker_done"
+      assert equal (do $lint (with-route routing.implement.trivial.model $haiku)) [
+        {level: fail, text: $"implement.trivial: model ($haiku) ($ends)"}
+      ]
+      assert equal (do $lint (with-route routing.investigate.any.model claude-haiku-4-5)) [
+        {level: fail, text: $"investigate.any: model claude-haiku-4-5 ($ends)"}
+      ]
+      assert equal (do $lint (with-route routing.plan.epic.fallback_model $haiku)) [
+        {level: fail, text: $"plan.epic: fallback_model ($haiku) ($ends)"}
+      ]
+      assert equal (do $lint (with-route routing.review.risk.fallback_model $haiku)) [
+        {level: fail, text: $"review.risk: fallback_model ($haiku) ($ends)"}
+      ]
+      assert equal (do $lint (with-route runs.model $haiku)) []
     }}
     {name: "model-records and launch-record: the captured shapes", run: {||
       let models = model-records (fixture agent-models.json | get result)
-      assert equal ($models | where id == sonnet | first) {id: sonnet, resolved: claude-sonnet-5-5, efforts: [low medium high xhigh max]}
+      assert equal ($models | where id == sonnet | first) {id: sonnet, resolved: claude-sonnet-5-6, efforts: [low medium high xhigh max]}
       assert equal ($models | where id == "claude-haiku-4-5-20251001" | first | get efforts) []
       assert-changed models {|| model-records {} }
       assert equal (launch-record (fixture worker-show.launch.json | get result)) {

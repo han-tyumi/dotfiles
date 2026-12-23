@@ -7,20 +7,20 @@ review reads it. A row changes only by the owner's one-line edit to the policy t
 ## Snapshot
 
 ```toml
-checked = 2026-12-22
-orca = "1.4.316"
-claude = "2.1.351 (Claude Code)"
+checked = 2026-12-23
+orca = "1.4.320"
+claude = "2.1.356 (Claude Code)"
 ids = ["claude-haiku-5-5"]
 series = ["local|claude|default|weekly", "local|claude|default|fableWeekly"]
 [aliases]
-opus = "claude-opus-5-5"
+opus = "claude-opus-5-6"
 fable = "claude-fable-5-2"
-sonnet = "claude-sonnet-5-5"
+sonnet = "claude-sonnet-5-6"
 haiku = "claude-haiku-5-5"
 [default_effort]
 fable = { api = "high", claude_code = "medium" }
 opus = { api = "medium", claude_code = "medium" }
-sonnet = { api = "high", claude_code = "medium" }
+sonnet = { api = "medium", claude_code = "medium" }
 haiku = { api = "medium", claude_code = "medium" }
 [prices]
 fable = { input = 8, cache_write_5m = 10, cache_write_1h = 16, cache_read = 0.20, output = 40 }
@@ -36,20 +36,19 @@ models = "https://platform.claude.com/docs/en/models/overview.md"
 pricing = "https://platform.claude.com/docs/en/about-claude/pricing.md"
 ```
 
-`haiku_long` is Haiku's price for a prompt over 100,000 tokens. Orca 1.4.316 refuses the alias
-`haiku` with an effort, so a Haiku row names `claude-haiku-5-5`. No script reads `opus.api`
-or `sonnet.api`: the three `[pages]` give no 5.5 column for them, so a review checks them.
+`haiku_long` is Haiku's price for a prompt over 100,000 tokens. A Haiku row names
+`claude-haiku-5-5`. A Haiku worker ends its turn without `worker_done`, so no worker row uses it.
 
 ## What each effort level means
 
-| | Fable 5.2 | Opus 5.5 | Sonnet 5.5 | Haiku 5.5 |
+| | Fable 5.2 | Opus 5.6 | Sonnet 5.6 | Haiku 5.5 |
 |---|---|---|---|---|
-| Official start | "Start at `high`" on the API; "`medium`, then `high`" for planning and major refactors | "Start with `medium`, the default." | "start with `medium` for well-specified tasks and move to `high` for harder or longer ones" | "Start with `medium` for most work, including agentic coding." |
-| `low` | "quick back-and-forth, well-specified tasks, and high-volume workloads"; ends turns early more often | "on several coding evaluations `low` comes close to" Opus 5 at `high` | "sometimes reports a change as done without running a check" | may "skip a search, stop early, or skip a check" in long agent prompts |
-| `medium` | "interactive coding, chat, and everyday knowledge work" | "day-to-day engineering work with a clear scope, such as implementing a new feature" | "more likely to stop and check in" on long tasks | "sometimes reports a code change as done without running a check" |
-| `high` | "You get most of the capability gain when using `high` effort." | "Work where verification matters or edge cases are likely, such as fixing a bug in an existing codebase." | the API default; harder or longer agentic tasks | "knowledge work, longer agent tasks, and strict instruction following" |
-| `xhigh` | "your hardest long-running coding and agentic work where you've measured a gain" | "Reserve `xhigh` and `max` for work where you've measured a quality gain." | "only where your evals show a quality gain" | only on a measured gain |
-| `max` | for "the rare task where time and tokens don't matter" | as `xhigh` | as `xhigh` | as `xhigh` |
+| Official start | "Start at `high`" on the API; "`medium`, then `high`" for planning and major refactors | "Start with `medium`, the default." | "Start with `medium`, the default." | "Start with `medium` for most work, including agentic coding." |
+| `low` | "quick back-and-forth, well-specified tasks, and high-volume workloads"; ends turns early more often | "Use `low` where quality holds." | "the model uses fewer tokens but checks its work less"; "often still gives better results than Claude Sonnet 5.5" | may "skip a search, stop early, or skip a check" in long agent prompts |
+| `medium` | "interactive coding, chat, and everyday knowledge work" | at "`low` or `medium` effort, Claude Opus 5.6 occasionally skips steps and miscalculates" when asked for only a number | the default; "cost around 10 percent more at default levels in Claude Code" than 5.5 | "sometimes reports a code change as done without running a check" |
+| `high` | "You get most of the capability gain when using `high` effort." | "Use a higher level where the gain in quality is worth the cost." | "If `medium` isn't enough, try `high` and `xhigh` before `max`" | "knowledge work, longer agent tasks, and strict instruction following" |
+| `xhigh` | "your hardest long-running coding and agentic work where you've measured a gain" | as `high`; "at `xhigh` or `max` effort, start at 64,000" max_tokens | as `high`; "Long coding tasks occasionally reach the limit at `high` and `xhigh` too." | only on a measured gain |
+| `max` | for "the rare task where time and tokens don't matter" | as `xhigh` | "can use many more tokens for no gain"; can "keep searching until the request ends with a context overflow error" | as `xhigh` |
 
 ## Sources
 
@@ -59,7 +58,7 @@ or `sonnet.api`: the three `[pages]` give no 5.5 column for them, so a review ch
 | 2 | https://claude.dev/blog/which-claude-model-should-you-build-with/ | Each model release |
 | 3 | https://platform.claude.com/docs/en/build-with-claude/effort.md | Each model release |
 | 4 | https://platform.claude.com/docs/en/about-claude/models/optimizing-for-cost-and-intelligence.md | Each model release |
-| 5 | The prompting guides under https://platform.claude.com/docs/en/build-with-claude/prompt-engineering/ (`prompting-claude-fable-5-2.md`, `-opus-5-5.md`, `-sonnet-5-5.md`, `-haiku-5-5.md`) | Each model release; when a row shows the symptom |
+| 5 | The prompting guides under https://platform.claude.com/docs/en/build-with-claude/prompt-engineering/ (`prompting-claude-fable-5-2.md`, `-opus-5-6.md`, `-sonnet-5-6.md`, `-haiku-5-5.md`) | Each model release; when a row shows the symptom |
 | 6 | https://platform.claude.com/docs/en/models/overview.md and https://platform.claude.com/docs/en/about-claude/pricing.md | Monthly by script |
 | 7 | https://support.claude.com/en/articles/15424964-claude-fable-models-on-your-plan, https://support.claude.com/en/articles/11145838-use-claude-code-with-your-pro-max-or-ultra-plan, https://support.claude.com/en/articles/11647753-how-do-usage-and-length-limits-work | Monthly; when a limit message changes |
 | 8 | https://code.claude.com/docs/en/errors.md and https://code.claude.com/docs/en/costs.md | With 1 |

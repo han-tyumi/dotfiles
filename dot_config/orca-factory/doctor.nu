@@ -415,10 +415,17 @@ def model-names [model: string, offered: list<any>, snapshot: record]: nothing -
   [$model $resolved ($snapshot.aliases? | default {} | get -o $model)] | compact | uniq
 }
 
+# The time of the plumbing proof in `routing-proof.json`, or null when there is no proof or
+# its `at` does not read as a time.
+def proof-time [context: record]: nothing -> any {
+  try { open --raw $"($context.state)/routing-proof.json" | from json | get at | into datetime } catch { null }
+}
+
 # The newest dispatch of each row, on the bot's open items and those closed in the last 7
 # days, ran as its `FACTORY dispatch` says: what Orca was asked for, what it launched and,
 # when a report names the session, the first response of its main transcript. A dispatch
-# comment that lacks a field is left out, with one warning for all of them.
+# comment that lacks a field is left out, with one warning for all of them. A dispatch from
+# before the plumbing proof ran under the routing the proof replaced, so it is left out too.
 def check-ran-off-row [context: record]: nothing -> list<any> {
   let policy = require-policy $context
   let jobs = list-job-items $context.orca $policy.factory.bot --closed-since ((date now) - 7day)
@@ -438,7 +445,10 @@ def check-ran-off-row [context: record]: nothing -> list<any> {
     let missing = $fields | where {|field| ($dispatch | get $field) == null }
     if ($missing | is-not-empty) { $"item ($dispatch.item) k=($dispatch.k | default none) lacks ($missing | str join ', ')" }
   }
-  let complete = $started | where {|dispatch| $fields | all {|field| ($dispatch | get $field) != null } }
+  let proven_at = proof-time $context
+  let complete = $started | where {|dispatch|
+    ($fields | all {|field| ($dispatch | get $field) != null }) and ($proven_at == null or $dispatch.at >= $proven_at)
+  }
   let newest = $complete | group-by {|dispatch| $"($dispatch.role) ($dispatch.row)" } | values | each {|group| $group | sort-by at | last }
   let is_same = {|wanted, seen|
     $seen != null and $seen.effort? == $wanted.effort and ($seen.model? in (model-names $wanted.model $offered $snapshot))

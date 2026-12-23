@@ -50,7 +50,7 @@ weekly_hold = 97
 digest_time = "08:30"
 intake_label = "factory"
 claimed_label = "factory-claimed"
-tested_orca_version = "1.4.316"
+tested_orca_version = "1.4.320"
 
 [defaults]
 landing = "ask"
@@ -96,7 +96,7 @@ security = ["**/.env*", "**/*secret*", "**/*credential*", "**/auth/**", "**/*.pe
 
 [routing.implement]
 
-# trivial holds routine's values: Orca refuses the alias haiku with an effort. It keeps its name so a step-down is a one-line edit.
+# trivial keeps routine's values: a Haiku worker ends its turn without worker_done, so no row steps down to Haiku while that holds.
 trivial = { agent = "claude", model = "sonnet", effort = "medium" }
 routine = { agent = "claude", model = "sonnet", effort = "medium" }
 standard = { agent = "claude", model = "sonnet", effort = "high" }
@@ -124,7 +124,7 @@ effort = "medium"
 
 [runs]
 
-# The full id passes Orca's launch check; the alias haiku with an effort does not.
+# A Haiku row names the full id, so a new Haiku is a reviewed edit.
 model = "claude-haiku-5-5"
 effort = "medium"
 {{- if $tables }}

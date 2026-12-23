@@ -2252,14 +2252,23 @@ const EFFORT_ROW = '[^\n]*\n(?:\|[^\n]*\n)*?\| \[Default effort\]\([^)\n]*\) \|'
 # `[prices]` (T3), and each named group of `pattern` a value of that row. `<model>` in a
 # pattern stands for the label the pages give the id that `model`, an `[aliases]` key, names
 # (`model-label`), so every pattern reads the row of the Snapshot's own model, never the
-# first row it meets, and a re-pinned Snapshot moves the anchors with it. The overview has no
-# 5.5 column for Opus and Sonnet, so their `api` efforts are not read from these pages.
+# first row it meets, and a re-pinned Snapshot moves the anchors with it. `<model-or-later>`
+# also takes a range of that model's family that starts at or below it (`label-anchors`).
+# The overview's checks read each model by its column: Fable, Opus, Sonnet, then Haiku.
 export const PAGE_CHECKS = [
-  {page: model_config, trigger: T2, name: fable, model: fable, pattern: ($EFFORT_BULLET + '<model>(?![.0-9])')}
-  {page: model_config, trigger: T2, name: opus, model: opus, pattern: ($EFFORT_BULLET + '<model>(?![.0-9])')}
-  {page: model_config, trigger: T2, name: sonnet, model: sonnet, pattern: ($EFFORT_BULLET + '<model>(?![.0-9])')}
-  {page: model_config, trigger: T2, name: haiku, model: haiku, pattern: ($EFFORT_BULLET + '<model>(?![.0-9])')}
+  {page: model_config, trigger: T2, name: fable, model: fable, pattern: ($EFFORT_BULLET + '<model-or-later>')}
+  {page: model_config, trigger: T2, name: opus, model: opus, pattern: ($EFFORT_BULLET + '<model-or-later>')}
+  {page: model_config, trigger: T2, name: sonnet, model: sonnet, pattern: ($EFFORT_BULLET + '<model-or-later>')}
+  {page: model_config, trigger: T2, name: haiku, model: haiku, pattern: ($EFFORT_BULLET + '<model-or-later>')}
   {page: models, trigger: T2, name: fable, model: fable, pattern: ($OVERVIEW_TABLE + ' Claude <model> \|' + $EFFORT_ROW + ' `(?<api>[a-z]+)` \|')}
+  {
+    page: models, trigger: T2, name: opus, model: opus
+    pattern: ($OVERVIEW_TABLE + '(?:[^|\n]*\|){1} Claude <model> \|' + $EFFORT_ROW + '(?:[^|\n]*\|){1} `(?<api>[a-z]+)` \|')
+  }
+  {
+    page: models, trigger: T2, name: sonnet, model: sonnet
+    pattern: ($OVERVIEW_TABLE + '(?:[^|\n]*\|){2} Claude <model> \|' + $EFFORT_ROW + '(?:[^|\n]*\|){2} `(?<api>[a-z]+)` \|')
+  }
   {
     page: models, trigger: T2, name: haiku, model: haiku
     pattern: ($OVERVIEW_TABLE + '(?:[^|\n]*\|){3} Claude <model> \|' + $EFFORT_ROW + '(?:[^|\n]*\|){3} `(?<api>[a-z]+)` \|')
@@ -2278,6 +2287,22 @@ export def model-label [id: string]: nothing -> string {
   if $parts == null { error make {msg: $"the Snapshot's alias id ($id | to json --raw) is not a Claude model id"} }
   let version = if ($parts.minor | is-empty) { $parts.major } else { $"($parts.major).($parts.minor)" }
   $"($parts.family | str capitalize) ($version)"
+}
+
+# The texts `<model-or-later>` stands for, in the order a check tries them: the label itself,
+# then each range "<family> <version> and later" that `body` gives whose version is at or
+# below the label's, compared as numbers, the highest first.
+export def label-anchors [label: string, body: string]: nothing -> list<string> {
+  let family = $label | split row " " | first
+  let own = $label | split row " " | last
+  let escaped = {|text| $text | str replace --all "." '\.' }
+  let ranges = $body
+    | parse --regex ('\b' + $family + ' (?<version>[0-9]+(?:\.[0-9]+)*) and later\b')
+    | get version
+    | uniq
+    | where {|version| (version-order $own $version) in [same ahead] }
+    | sort-by --custom {|left, right| (version-order $right $left) == "behind" }
+  [((do $escaped $label) + '(?![.0-9])')] ++ ($ranges | each {|version| $family + ' ' + (do $escaped $version) + ' and later' })
 }
 
 # Whether a value read from a page is the Snapshot's: prices as numbers, efforts as words.
@@ -2356,8 +2381,15 @@ export def page-findings [snapshot: record, pages: record, now: datetime]: nothi
     mut is_changed = false
     for check in ($PAGE_CHECKS | where page == $page.name) {
       let label = model-label ($snapshot.aliases? | default {} | get -o $check.model | default "")
-      let pattern = $check.pattern | str replace --all "<model>" ($label | str replace --all "." '\.')
-      let read = $page.answer.body | parse --regex $pattern | get -o 0
+      let exact = $label | str replace --all "." '\.'
+      let anchors = if ($check.pattern | str contains "<model-or-later>") { label-anchors $label $page.answer.body } else { [$exact] }
+      mut read: any = null
+      for anchor in $anchors {
+        if $read == null {
+          let pattern = $check.pattern | str replace --all "<model-or-later>" $anchor | str replace --all "<model>" $anchor
+          $read = $page.answer.body | parse --regex $pattern | get -o 0
+        }
+      }
       if $read == null {
         $is_changed = true
         continue
@@ -3712,7 +3744,9 @@ export def routing-lint [policy: record, snapshot: record]: nothing -> list<any>
     for pair in $pairs {
       if $pair.is_fallback and $pair.model == null {
       } else if $pair.model == "haiku" {
-        $lines = $lines | append {level: fail, text: $"($row.name): the alias haiku takes no effort in Orca; name ($haiku_id)"}
+        $lines = $lines | append {level: fail, text: $"($row.name): name Haiku by its full id, ($haiku_id)"}
+      } else if $row.worker and ($pair.model | default "" | str starts-with "claude-haiku-") {
+        $lines = $lines | append {level: fail, text: $"($row.name): ($pair.key) ($pair.model) is a Haiku id, and a Haiku worker ends its turn without worker_done"}
       } else if $pair.model not-in $known {
         $lines = $lines | append {level: fail, text: $"($row.name): ($pair.key) ($pair.model | default nothing) is not fable, opus, sonnet or a Snapshot id"}
       }

@@ -9,6 +9,16 @@ export def fixture [name: string]: nothing -> any {
   open ($FIXTURES | path join $name)
 }
 
+# The `orca agent models --json` fixture with each alias resolving to the id `snapshot`'s
+# `[aliases]` gives it, so the fixture follows a re-pinned Snapshot.
+export def snapshot-models [snapshot: record]: nothing -> record {
+  let aliases = $snapshot.aliases? | default {}
+  fixture agent-models.json | update result.models { each {|model|
+    let pinned = $aliases | get -o $model.id
+    if $pinned == null { $model } else { $model | update resolvedModel $pinned }
+  } }
+}
+
 # The policy as the template renders it for a machine without a repo's row: its two
 # values are filled in and its template actions dropped.
 export def shipped-policy-text []: nothing -> string {
