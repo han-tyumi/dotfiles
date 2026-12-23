@@ -30,7 +30,8 @@ export def shipped-policy-text []: nothing -> string {
 
 # Stands in for `orca`, `gh` and `chezmoi`: it writes each call, its arguments and the chat
 # it ran in, to a file of its own under calls/ beside it, named by the time, so that calls
-# that run at once lose none. It answers from answers.json, a list of {call, replies}. The
+# that run at once lose none. The file is moved there once written, so that none of them
+# reads it half done. It answers from answers.json, a list of {call, replies}. The
 # first entry whose `call` the command line begins with answers: its first reply to the
 # first such call, and so on, the last one again after that. An entry with `keep`, a path
 # under the folder, copies that file as it is at the call to kept/<call file name>.
@@ -41,7 +42,9 @@ export const STAND_IN = r#'def --wrapped main [...arguments: string] {
   let earlier = ls $calls_folder | get name | sort | each {|file| open --raw $file | from json | get arguments }
   let stamp = date now | into int | fill --alignment right --character "0" --width 20
   let name = $"($stamp)-(random chars --length 8).json"
-  {arguments: $arguments, session: $env.ORCA_AGENT_SESSION_ID?} | to json --raw | save ($calls_folder | path join $name)
+  let unfinished = $folder | path join $"($name).part"
+  {arguments: $arguments, session: $env.ORCA_AGENT_SESSION_ID?} | to json --raw | save $unfinished
+  mv $unfinished ($calls_folder | path join $name)
 
   let begins = {|call, answer| ($call | str join " ") starts-with $answer.call }
   let answer = open ($folder | path join answers.json) | where {|answer| do $begins $arguments $answer } | get -o 0
