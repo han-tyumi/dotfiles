@@ -63,6 +63,10 @@ const CLOCK_DIFFERENCE = 5min
 # How much of a reviewer's finding a merge ask shows, in characters.
 const FINDING_LENGTH = 200
 
+# What a report path may hold, once its backslashes are forward slashes: letters, digits,
+# `/`, `:`, `.`, `_`, `-` and spaces.
+const REPORT_PATH = '^[\p{L}\p{N}/:._ -]+$'
+
 def slashed []: string -> string { str replace --all '\' '/' }
 
 def one-line []: string -> string { str trim | str replace --all --regex '\s*\n\s*' ' ' }
@@ -574,9 +578,9 @@ def "main state" [
 }
 
 # The report at a path, checked against the brief it answers. An error's text is the reason
-# it is rejected for.
+# it is rejected for: a path with a character `REPORT_PATH` does not allow holds no report.
 def read-report [state: record, file: string]: nothing -> record {
-  if $file == "none" or ($file | path type) != "file" { error make {msg: no-report} }
+  if $file == "none" or $file !~ $REPORT_PATH or ($file | path type) != "file" { error make {msg: no-report} }
   let text = open --raw $file | into string
   let report = parse-report $text []
   let dispatch = $state.dispatches | where role == $report.role and k == $report.k | last
@@ -639,11 +643,14 @@ def "main record" [
     let context = open-context {orca: $orca, gh: $gh, state: $state, policy: $policy, dry_run: $dry_run}
     let job = read-own-job $context $item
     if $job.newest == null { misuse $"Item ($item) has no worker whose report this could be." }
+
+    # A worker on Windows may give its path with backslashes; the factory keeps forward ones.
+    let report_file = $report | into string | slashed
     let reject = {|reason|
       record-fact $context $item malformed {k: $job.newest.k, reason: $reason}
       show $context {recorded: false}
     }
-    let read = try { {report: (read-report $job $report)} } catch {|problem| {reason: $problem.msg} }
+    let read = try { {report: (read-report $job $report_file)} } catch {|problem| {reason: $problem.msg} }
     if $read.reason? != null {
       let reason = report-reason $read.reason
       if $reason != $read.reason { print --stderr $"The report cannot be read: ($read.reason | one-line)" }
@@ -651,7 +658,7 @@ def "main record" [
     }
 
     let given = $read.report
-    let file = $report | path expand | slashed
+    let file = $report_file | path expand | slashed
     let worker = $job.dispatches | where role == $given.role | last
 
     # Any worker can write any header into a file. What Orca holds under the dispatch that

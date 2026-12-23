@@ -3188,6 +3188,19 @@ def record-cases []: nothing -> list<any> {
         assert equal (facts-written $run) ["malformed k=1 reason=no-report"]
       }
     }}
+    {name: "record: a path given with backslashes is read, and recorded with forward slashes", run: {||
+      let files = {"sub/report.md": (job-report implement)}
+      let run = run-factory [record "--item" "12" "--report" '<dir>\sub\report.md'] {steps: $IMPLEMENTING, files: $files}
+      assert-ended $run 0 {recorded: true}
+      assert str contains ((facts-written $run) | last) $" path=($run.folder)/sub/report.md "
+    }}
+    {name: "record: a path with a character a report path never holds is no report, though the file is there", run: {||
+      for name in ["re;port.md" "re$port.md" "re'port.md"] {
+        let run = run-factory [record "--item" "12" "--report" $"<dir>/($name)"] {steps: $IMPLEMENTING, files: {$name: (job-report implement)}}
+        assert-ended $run 0 {recorded: false}
+        assert equal (facts-written $run) ["malformed k=1 reason=no-report"]
+      }
+    }}
     {name: "record: an implementer's first report", run: {||
       let run = run-factory $RECORD {steps: $IMPLEMENTING, files: {"report.md": (job-report implement)}}
       assert-ended $run 0 {recorded: true}
