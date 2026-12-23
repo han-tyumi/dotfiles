@@ -38,6 +38,8 @@ const BLOCKED = "report k=1 role=implement outcome=blocked"
 const IMPLEMENTED = [$JOB "dispatch k=1 role=implement row=standard" $PR $DONE]
 const REVIEWED = [...$IMPLEMENTED "dispatch k=2 role=review row=deep"]
 const PASSED = [...$REVIEWED $PASS]
+const PASSED_WITH_SHOULD = [...$REVIEWED "report k=2 role=review path=C:/work/2-review.md verdict=pass should=2"]
+const CHECK_LINK = "https://github.com/octo-dev/widgets/actions/runs/501/job/9001"
 const FAULTED = [...$REVIEWED $CHANGES]
 
 def with-rows [rows: record]: nothing -> record {
@@ -224,7 +226,7 @@ def build-pr [changes: record = {}]: nothing -> record {
     url: $PR_URL, number: 7, title: "fix: read an empty list", state: OPEN, draft: false, author: octo-dev
     cross_repository: false, base: main, branch: fix-parser, head: $SHA, mergeable: MERGEABLE
     changed_files: ($paths | length), paths: $paths, protected_hits: []
-    tags: (path-tags $paths (repo-policy)), checks: pass, failed_checks: []
+    tags: (path-tags $paths (repo-policy)), checks: pass, failed_checks: [], unstarted_runs: []
   } | merge $changes
 }
 
@@ -537,6 +539,9 @@ def text-cases []: nothing -> list<any> {
     ["a failure" [pass fail pending] 1000 fail]
     ["a cancelled check" [pass cancel] 1000 fail]
     ["one pending" [pass pending] 1000 pending]
+    ["one unstarted" [pass unstarted] 1000 unstarted]
+    ["a failure beside an unstarted one" [unstarted fail] 1000 fail]
+    ["one pending beside an unstarted one" [unstarted pending] 1000 pending]
     ["all pass" [pass pass skipping] 1000 pass]
     ["none on a fresh head" [] 179 pending]
     ["none on an old head" [] 180 none]
@@ -750,6 +755,8 @@ def state-cases []: nothing -> list<any> {
     ["waits, one of them without its fields" ["wait" "wait n=1 by=9:00"] waits 2]
     ["fix" ["dispatch k=1 role=implement row=standard" "followup n=1 kind=fix to=implement k=1"] fix 1]
     ["checks" ["dispatch k=1 role=implement row=standard" "followup n=1 kind=checks to=implement k=1"] checks 1]
+    ["waits, without a rerun" ["wait n=1 shape=reminder" "wait n=2 shape=rerun" "wait n=3"] waits 2]
+    ["reruns" ["wait n=1 shape=reminder" "wait n=2 shape=rerun"] reruns 1]
     ["conflict" ["dispatch k=1 role=implement row=standard" "followup n=1 kind=conflict to=implement k=1"] conflict 1]
   ] | each-case "parse-state: the cap" {|case|
     let before = build-state [$JOB ...$case.steps]
@@ -1146,6 +1153,10 @@ def transition-cases []: nothing -> list<any> {
     "followup n=1 kind=checks to=implement k=1" $DONE "followup n=2 kind=checks to=implement k=1" $DONE
   ]
   let failed = {pr: {checks: fail, failed_checks: [lint test]}}
+  let polish = {action: followup, to: implement, kind: polish}
+  let polished = [...$PASSED_WITH_SHOULD "followup n=1 kind=polish to=implement k=1" $DONE]
+  let rereviewed = 1..4 | each {|n| [$"followup n=($n) kind=rereview to=review k=2" ($PASSED_WITH_SHOULD | last)] } | flatten
+  let four_reruns = 1..4 | each {|n| $"wait n=($n) shape=rerun" }
   [
     [name steps options expected];
     ["done" $PASSED {extra: {status: done}} {action: none}]
@@ -1220,7 +1231,22 @@ def transition-cases []: nothing -> list<any> {
     ["failed checks" $PASSED $failed {action: followup, to: implement, kind: checks}]
     ["failed checks a third time" [...$PASSED ...$checked_twice] $failed ($escalate | insert hint "lint, test")]
     ["failed checks a third time on the top row" [...$COMPLEX ...($PASSED | skip 3) ...$checked_twice] $failed {action: ask, code: checks}]
+    ["a pass that left a should" $PASSED_WITH_SHOULD {} $polish]
+    ["a pass that left a should, before failed checks" $PASSED_WITH_SHOULD $failed $polish]
+    ["a pass that left only a nit" [...$REVIEWED $"($PASS) should=0 nit=2"] {} {action: land}]
+    ["the round for a should, with nothing pushed" $polished {} {action: land}]
+    ["the round for a should, with a new head" $polished {pr: {head: $NEW_SHA}} $rereview]
+    ["a second pass that left a should" [...$polished "followup n=2 kind=rereview to=review k=2" $"($PASS) should=1"] {} {action: land}]
+    ["an implementer started after a pass that left a should" [...$PASSED_WITH_SHOULD "dispatch k=3 role=implement row=standard" ($DONE | str replace k=1 k=3)] {} {action: land}]
+    ["a should whose implementer has ended" $PASSED_WITH_SHOULD {states: {ctx_1: stopped}} {action: land}]
+    ["a should that no review could follow" [...$PASSED_WITH_SHOULD ...$rereviewed] {} {action: land}]
+    ["a should that the owner agreed to merge" [...$PASSED_WITH_SHOULD ...(asked merge Merge $"sha=($SHA)")] {answered: true} {action: land}]
     ["pending checks" $PASSED {pr: {checks: pending}} {action: wait}]
+    ["unstarted checks" $PASSED {pr: {checks: unstarted}} {action: wait}]
+    ["unstarted checks after the last wait" [...$PASSED "wait n=1" "wait n=2" "wait n=3" "wait n=4"] {pr: {checks: unstarted}} {action: wait}]
+    ["unstarted checks after the last rerun" [...$PASSED ...$four_reruns] {pr: {checks: unstarted}} {action: ask, code: budget, cap: reruns}]
+    ["unstarted checks after a round more" [...$PASSED ...$four_reruns ...(asked budget "Allow one more round" cap=reruns)] {pr: {checks: unstarted}} {action: wait}]
+    ["pending checks after the last rerun" [...$PASSED ...$four_reruns] {pr: {checks: pending}} {action: wait}]
     ["an unknown mergeable" $PASSED {pr: {mergeable: UNKNOWN}} {action: wait}]
     ["the fifth wait" [...$PASSED "wait n=1" "wait n=2" "wait n=3" "wait n=4"] {pr: {checks: pending}} {action: ask, code: budget, cap: waits}]
     ["the line title" $PASSED $titled $dod_followup]
@@ -1379,6 +1405,7 @@ def early-wake-cases []: nothing -> list<any> {
     ["GitHub works out whether it merges" [...$PASSED $ahead] ($pending | update pr {mergeable: UNKNOWN}) $keeps_waiting]
     ["the last wait of the cap" [...$PASSED ...$earlier_waits ($ahead | str replace n=1 n=4)] $pending $keeps_waiting]
     ["the checks failed" [...$PASSED $ahead] ($pending | update pr {checks: fail}) {action: followup, to: implement, kind: checks}]
+    ["no runner took the checks" [...$PASSED $ahead] ($pending | update pr {checks: unstarted}) $keeps_waiting]
     ["the item is not Waiting" [...$PASSED $ahead] ($pending | update extra {status: in-progress}) $waits_again]
     ["the reminder is due" [...$PASSED $"($wait)2020-01-01T00:00:00+00:00"] $pending $waits_again]
     ["the wait was for another head" [...$PASSED ($ahead | str replace $SHA $NEW_SHA)] $pending $waits_again]
@@ -2252,11 +2279,15 @@ def adapter-cases []: nothing -> list<any> {
     }}
     {name: "check-records: each way checks come back", run: {||
       let runs = fixture "pr-checks.json"
-      assert equal (check-records $runs.fail) [[name bucket]; [test pass] [lint fail]]
+      assert equal (check-records $runs.fail) [
+        [name bucket link];
+        [test pass "https://github.com/octo-dev/widgets/actions/runs/501/job/9001"] [lint fail "https://ci.example.com/lint/7"]
+      ]
       assert equal (check-records $runs.unreported) []
       let words = [pass fail cancelled pending] | each {|name| reduce-checks (check-records ($runs | get $name)).bucket 1000 }
       assert equal $words [pass fail fail pending]
-      assert-changed bucket {|| check-records (do $printed '[{"name": "test"}]' 0) }
+      assert-changed bucket {|| check-records (do $printed '[{"name": "test", "link": ""}]' 0) }
+      assert-changed link {|| check-records (do $printed '[{"name": "test", "bucket": "pass"}]' 0) }
       assert ((error-of {|| check-records {exit_code: 1, stdout: "", stderr: "no network"} }) has "no network")
     }}
     {name: "pr-record: a pull request", run: {||
@@ -2277,9 +2308,18 @@ def adapter-cases []: nothing -> list<any> {
     }}
     {name: "pr-record: protected paths and failed checks", run: {||
       let record = pr-record (do $view) ($reads | merge {
-        paths: ["pkg/AGENTS.md"], checks: [[name bucket]; [test pass] [lint fail] [build cancel]]
+        paths: ["pkg/AGENTS.md"], checks: [[name bucket link]; [test pass ""] [lint fail ""] [build cancel ""] [mac unstarted $CHECK_LINK]]
       }) (repo-policy)
       assert-holds $record {protected_hits: ["pkg/AGENTS.md"], checks: fail, failed_checks: [lint build]}
+    }}
+    {name: "pr-record: the runs of unstarted checks, each once", run: {||
+      let second_run = $CHECK_LINK | str replace 501 502
+      let record = pr-record (do $view) ($reads | merge {checks: [
+        [name bucket link];
+        [test pass ($CHECK_LINK | str replace 501 500)] [mac unstarted $CHECK_LINK] [arm unstarted ($CHECK_LINK | str replace 9001 9002)]
+        [web unstarted $"($second_run)?pr=7"]
+      ]}) (repo-policy)
+      assert-holds $record {checks: unstarted, failed_checks: [], unstarted_runs: ["501" "502"]}
     }}
     {name: "pr-record: a path list that GitHub cut short is protected and never only docs", run: {||
       let record = pr-record (do $view | update changedFiles 2) $reads (repo-policy)
@@ -2402,7 +2442,8 @@ def job-answers [item: record, pr: record]: nothing -> list<any> {
   }
   let checks = match $pr.checks {
     "none" => (reply "" 1 "no checks reported on the branch\n")
-    $bucket => (reply ([{name: test, bucket: $bucket}] | to json))
+    "unstarted" => (reply ([{name: test, bucket: cancel, link: $CHECK_LINK}] | to json))
+    $bucket => (reply ([{name: test, bucket: $bucket, link: $CHECK_LINK}] | to json))
   }
   [
     [call replies];
@@ -2428,6 +2469,8 @@ def job-answers [item: record, pr: record]: nothing -> list<any> {
     ["gh api repos/octo-dev/widgets/commits/" [(reply "2026-01-05T09:00:00Z\n")]]
     ["gh pr view" [(reply ($view | to json))]]
     ["gh pr checks" [$checks]]
+    ["gh api repos/octo-dev/widgets/actions/jobs/9001" [(reply '{"runner":0,"steps":0}')]]
+    ["gh run rerun" [(reply "")]]
     ["gh pr ready" [(reply "")]]
     ["gh pr merge" [(reply "")]]
   ]
@@ -3322,7 +3365,7 @@ def next-cases []: nothing -> list<any> {
       let ready = run-factory $NEXT {steps: $PASSED, pr: {draft: true}}
       assert-ended $ready 0 {action: land}
       assert equal $ready.changes ["gh pr ready 7 -R octo-dev/widgets"]
-      for options in [{steps: $PASSED, pr: {draft: true, head: $NEW_SHA}} {steps: $IMPLEMENTED, pr: {draft: true}} {steps: $FAULTED, pr: {draft: true}}] {
+      for options in [{steps: $PASSED, pr: {draft: true, head: $NEW_SHA}} {steps: $IMPLEMENTED, pr: {draft: true}} {steps: $FAULTED, pr: {draft: true}} {steps: $PASSED_WITH_SHOULD, pr: {draft: true}}] {
         assert equal (run-factory $NEXT $options).changes []
       }
     }}
@@ -3974,6 +4017,7 @@ def followup-cases []: nothing -> list<any> {
   let texts = [
     [name to options sent text];
     ["fix" implement {steps: $FAULTED} "dispatch:ctx_1 --item 12" $"Findings: `($REVIEW_REPORT)`. PR: `($PR_URL)`. Fix every `must`, and a `should` where it is cheap; push, and report with the new head."]
+    ["polish" implement {steps: $PASSED_WITH_SHOULD} "dispatch:ctx_1 --item 12" $"Your change passed its review. Findings: `($REVIEW_REPORT)`. PR: `($PR_URL)`. Fix each `should` before your owner is asked to merge, and change nothing else. Leave one only when it is wrong or its fix costs more than it is worth, and say why under `## Decisions`. Push what you changed, and report with the head as it is then."]
     ["checks" implement {steps: $PASSED, pr: $failing} "dispatch:ctx_1 --item 12" $"These checks failed on `($PR_URL)`: `test`. Change only what makes them fail, push, and report with the new head. If a check's log cannot be read, or its cause is not in the repo, change nothing and report `Outcome: blocked`, with the reason in `Next`."]
     ["conflict" implement {steps: $PASSED} "dispatch:ctx_1 --item 12" $"`($PR_URL)` conflicts with `main`. Merge `origin/main` into your branch, resolve, push, and report with the new head. Do not rebase."]
     ["rereview" review {steps: $PASSED} "dispatch:ctx_2 --item 12" $"PR: `($PR_URL)`. Branch: `fix-parser`. The branch moved. Fetch, review the new head against your findings in `($REVIEW_REPORT)`, and report."]
@@ -4006,6 +4050,7 @@ def followup-cases []: nothing -> list<any> {
   let fixed = [
     [kind to steps cap];
     [dod implement [...$PASSED ...($checked | str replace checks dod)] dod]
+    [polish implement [...$PASSED_WITH_SHOULD "followup n=1 kind=polish to=implement k=1" $DONE] polish]
     [header review [...$REJECTED "followup n=1 kind=header to=review k=2" "malformed k=2 reason=sha"] header]
     [nudge review [...$REVIEWED "followup n=1 kind=nudge to=review k=2"] nudge]
   ]
@@ -4019,6 +4064,8 @@ def followup-cases []: nothing -> list<any> {
     ["a role without a worker" (followup nudge review) {steps: $IMPLEMENTED} 2 {refused: "The job has no worker in the role review."}]
     ["a nudge to an earlier worker" (followup nudge implement) {steps: $REVIEWED} 2 {refused: "The kind nudge goes to the job's newest worker, in the role review."}]
     ["a fix without a review" (followup fix implement) {steps: $REVIEWED} 2 {refused: "The kind fix needs a review's report."}]
+    ["a round for a should without a review" (followup polish implement) {steps: $REVIEWED} 2 {refused: "The kind polish needs a review's report."}]
+    ["a round for a should by the reviewer" (followup polish review) {steps: $PASSED_WITH_SHOULD} 2 {refused: "The kind polish goes to the role implement."}]
     ["a conflict without a pull request" (followup conflict implement) {steps: $IMPLEMENTING} 2 {refused: "The kind conflict needs a recorded pull request."}]
     ["a header without a rejected report" (followup header review) {steps: $REVIEWED} 2 {refused: "The kind header needs a rejected report."}]
     ["checks that fail no more" (followup checks implement) {steps: $PASSED} 6 {refused: $"No check fails on ($PR_URL) now."}]
@@ -4251,7 +4298,7 @@ def followup-cases []: nothing -> list<any> {
       assert-ended $run 0 {action: ask, code: script-error}
       assert equal $run.changes []
     }}
-    {name: "next: changes, fix, new head, rereview, pass, land", run: {||
+    {name: "next: changes, fix, new head, rereview, a pass with a should, polish, rereview, land", run: {||
       let moved = {pr: {head: $NEW_SHA}}
       assert-ended (run-factory $NEXT {steps: $FAULTED}) 0 {action: followup, to: implement, kind: fix}
       let fixing = [...$FAULTED ...(facts-written (run-factory (followup fix implement) {steps: $FAULTED}))]
@@ -4261,7 +4308,16 @@ def followup-cases []: nothing -> list<any> {
       assert-ended (run-factory $NEXT ($moved | insert steps $fixed)) 0 {action: followup, to: review, kind: rereview}
       let reviewing = [...$fixed ...(facts-written (run-factory (followup rereview review) ($moved | insert steps $fixed)))]
       let passed = record-of $reviewing review {Reviewed-sha: $NEW_SHA} $moved
-      assert-ended (run-factory $NEXT ($moved | insert steps $passed)) 0 {action: land}
+      assert-ended (run-factory $NEXT ($moved | insert steps $passed)) 0 {action: followup, to: implement, kind: polish}
+
+      let polished_sha = "3" | fill --width 40 --character "3"
+      let again = {pr: {head: $polished_sha}}
+      let polishing = [...$passed ...(facts-written (run-factory (followup polish implement) ($moved | insert steps $passed)))]
+      let polished = record-of $polishing implement {Head: $polished_sha} $again
+      assert-ended (run-factory $NEXT ($again | insert steps $polished)) 0 {action: followup, to: review, kind: rereview}
+      let rereviewing = [...$polished ...(facts-written (run-factory (followup rereview review) ($again | insert steps $polished)))]
+      let final = record-of $rereviewing review {Reviewed-sha: $polished_sha} $again
+      assert-ended (run-factory $NEXT ($again | insert steps $final)) 0 {action: land}
     }}
     {name: "next: changes twice, the escalation, then a deep review", run: {||
       let docs = {pr: {paths: ["docs/a.md"]}}
@@ -4305,6 +4361,8 @@ def followup-cases []: nothing -> list<any> {
 
 const WAIT = [wait "--item" "12"]
 const PENDING = {steps: $PASSED, pr: {checks: pending}}
+const UNSTARTED = {steps: $PASSED, pr: {checks: unstarted}}
+const RERUN = "gh run rerun 501 --failed -R octo-dev/widgets"
 const SET_IN_PROGRESS = "orca bot item set 12 --status in-progress --json"
 const SET_WAITING = "orca bot item set 12 --status waiting --note CI on the pull request --json"
 
@@ -4421,6 +4479,41 @@ def wait-cases []: nothing -> list<any> {
       assert-ended $raised 0 {n: 5}
       let fourth = run-factory $WAIT {steps: [...$PASSED ...($four_waits | first 3)], pr: {checks: pending}}
       assert-ended $fourth 0 {n: 4}
+    }}
+    {name: "wait: checks that no runner took are started again, with a reminder half an hour ahead", run: {||
+      let started_at = date now
+      let run = run-factory $WAIT $UNSTARTED
+      assert-ended $run 0 {n: 1, shape: rerun, sha: $SHA, notes: []}
+      let ahead = ($run.printed.by | into datetime) - $started_at
+      assert ($ahead > 29min + 59sec and $ahead <= 30min + ((date now) - $started_at)) $"($ahead)"
+      assert equal ($run.changes | first 2) [$RERUN $SET_WAITING]
+      assert equal (creates-of $run | length) 1
+    }}
+    {name: "wait: a cancelled check whose job ran, or that no run of GitHub's holds, is not started again", run: {||
+      let ran = {"gh api repos/octo-dev/widgets/actions/jobs/9001": (reply '{"runner":7,"steps":4}')}
+      let elsewhere = {"gh pr checks": (reply ([{name: test, bucket: cancel, link: "https://ci.example.com/7"}] | to json))}
+      for answers in [$ran $elsewhere] {
+        let options = $UNSTARTED | insert answers $answers
+        assert-ended (run-factory $NEXT $options) 0 {action: followup, to: implement, kind: checks}
+        assert not ($RERUN in (run-factory $WAIT $options).changes)
+      }
+    }}
+    {name: "wait: a rerun that GitHub refuses is a note, and the job still waits", run: {||
+      let run = run-factory $WAIT ($UNSTARTED | insert answers {"gh run rerun": (reply "" 1 "run 501 cannot be rerun\n")})
+      assert-ended $run 0 {shape: rerun, notes: ["The checks of run 501 were not started again: run 501 cannot be rerun"]}
+      assert equal (creates-of $run | length) 1
+    }}
+    {name: "wait: past the reruns is exit 3 with cap reruns, and nothing is started again", run: {||
+      let four_reruns = 1..4 | each {|n| $"wait n=($n) shape=rerun" }
+      let past = run-factory $WAIT {steps: [...$PASSED ...$four_reruns], pr: {checks: unstarted}}
+      assert-ended $past 3 {refused: budget, cap: reruns}
+      assert equal $past.changes []
+      assert-ended (run-factory $WAIT {steps: [...$PASSED ...$four_waits], pr: {checks: unstarted}}) 0 {n: 5, shape: rerun}
+    }}
+    {name: "wait: only the account that opened the job starts checks again", run: {||
+      let run = run-factory $WAIT ($UNSTARTED | insert answers {"gh api user": (reply "passer-by\n")})
+      assert-ended $run 6 {refused: "gh is signed in as passer-by, not as octo-dev"}
+      assert equal $run.changes []
     }}
     {name: "wait: exit 12 makes nothing", run: {||
       let run = run-factory $WAIT ($PENDING | insert chat chat-other)
@@ -6244,6 +6337,7 @@ def dry-run-cases []: nothing -> list<any> {
     ["note" $NOTE_WORDS {files: $ADDED} ["bot item comment"]]
     ["close, answered" [close "--item" "12" "--answered"] {steps: [...$BLOCKED_JOB ...(asked null "I will do it")], from_copy: true} ["orchestration worker-release" "worktree rm" "bot item done" "bot item comment"]]
     ["wait" $WAIT ($PENDING | insert answers {"orca automations list": (mixed-automations)}) ["bot item set" "automations remove" "automations remove" "automations create" "bot item comment"]]
+    ["wait, after no runner took the checks" $WAIT $UNSTARTED ["run rerun 501 --failed" "bot item set" "automations create" "bot item comment"]]
     ["ask" [ask "--item" "12" "--code" block] {steps: $PASSED} ["bot item set" "bot item comment"]]
     ["land, to ask" [land "--item" "12"] {steps: $PASSED, from_copy: true} ["bot item set" "bot item comment"]]
     ["land, to merge" [land "--item" "12"] {steps: $AGREED, from_copy: true} ["pr merge"]]
@@ -7067,7 +7161,7 @@ def doctor-cases []: nothing -> list<any> {
     {name: "doctor: check 16 fails a run of a Factory automation unfinished for over 15 minutes", run: {||
       let ago = {|age| ((date now) - $age | into int) // 1_000_000 }
       let intake_runs = [
-        {runNumber: 9, status: pending, startedAt: (do $ago 16min)} {runNumber: 8, status: dispatching, startedAt: (do $ago 14min)}
+        {runNumber: 9, status: pending, startedAt: (do $ago 16min)} {runNumber: 8, status: dispatching, startedAt: (do $ago 10min)}
         {runNumber: 7, status: completed, startedAt: (do $ago 1hr)} {runNumber: 6, status: skipped_precheck, createdAt: (do $ago 2hr)}
         {runNumber: 5, status: skipped_missed, createdAt: (do $ago 3hr)} {runNumber: 4, status: dispatch_failed, createdAt: (do $ago 4hr)}
         {runNumber: 3, status: pending}

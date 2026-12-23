@@ -41,8 +41,8 @@ const UPKEEP = path self upkeep.nu
 # How long a run of the daily doctor counts.
 const DOCTOR_GAP = 24hr
 
-const RAISABLE_CAPS = [dispatches reviews waits fix checks conflict consult]
-const FOLLOWUPS = [fix checks conflict dod owner rereview header nudge]
+const RAISABLE_CAPS = [dispatches reviews waits reruns fix checks conflict consult]
+const FOLLOWUPS = [fix polish checks conflict dod owner rereview header nudge]
 const UNBUILT_ASKS = [epic consult]
 
 
@@ -56,6 +56,10 @@ const COMMENT_WAIT = 2sec
 
 # How long a job waits for its checks before it looks again.
 const CHECKS_WAIT = 10min
+
+# How long it waits after it ran checks again that no runner had taken. GitHub gives a job up
+# after about 15 minutes without a runner, so a shorter wait would see nothing new.
+const RERUN_WAIT = 30min
 
 # How far GitHub's clock and this machine's may be apart.
 const CLOCK_DIFFERENCE = 5min
@@ -254,7 +258,9 @@ def read-live-pr [context: record, state: record, policy: record]: nothing -> an
   let pr = read-pr $context.gh $state.pr.url $policy
   let verdict = $state.verdicts | last
   let is_passed_draft = $pr.draft and $pr.state == "OPEN" and $verdict.verdict? == "pass" and $pr.head == $verdict.sha
-  if not $is_passed_draft { return $pr }
+
+  # The commit that the polish round makes gets its checks, not the one it replaces.
+  if not $is_passed_draft or (is-polish-due $state $policy) { return $pr }
   require-login $context $state
   if $context.dry_run {
     announce [$context.gh pr ready $"($pr.number)" "-R" $state.repo]
@@ -1138,10 +1144,11 @@ def clear-reminders [context: record, state: record]: nothing -> list<string> {
 
 # Makes the reminder that wakes this chat for its job's checks and records it. Returns the
 # fields of its comment, with `notes` on what Orca refused.
-def make-reminder [context: record, state: record, bot: string, head: string]: nothing -> record {
+def make-reminder [context: record, state: record, bot: string, pr: record]: nothing -> record {
+  let is_rerun = $pr.checks == "unstarted"
   let item = $state.item
   let notes = remove-reminders $context $state
-  let by = (date now) + $CHECKS_WAIT | format date "%Y-%m-%dT%H:%M:%S%:z"
+  let by = (date now) + (if $is_rerun { $RERUN_WAIT } else { $CHECKS_WAIT }) | format date "%Y-%m-%dT%H:%M:%S%:z"
   let failure = try {
     let reminder = change-orca $context [
       automations create "--bot" $bot "--name" (reminder-name $item) "--once" "--by" $by
@@ -1158,13 +1165,26 @@ def make-reminder [context: record, state: record, bot: string, head: string]: n
     error make {msg: ([$failure ...$left] | str join " ")}
   }
 
-  let fact = {n: (($state.waits | length) + 1), by: $by, shape: reminder, sha: $head}
+  let fact = {n: (($state.waits | length) + 1), by: $by, shape: (if $is_rerun { "rerun" } else { "reminder" }), sha: $pr.head}
   record-done $context $item wait $fact "The reminder was made"
   $fact | insert notes $notes
 }
 
+# Runs the jobs again that no runner had taken, and returns notes on what GitHub refused. A
+# refusal stops no wait: the next one tries again, up to the cap.
+def rerun-unstarted [context: record, state: record, pr: record]: nothing -> list<string> {
+  if $pr.unstarted_runs == [] { return [] }
+  require-login $context $state
+  $pr.unstarted_runs | each {|run|
+    let arguments = [run rerun $run "--failed" "-R" $state.repo]
+    if $context.dry_run { announce [$context.gh ...$arguments]; return null }
+    let rerun = run-ext $context.gh $arguments
+    if $rerun.exit_code != 0 { $"The checks of run ($run) were not started again: ($rerun.stderr | one-line)" }
+  } | compact
+}
+
 # Sets a job's item Waiting for the checks of its pull request, with one reminder that wakes
-# this chat.
+# this chat. Checks that no runner took are started again first.
 def "main wait" [
   --item: int
   --orca: path = "orca", --gh: path = "gh", --state: path, --policy: path, --dry-run
@@ -1176,20 +1196,22 @@ def "main wait" [
     if $job.closed { misuse $"Item ($item) is closed." }
     if $job.pr == null { misuse "A wait needs a recorded pull request." }
     let rows = (read-repo $context $job.repo $job.login).policy
-    if not (is-under-cap $job $rows waits) { require-plan {exit: 3, cap: waits} }
     let pr = read-pr $gh $job.pr.url $rows
+    let cap = wait-cap $pr
+    if not (is-under-cap $job $rows $cap) { require-plan {exit: 3, cap: $cap} }
+    let refused = if $cap == "reruns" { rerun-unstarted $context $job $pr } else { [] }
 
     # Orca moves no item from Needs you to Waiting.
     if $job.status == "needs-you" { change-item $context [set $"($item)" "--status" in-progress] | ignore }
     change-item $context [set $"($item)" "--status" waiting "--note" "CI on the pull request"] | ignore
-    let made = try { make-reminder $context $job $rows.factory.bot $pr.head } catch {|problem|
+    let made = try { make-reminder $context $job $rows.factory.bot $pr } catch {|problem|
       # Nothing is sure to wake a chat whose item says Waiting now.
       let left = try {
         change-item $context [set $"($item)" "--status" in-progress] | ignore
       } catch {|refusal| $" The item is still Waiting: ($refusal.msg)" }
       error make {msg: $"($problem.msg)($left)"}
     }
-    show $context $made
+    show $context ($made | update notes {|entry| $refused ++ $entry.notes })
   }
 }
 

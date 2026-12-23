@@ -1,22 +1,22 @@
 {
   "pass": {
     "exit_code": 0,
-    "stdout": "[{\"bucket\":\"pass\",\"name\":\"test\"}]\n",
+    "stdout": "[{\"bucket\":\"pass\",\"link\":\"https://github.com/octo-dev/widgets/actions/runs/501/job/9001\",\"name\":\"test\"}]\n",
     "stderr": ""
   },
   "fail": {
     "exit_code": 0,
-    "stdout": "[{\"bucket\":\"pass\",\"name\":\"test\"},{\"bucket\":\"fail\",\"name\":\"lint\"}]\n",
+    "stdout": "[{\"bucket\":\"pass\",\"link\":\"https://github.com/octo-dev/widgets/actions/runs/501/job/9001\",\"name\":\"test\"},{\"bucket\":\"fail\",\"link\":\"https://ci.example.com/lint/7\",\"name\":\"lint\"}]\n",
     "stderr": ""
   },
   "cancelled": {
     "exit_code": 0,
-    "stdout": "[{\"bucket\":\"cancel\",\"name\":\"test\",\"state\":\"CANCELLED\"}]\n",
+    "stdout": "[{\"bucket\":\"cancel\",\"link\":\"https://github.com/octo-dev/widgets/actions/runs/501/job/9001\",\"name\":\"test\",\"state\":\"CANCELLED\"}]\n",
     "stderr": ""
   },
   "pending": {
     "exit_code": 0,
-    "stdout": "[{\"bucket\":\"pending\",\"name\":\"test\"}]\n",
+    "stdout": "[{\"bucket\":\"pending\",\"link\":\"https://github.com/octo-dev/widgets/actions/runs/501/job/9001\",\"name\":\"test\"}]\n",
     "stderr": ""
   },
   "unreported": {

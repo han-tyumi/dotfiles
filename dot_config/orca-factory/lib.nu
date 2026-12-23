@@ -37,7 +37,7 @@ const REPO_ONLY_KEYS = [check_command changelog title_pattern lens_extra]
 const REFUSALS = ["Do not merge" "Leave it open" "Stop" "Cancel"]
 
 # Caps that no policy key sets.
-const FIXED_CAPS = {fix: 1, checks: 2, conflict: 2, escalation: 1, dod: 2, header: 1, nudge: 1}
+const FIXED_CAPS = {fix: 1, polish: 1, checks: 2, reruns: 4, conflict: 2, escalation: 1, dod: 2, header: 1, nudge: 1}
 
 const POLICY_CAPS = {
   dispatches: max_dispatches
@@ -469,12 +469,15 @@ export def path-tags [paths: list<string>, policy: record]: nothing -> record {
 }
 
 # One word for a pull request's checks. With no check at all a new head reads `pending`
-# for three minutes, because GitHub lists its checks a little after the push.
+# for three minutes, because GitHub lists its checks a little after the push. `unstarted` is
+# the bucket `read-pr` gives a cancelled check whose job never got a runner.
 export def reduce-checks [buckets: list<string>, head_age: int]: nothing -> string {
   if ($buckets | any {|bucket| $bucket in [fail cancel] }) {
     "fail"
   } else if "pending" in $buckets {
     "pending"
+  } else if "unstarted" in $buckets {
+    "unstarted"
   } else if "pass" in $buckets {
     "pass"
   } else if $head_age < 180 {
@@ -879,7 +882,8 @@ def report-standing [
 #   null). An answer is `late` when another ask had replaced its ask by then.
 # - `refusals`: every answer by the owner that refuses, on an ask of any chat.
 # - `caps`: how often each was used and raised. `header` and `nudge` are counted for the
-#   newest dispatch.
+#   newest dispatch. A wait that ran checks again counts as one of the `reruns`, not of the
+#   `waits`. An implementer started after a pass that left a `should` counts as its `polish`.
 export def parse-state [item: record]: nothing -> record {
   let read = read-events $item.events
   let comments = $read.comments
@@ -967,11 +971,15 @@ export def parse-state [item: record]: nothing -> record {
   let verdicts = $dispatches | each {|worker| $given | where dispatch == $worker.dispatch } | flatten
   let followup_count = {|followup_kind| $followups | where kind == $followup_kind | length }
   let newest_count = {|followup_kind| $followups | where kind == $followup_kind and k == $newest.k? | length }
+  let unpolished = $verdicts | where {|entry| $entry.verdict == "pass" and ($entry.should? | default 0) > 0 } | get -o 0
+  let polishers = if $unpolished == null { [] } else { $implements | where order > $unpolished.order }
   let used = {
     dispatches: ($dispatches | length)
     reviews: (($dispatches | where role == "review" | length) + (do $followup_count rereview))
-    waits: ($waits | length)
+    waits: ($waits | where shape? != "rerun" | length)
+    reruns: ($waits | where shape? == "rerun" | length)
     fix: (do $followup_count fix)
+    polish: ((do $followup_count polish) + ($polishers | length))
     checks: (do $followup_count checks)
     conflict: (do $followup_count conflict)
     consult: (if $kind == "consult" { do $followup_count owner } else { 0 })
@@ -1045,7 +1053,7 @@ export def is-under-cap [state: record, policy: record, cap: string]: nothing ->
   } else {
     $FIXED_CAPS | get $cap
   }
-  let raised = if $cap in [escalation dod header nudge] { 0 } else { $spent.raised }
+  let raised = if $cap in [polish escalation dod header nudge] { 0 } else { $spent.raised }
   $spent.used < $limit + $raised
 }
 
@@ -1205,7 +1213,7 @@ def is-out-of-reach [worker: record]: nothing -> bool {
 # started in its place.
 def followup-hint [state: record, pr: any, kind: string]: nothing -> string {
   let carried = match $kind {
-    "fix" | "rereview" => ($state.verdicts | last | get -o path)
+    "fix" | "polish" | "rereview" => ($state.verdicts | last | get -o path)
     "checks" => ($pr.failed_checks? | default [] | str join ", ")
     "conflict" => $state.pr.base?
     "owner" => ($state.undelivered_notes | get path | str join ", ")
@@ -1431,6 +1439,7 @@ def decide [state: record, pr: any, answered: bool, now: datetime]: nothing -> r
     }
     return (ask-action changes)
   }
+  if (is-polish-due $state $policy) { return (followup-action $state $pr implement polish) }
 
   if $pr.mergeable == "CONFLICTING" {
     if (is-under-cap $state $policy conflict) { return (followup-action $state $pr implement conflict) }
@@ -1443,10 +1452,11 @@ def decide [state: record, pr: any, answered: bool, now: datetime]: nothing -> r
     }
     return (ask-action checks)
   }
-  if $pr.checks == "pending" or $pr.mergeable == "UNKNOWN" {
+  if $pr.checks in [pending unstarted] or $pr.mergeable == "UNKNOWN" {
     if (is-waiting $state $pr.head $now) { return {action: wait-checks} }
-    if (is-under-cap $state $policy waits) { return {action: wait} }
-    return (ask-action budget waits)
+    let cap = wait-cap $pr
+    if (is-under-cap $state $policy $cap) { return {action: wait} }
+    return (ask-action budget $cap)
   }
   if $pr.mergeable != "MERGEABLE" or $pr.checks not-in [pass none] { return (ask-action script-error) }
   let missed = missed-lines $state $pr $policy | get -o 0
@@ -1455,6 +1465,23 @@ def decide [state: record, pr: any, answered: bool, now: datetime]: nothing -> r
     return (ask-action dod)
   }
   {action: land}
+}
+
+# The cap that a wait for this pull request's checks spends.
+export def wait-cap [pr: record]: nothing -> string {
+  if $pr.checks == "unstarted" { "reruns" } else { "waits" }
+}
+
+# Whether the implementer still owes a pass its one round for the `should` findings. It is
+# left out when no review could follow it, when the implementer is gone, and once the owner
+# was asked about this very commit.
+export def is-polish-due [state: record, policy: record]: nothing -> bool {
+  let verdict = newest-verdict $state
+  if $verdict.verdict? != "pass" or ($verdict.should? | default 0) == 0 { return false }
+  if not (is-under-cap $state $policy polish) or not (is-under-cap $state $policy reviews) { return false }
+  if ($state.asks | any {|ask| $ask.sha? == $verdict.sha }) { return false }
+  let implementer = $state.dispatches | where role == "implement" | last
+  $implementer != null and not (is-out-of-reach $implementer)
 }
 
 # The verdict of the newest reviewer, or null. An older reviewer's must not stand in for one
@@ -3175,7 +3202,7 @@ export def header-text [reason: string, lenses: list<string>, place: record]: no
 # `dod`, and `notes` the text of each undelivered note, needed only by the kind `owner`.
 export def followup-plan [state: record, policy: record, to: string, kind: string, facts: record]: nothing -> record {
   let own_role = match $kind {
-    "fix" | "checks" | "conflict" => "implement"
+    "fix" | "polish" | "checks" | "conflict" => "implement"
     "rereview" => "review"
     "owner" if $to == "review" => "implement"
     _ => $to
@@ -3200,7 +3227,7 @@ export def followup-plan [state: record, policy: record, to: string, kind: strin
   let rejected = $state.malformed | where k == $worker.k | last
   let lacking = if $kind not-in [header nudge owner] and $state.pr == null {
     "a recorded pull request"
-  } else if $kind in [fix rereview] and $verdict == null {
+  } else if $kind in [fix polish rereview] and $verdict == null {
     "a review's report"
   } else if $kind == "header" and $rejected == null {
     "a rejected report"
@@ -3223,6 +3250,7 @@ export def followup-plan [state: record, policy: record, to: string, kind: strin
   let lenses = if $is_rereview { [] } else { expected-lenses $state $worker }
   let text = match $kind {
     "fix" => $"Findings: `($verdict.path)`. PR: `($state.pr.url)`. Fix every `must`, and a `should` where it is cheap; push, and report with the new head."
+    "polish" => $"Your change passed its review. Findings: `($verdict.path)`. PR: `($state.pr.url)`. Fix each `should` before your owner is asked to merge, and change nothing else. Leave one only when it is wrong or its fix costs more than it is worth, and say why under `## Decisions`. Push what you changed, and report with the head as it is then."
     "checks" => $"These checks failed on `($state.pr.url)`: `($failed_checks | str join ', ' | str replace --all --regex '\s+' ' ')`. Change only what makes them fail, push, and report with the new head. If a check's log cannot be read, or its cause is not in the repo, change nothing and report `Outcome: blocked`, with the reason in `Next`."
     "dod" => (match $missed.line {
       "changelog" => $"This change needs an entry in `($policy.changelog)`. Add it, push, and report with the new head."
@@ -4390,6 +4418,9 @@ export def factory-automations [policy: record, places: record]: nothing -> list
   }
 }
 
+# The run and the job that the link of a GitHub Actions check names.
+const JOB_LINK = '/actions/runs/(?<run>\d+)/job/(?<job>\d+)'
+
 # A pull request as it is on GitHub now, with its protected hits, tags and checks.
 #
 # `policy` is what `policy-for` returns. `--ready-at` names the commit a review passed:
@@ -4410,7 +4441,8 @@ export def read-pr [gh: string, url: string, policy: record, --ready-at: string]
   if $ready_at != null and $view.isDraft and $view.state == "OPEN" and $view.headRefOid == $ready_at {
     gh-output $gh [pr ready $place.number "-R" $repo] | ignore
   }
-  let checks = check-records (run-ext $gh [pr checks $place.number "-R" $repo "--json" "name,bucket"])
+  let checks = check-records (run-ext $gh [pr checks $place.number "-R" $repo "--json" "name,bucket,link"])
+    | each {|check| if (is-unstarted $gh $repo $check) { $check | update bucket unstarted } else { $check } }
   let committed_at = gh-output $gh [
     api $"repos/($repo)/commits/($view.headRefOid)" "--jq" ".commit.committer.date"
   ] | str trim | into datetime
@@ -4418,12 +4450,24 @@ export def read-pr [gh: string, url: string, policy: record, --ready-at: string]
   pr-record $view {url: $url, paths: $paths, checks: $checks, head_age: $head_age} $policy
 }
 
-# The checks `gh pr checks` printed, as [{name, bucket}]. Its exit code says whether the
+# Whether a check was cancelled because no runner ever took its job. GitHub gives such a job
+# up after a while, and its cause is never in the pull request. A job that its own time limit
+# cancelled did run.
+def is-unstarted [gh: string, repo: string, check: record]: nothing -> bool {
+  let run = $check.link | parse --regex $JOB_LINK | get -o 0
+  if $check.bucket != "cancel" or $run == null { return false }
+  let job = gh-output $gh [
+    api $"repos/($repo)/actions/jobs/($run.job)" "--jq" "{runner: (.runner_id // 0), steps: (.steps | length)}"
+  ] | from json | require-fields "a job" [runner steps]
+  $job.runner == 0 and $job.steps == 0
+}
+
+# The checks `gh pr checks` printed, as [{name, bucket, link}]. Its exit code says whether the
 # checks passed, not whether the call did.
 export def check-records [run: record]: nothing -> list<any> {
   let printed = try { $run.stdout | from json } catch { null }
   if ($printed | describe) =~ '^(list|table)' {
-    $printed | require-each-fields "a check" [name bucket] | each { select name bucket }
+    $printed | require-each-fields "a check" [name bucket link] | each { select name bucket link }
   } else if $run.stderr =~ 'no checks reported' {
     []
   } else {
@@ -4457,6 +4501,7 @@ export def pr-record [view: any, reads: record, policy: record]: nothing -> reco
     tags: (path-tags $paths $policy)
     checks: (reduce-checks $reads.checks.bucket? $reads.head_age)
     failed_checks: ($reads.checks | where bucket in [fail cancel] | get name)
+    unstarted_runs: ($reads.checks | where bucket == "unstarted" | get link | parse --regex $JOB_LINK | get run | uniq)
   }
 }
 
