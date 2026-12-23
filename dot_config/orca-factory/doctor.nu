@@ -240,8 +240,7 @@ def check-events [context: record]: nothing -> list<any> {
   let evented = allowed-clones $context | where {|clone| $clone.policy.events == "auto" }
   if ($evented | is-empty) { return [] }
   let bot = (require-policy $context).factory.bot
-  let auth = run-ext $context.orca [auth status "--json"]
-  let auth_state = try { $auth.stdout | from json | get result.state } catch { null }
+  let auth_state = cloud-state $context.orca
   let options = orca-json $context.orca [automations trigger-options "--bot" $bot "--source" github]
   mut findings = []
   if $auth_state != "signed-in" {
@@ -261,9 +260,9 @@ def check-events [context: record]: nothing -> list<any> {
   $findings
 }
 
-# The four scheduled automations match what `provision.nu` writes, and the rest are
-# reminders of open items, one for each. An automation with event rules is a line: the
-# factory's carry none.
+# The factory's automations match what `provision.nu` writes, and the rest are reminders of
+# open items, one for each. An automation with event rules is a line, but for
+# `Factory events`, which is a line on a machine that is signed out of Orca Cloud.
 def check-automations [context: record]: nothing -> list<any> {
   let policy = require-policy $context
   let listed = bot-automations $context
@@ -271,7 +270,8 @@ def check-automations [context: record]: nothing -> list<any> {
     nu: $context.nushell, cfg: $context.cfg, orca: $context.orca, gh: $context.gh
     mise: $context.mise, git: $context.git, claude: $context.claude, usage: $context.usage
   }
-  let wanted = factory-automations $policy $places
+  let owner = event-owner $context.orca $context.gh
+  let wanted = factory-automations $policy $places --owner $owner
   mut findings = []
   for row in $wanted {
     let named = $listed | where {|entry| $entry.name == $row.name }
@@ -294,12 +294,15 @@ def check-automations [context: record]: nothing -> list<any> {
     if $item not-in $open { $findings = $findings | append (failure $"($name) waits on an item that is not open") }
     if $count > 1 { $findings = $findings | append (failure $"($count) automations are named ($name)") }
   }
-  let known = ($wanted | get name) ++ ($waits | get name)
+  if $owner == null and ($listed | any {|entry| $entry.name == $EVENTS_AUTOMATION }) {
+    $findings = $findings | append (failure $"($EVENTS_AUTOMATION) gets no events: this machine is signed out of Orca Cloud, run orca auth login")
+  }
+  let known = ($wanted | get name) ++ ($waits | get name) ++ [$EVENTS_AUTOMATION]
   for entry in ($listed | where {|entry| $entry.name not-in $known }) {
     $findings = $findings | append (failure $"the automation '($entry.name)' is not the factory's")
   }
-  for entry in ($listed | where {|entry| $entry.rules > 0 }) {
-    $findings = $findings | append (failure $"($entry.name) has ($entry.rules) event rules; the factory's automations have none")
+  for entry in ($listed | where {|entry| $entry.rules > 0 and $entry.name != $EVENTS_AUTOMATION }) {
+    $findings = $findings | append (failure $"($entry.name) has ($entry.rules) event rules; only ($EVENTS_AUTOMATION) has any")
   }
   $findings
 }

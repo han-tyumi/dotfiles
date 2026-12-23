@@ -1,7 +1,8 @@
 #!/usr/bin/env nu
 
-# Sets up the factory's bot in Orca: the lead's model and effort, Look around off, and the
-# four scheduled automations, which it creates disabled. It is run by hand outside any bot
+# Sets up the factory's bot in Orca: the lead's model and effort, Look around off, and its
+# automations, which it creates disabled: four scheduled ones, and `Factory events` on a
+# machine that is signed in to Orca Cloud. It is run by hand outside any bot
 # chat and may be run again: it changes only what differs. `--check` prints what it would
 # change and changes nothing. Then it names each repo whose default branch is not
 # protected; it changes no repo setting.
@@ -56,8 +57,9 @@ def provision-lead [context: record, policy: record]: nothing -> int {
 # each change as it is made. Returns how many it made or would make.
 def provision-automations [context: record, policy: record, bot_id: string]: nothing -> int {
   let listed = list-automations $context.orca | get automations | where {|entry| $entry.bot_id == $bot_id }
+  let owner = event-owner $context.orca $context.gh
   mut count = 0
-  for row in (factory-automations $policy $context.places) {
+  for row in (factory-automations $policy $context.places --owner $owner) {
     let named = $listed | where {|entry| $entry.name == $row.name }
     if ($named | length) > 1 {
       error make {msg: $"($named | length) automations are named ($row.name): remove all but one"}

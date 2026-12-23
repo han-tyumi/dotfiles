@@ -234,7 +234,7 @@ launch so the legacy import picks it up; Jira task-source prefs stay out (work).
 
 The `factory` layer runs an Orca bot, **Munt Machine**, as the lead of a small coding
 factory: it takes your requests and labelled issues, starts Claude Code workers in
-worktrees, and asks you before anything merges.
+worktrees, and brings you each finished pull request to approve or to merge yourself.
 
 - **The bot definition** — `dot_orca/bots/munt-machine/` (`SOUL.md`, the lead's
   skills, and two settings files under `.claude/`) and the worker skill
@@ -287,6 +287,22 @@ worktrees, and asks you before anything merges.
   every machine that runs the factory needs both files. A job keeps the identity it was
   opened with. A repo that joins needs the app installed on it too: `doctor.nu` fails
   when it is not, and `doctor.nu --repo` has a line for it.
+- **Approving a pull request** — a reviewed one waits on its item with an `Approve` button,
+  and with the app set up it also asks for your review on GitHub. The button or an approving
+  review merges it, at the reviewed commit only: a new commit, a note or further work after
+  it takes the approval back. Merge it yourself and the factory closes the job. For a change,
+  answer the item in your own words: "Request changes" on GitHub takes an approval back but
+  starts no work. GitHub takes no review of your own pull request, so without the app there
+  is only the button and the merge.
+- **GitHub events** — what you do on GitHub is picked up by the hourly sweep, or within
+  seconds through `Factory events`, the automation `provision.nu` writes on a machine signed
+  in to Orca Cloud. It is started by your own reviews, merges and closes, and the script
+  then reads GitHub itself. To set it up: `orca auth login`, run `provision.nu`, and enable
+  the automation, which is written disabled. Then each repo joins by a webhook of its own
+  (Settings → Webhooks): the URL from **Copy URL** on the automation's card in Orca,
+  content type `application/json`, no secret, and only the events "Pull requests" and "Pull
+  request reviews". The URL is a secret, is this machine's own, and stays the same until the
+  automation is deleted.
 - **Your side** — the digest is posted on the `Factory digest` item when something
   changed since the last one, and on the week's first run; the factory's own asks
   arrive on the `Factory health` item. `nu ~/.config/orca-factory/upkeep.nu hold on`

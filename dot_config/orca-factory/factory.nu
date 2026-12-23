@@ -273,6 +273,13 @@ def read-pr-state [context: record, url: string]: nothing -> string {
   gh-output $context.gh [pr view $url "--json" state] | from json | get state
 }
 
+# What the sweep needs of a pull request: {state, head, reviews}.
+def read-pr-standing [context: record, url: string]: nothing -> record {
+  let view = gh-output $context.gh [pr view $url "--json" "state,headRefOid,reviews"] | from json
+    | require-fields "the pull request" [state headRefOid reviews]
+  {state: $view.state, head: $view.headRefOid, reviews: (review-records $view.reviews)}
+}
+
 def main [] {
   print --stderr "Usage: factory.nu <repos|policy|draft|job|forward|returned|admit|open|state|record|next|start|followup|note|wait|ask|land|close|stalled|sweep|health> [flags]"
   exit 2
@@ -1230,7 +1237,7 @@ def ask-form [state: record, code: string, details: record]: nothing -> record {
   let item = $state.item
   let pr = $"PR #($state.pr.number?)"
   match $code {
-    "merge" => {question: (merge-question $state.pr.number $details.sha), options: [Merge "Do not merge"]}
+    "merge" => {question: (merge-question $state.pr.number $details.sha), options: [Approve "Do not merge"]}
     "merge-refused" => {
       question: $"GitHub refused to merge ($pr). See the comment."
       options: ["Try again" "I will merge it" Stop]
@@ -1421,7 +1428,27 @@ def merge-pr [context: record, state: record, policy: record, pr: record, sha: s
   }
 }
 
-# Merges a job's pull request when its owner agreed to it, or asks.
+# Asks the job's owner for a review of its pull request on GitHub, which can approve it there.
+# GitHub takes no review of an author's own pull request, so one that the owner's account
+# opened asks for none. Returns what went wrong, or nothing.
+def request-owner-review [context: record, state: record]: nothing -> list<string> {
+  if $state.author == $state.login { return [] }
+  let arguments = [
+    api "--method" POST $"repos/($state.repo)/pulls/($state.pr.number)/requested_reviewers"
+    "-f" $"reviewers[]=($state.login)"
+  ]
+  if $context.dry_run {
+    announce [$context.gh ...$arguments]
+    return []
+  }
+  let problem = try {
+    let run = write-with-gh {gh: $context.gh, state: $context.state} $state.repo $arguments --author $state.author
+    if $run.exit_code != 0 { $run.stderr }
+  } catch {|failure| $failure.msg }
+  if $problem == null { [] } else { [$"The review was not requested on GitHub: ($problem | one-line)"] }
+}
+
+# Merges a job's pull request when its owner approved it, or asks.
 def "main land" [
   --item: int
   --orca: path = "orca", --gh: path = "gh", --state: path, --dry-run
@@ -1451,6 +1478,7 @@ def "main land" [
         let unchanged = unchanged-report $job $landing.sha
         let unchanged_file = report-file $job $unchanged
         let verdict = $job.verdicts | where sha == $landing.sha | last
+        let places = if $job.author == $job.login { "Approve here" } else { "Approve here or on GitHub" }
         raise-ask $context $job (ask-form $job merge {sha: $landing.sha} | merge {
           code: merge
           fields: {sha: $landing.sha}
@@ -1461,10 +1489,15 @@ def "main land" [
               $"The worker changed nothing for your last note.(if $unchanged_file != null { $' Its report: ($unchanged_file)' })"
             })
           ] | compact | str join "\n\n")
-          after: ([(crew-block $job $rows | str join "\n") (finding-line $job $verdict)] | compact | str join "\n\n")
+          after: ([
+            (crew-block $job $rows | str join "\n")
+            (finding-line $job $verdict)
+            $"($places), or merge it yourself on GitHub. For a change, answer in your own words."
+          ] | compact | str join "\n\n")
           report: $verdict
         })
-        show $context {decision: asked}
+        let notes = request-owner-review $context $job
+        show $context ({decision: asked} | merge (if $notes == [] { {} } else { {notes: $notes} }))
       }
       _ => { show $context {decision: $landing.decision} }
     }
@@ -1716,8 +1749,8 @@ def item-lines [context: record, facts: record, number: int]: nothing -> list<an
   let job = job-record (read-item $context.orca $number)
   let state = $job.state
   if not (is-job-item $state) { return [] }
-  let pr_state = if $state.pr != null { try { read-pr-state $context $state.pr.url } catch { null } }
-  let reason = stalled-reason $job ($facts | insert pr_state $pr_state)
+  let pr = if $state.pr != null { try { read-pr-standing $context $state.pr.url } catch { null } }
+  let reason = stalled-reason $job ($facts | insert pr $pr)
   let line = {item: $number, title: $state.title}
   let reasons = if $reason != null { [($line | merge $reason)] } else { [] }
   $reasons ++ (unrecorded-links $job | each {|dispatch| $line | merge {reason: unrecorded, dispatch: $dispatch} })
@@ -2001,13 +2034,18 @@ def tell-home [context: record, facts: record]: nothing -> any {
 # doctor runs once a day,
 # and a waiting health file is told to Home. It exits 1 when a line failed. It raises no ask
 # on a job item and sets no job item's status. Under the owner's hold it runs no detector.
+#
+# `--jobs` leaves it at the pass over the jobs, for a run that a GitHub event started: it may
+# run beside the scheduled one, and two detectors at once could open the same issue twice.
 def "main sweep" [
   --apply
   --check
+  --jobs
   --usage: path
   --orca: path = "orca", --gh: path = "gh", --state: path, --policy: path, --dry-run
 ] {
   if $apply == $check { misuse "Give one of --apply and --check." }
+  if $jobs and $check { misuse "--jobs goes with --apply." }
   let context = open-context {orca: $orca, gh: $gh, state: $state, policy: $policy, dry_run: $dry_run}
   if $check {
     let found = try {
@@ -2047,6 +2085,7 @@ def "main sweep" [
     if $listed.error != null {
       do $shown {done: skipped, part: stalled, error: $listed.error}
       $printed = $printed + 1
+      if $jobs { $failed = $failed + 1 }
     } else {
       let files = health-files $context
       for action in (sweep-actions $listed.lines {filed: ($files | select item code), now: $now}) {
@@ -2064,19 +2103,21 @@ def "main sweep" [
         $printed = $printed + 1
       }
     }
-    save-text $context $"($context.state)/sweep.json" (sweep-record $context | upsert at (time-text $now) | to json)
+    if not $jobs {
+      save-text $context $"($context.state)/sweep.json" (sweep-record $context | upsert at (time-text $now) | to json)
+    }
 
     # A failing `stalled` runs the doctor at once, but at most once a day, so its ask comes
     # back no more often than the daily one.
     let first = if $listed.error != null { $"factory.nu stalled failed: ($listed.error)" }
     let is_forced = $first != null and (is-a-day-since $context stalled_at $now)
     let is_detecting = not (is-held $context)
-    let later = [
+    let later = if $jobs { [] } else { [
       {part: ci-red, due: $is_detecting}
       {part: security, due: ($is_detecting and (is-security-due $context $now))}
       {part: doctor, due: ($is_forced or (is-health-due $context $now))}
       {part: mail, due: true}
-    ]
+    ] }
     for step in ($later | where due) {
       let line = try {
         match $step.part {

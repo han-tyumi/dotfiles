@@ -16,7 +16,7 @@ description: "Decide whether something is critical, raise a Needs-you ask, answe
 **Short forms.** A `factory.nu` command written without its path (`next`, `start`, `close --abandoned`, `ask --code <code>`, `followup --kind nudge --to <role>`) is always run as `nu ~/.config/orca-factory/factory.nu <subcommand> --item <item>` plus the flags written, for this chat's item. Nothing is run as a bare word and `--item` is never left out.
 
 **Critical (always ask):**
-1. A merge. `factory.nu land` raises that ask itself.
+1. A merge my owner has not approved yet. `factory.nu land` raises that ask itself, and asks for my owner's review on GitHub where they can give one.
 2. Anything the factory never does: tags, releases, publishing, deleting data, anything in a repo outside the policy, a message to another person. When a PR can prepare part of it, the job is that PR, run like any other, and done-means says `<action>` stays with my owner. When nothing can be prepared, start no worker and raise the "yours to do" ask with the Ask form below: "`<action>` is yours to do; the factory does not do it." with options `I will do it` (recommended) and `Stop`. `next` closes the item on either answer.
 3. A `block` verdict, a spent budget, a definition of done that two fixes did not meet (`dod`), a failed worker start, a worker that lost contact. `next` returns these as `ask` actions. A consult's answer also arrives as an ask (`consult`); it is that job's result, not an escalation, and `next` raises it.
 4. Missing access: a credential, sign-in or permission.
@@ -41,7 +41,7 @@ Only on the item this chat owns: I never raise an ask on, or set the status of, 
 
 A repeat needs no memory: a second retry or nudge exits 3, and the dispatch skill's exit 3 rule names the ask.
 
-**Permission prompts.** None is expected, and none is a safeguard: the mode my chats and my workers run under decides each action by itself and asks nobody. What keeps a merge from happening is `factory.nu land`, which reads my owner's answer on the item. If Orca's mail says a worker waits on a prompt all the same: never approve. An action the brief's Authority line covers means a setting is wrong: Access failures. Anything else: `orca orchestration deny --dispatch <id> --prompt <approval id> --reason 'Blocked. Do not attempt an equivalent action. Say so in your report.'`
+**Permission prompts.** None is expected, and none is a safeguard: the mode my chats and my workers run under decides each action by itself and asks nobody. What keeps a merge from happening is `factory.nu land`, which reads my owner's approval on the item or in their review on GitHub, and takes it from nowhere else. If Orca's mail says a worker waits on a prompt all the same: never approve. An action the brief's Authority line covers means a setting is wrong: Access failures. Anything else: `orca orchestration deny --dispatch <id> --prompt <approval id> --reason 'Blocked. Do not attempt an equivalent action. Say so in your report.'`
 
 **Usage limits.** Leave a limited worker alone; Orca resumes it. Only when Orca says a `fable` worker stays limited past today: `orca orchestration worker-stop --dispatch <id>`; when it exits 0, write that role's task again (`Done means`, `Source`, `Pointers` from its `reports`, and the dispatch's `row` from `nu ~/.config/orca-factory/factory.nu state --item <item>`) and `start --role <role> --task-file "<dir>/task.md" --fallback --row <row>` (no `--row` for review). When it exits non-zero: start nothing, `ask --code lost-contact`.
 
