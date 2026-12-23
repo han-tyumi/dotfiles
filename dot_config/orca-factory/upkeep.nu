@@ -244,6 +244,24 @@ def pin-findings [context: record, facts: record]: nothing -> list<any> {
   detect-pins $facts.repo {outdated: ($entries.outdated | where {|entry| $entry.file in $tracked_files }), released: $released, now: (date now)}
 }
 
+# The completed runs on a repo's default head and the jobs of each run `red-runs` names, as
+# {runs, jobs}, which `failed-runs` reads. `facts` is {repo, head}.
+def read-head-runs [context: record, facts: record]: nothing -> record {
+  let head = $facts.head
+  let runs = gh-output $context.gh [
+    run list "-R" $facts.repo "--branch" $head.default_branch "--commit" $head.sha "--status" completed "--limit" "20"
+    "--json" "databaseId,conclusion,status,workflowName,updatedAt,url,headSha"
+  ] | from json | require-each-fields "a workflow run" [databaseId conclusion status workflowName updatedAt url headSha]
+  mut jobs = {}
+  for run in (red-runs $head $runs) {
+    let id = $run.databaseId | into string
+    let listed = gh-output $context.gh [run view $id "-R" $facts.repo "--json" jobs] | from json
+      | require-fields "a workflow run" [jobs] | get jobs | require-each-fields "a job" [name conclusion]
+    $jobs = $jobs | insert $id ($listed | select name conclusion)
+  }
+  {runs: $runs, jobs: $jobs}
+}
+
 # The findings of the detector on a repo's default head. `facts` is {repo, head, clone}, the
 # head as `read-heads` gives it and the clone's path.
 def head-findings [context: record, facts: record]: nothing -> list<any> {
@@ -252,18 +270,7 @@ def head-findings [context: record, facts: record]: nothing -> list<any> {
   if $context.kind == "pins" { return (pin-findings $context $facts) }
   if $context.kind == "ci-red" {
     if not $head.has_ci or not $head.head_checked { return (detect-ci-red $head {repo: $repo, runs: [], jobs: {}, now: (date now)}) }
-    let runs = gh-output $context.gh [
-      run list "-R" $repo "--branch" $head.default_branch "--commit" $head.sha "--status" completed "--limit" "20"
-      "--json" "databaseId,conclusion,status,workflowName,updatedAt,url,headSha"
-    ] | from json | require-each-fields "a workflow run" [databaseId conclusion status workflowName updatedAt url headSha]
-    mut jobs = {}
-    for run in (red-runs $head $runs) {
-      let id = $run.databaseId | into string
-      let listed = gh-output $context.gh [run view $id "-R" $repo "--json" jobs] | from json
-        | require-fields "a workflow run" [jobs] | get jobs | require-each-fields "a job" [name conclusion]
-      $jobs = $jobs | insert $id ($listed | select name conclusion)
-    }
-    detect-ci-red $head {repo: $repo, runs: $runs, jobs: $jobs, now: (date now)}
+    detect-ci-red $head ({repo: $repo, now: (date now)} | merge (read-head-runs $context {repo: $repo, head: $head}))
   } else {
     if not $head.alerts_enabled or $head.open_alerts == 0 { return [] }
     let pages = gh-output $context.gh [
@@ -671,8 +678,21 @@ def digest-facts [context: record, facts: record]: nothing -> record {
     if $kind == "pins" { $counts = $read.detector.counts? }
   }
   let repos = upkeep-repos $context
+
+  # A head is red when a check outside GitHub Actions failed, or as the `ci-red` detector reads
+  # its runs, so a cancelled run is not red.
   let heads = $repos | each {|clone|
-    {repo: $clone.repo, head: (try { read-heads $context.gh $clone.repo } catch { null })}
+    let read = try {
+      let head = read-heads $context.gh $clone.repo
+      let is_red = (may-be-red $head) and (
+        ($head.failing_checks? | default [] | is-not-empty)
+        or (failed-runs $head (read-head-runs $context {repo: $clone.repo, head: $head}) | is-not-empty)
+      )
+      {head: $head, red: $is_red}
+    } catch {
+      {head: null, red: false}
+    }
+    {repo: $clone.repo} | merge $read
   }
   for entry in ($heads | where {|entry| $entry.head == null }) { $failures = $failures | append $"digest: ($entry.repo): the default head could not be read" }
   let reviews = $tags.records | each {|entry|

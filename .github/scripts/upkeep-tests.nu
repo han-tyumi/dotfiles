@@ -75,15 +75,15 @@ def repo-policy [row: record]: nothing -> record {
 
 def issue-row [title: string, state: string = "OPEN"]: nothing -> record { {number: 1, title: $title, state: $state} }
 
-# The repository query's answer for a head.
+# The repository query's answer for a head. `contexts` are the nodes of its rollup.
 def heads-answer [changes: record = {}]: nothing -> string {
-  let head = {sha: $SHA, checked: true, state: SUCCESS, alerts: false, open_alerts: 0, private: true} | merge $changes
+  let head = {sha: $SHA, checked: true, state: SUCCESS, alerts: false, open_alerts: 0, private: true, contexts: []} | merge $changes
   {
     data: {repository: {
       isPrivate: $head.private, hasVulnerabilityAlertsEnabled: $head.alerts
       defaultBranchRef: {name: main, target: {
         oid: $head.sha, committedDate: "2026-01-05T09:00:00Z"
-        statusCheckRollup: (if $head.checked { {state: $head.state} })
+        statusCheckRollup: (if $head.checked { {state: $head.state, contexts: {nodes: $head.contexts}} })
       }}
       vulnerabilityAlerts: {totalCount: $head.open_alerts}
     }}
@@ -304,6 +304,14 @@ def helper-cases []: nothing -> list<any> {
     }}
     {name: "detect-ci-red: a failed run whose jobs were only cancelled is not red", run: {||
       assert equal (detect-ci-red (head) (ci-facts [(run-row 7 CI failure 1hr)] {"7": [(job test cancelled)]})) []
+    }}
+    {name: "failed-runs: only a run with a failed job counts, whatever was cancelled or skipped beside it; may-be-red reads the checks", run: {||
+      let runs = [(run-row 7 CI failure 5min) (run-row 8 Lint failure 5min) (run-row 9 Docs cancelled 5min)]
+      let jobs = {"7": [(job test cancelled) (job build skipped)], "8": [(job lint failure) (job fmt cancelled)]}
+      let failed = failed-runs (head) {runs: $runs, jobs: $jobs}
+      assert equal ($failed | each {|run| {id: $run.databaseId, failed_jobs: $run.failed_jobs} }) [{id: 8, failed_jobs: [lint]}]
+      assert equal ([FAILURE ERROR SUCCESS PENDING] | each {|state| may-be-red (head {check_state: $state}) }) [true true false false]
+      assert not (may-be-red (head {check_state: FAILURE, head_checked: false}))
     }}
     {name: "detect-ci-red: a run still going, or one on another head, is not read", run: {||
       let going = run-row 7 CI failure 1hr {status: in_progress}
@@ -1155,6 +1163,11 @@ def last-digest [at: datetime, changes: record = {}]: nothing -> record {
 # When the last digest was posted, in the week of `TUESDAY`.
 const LAST_DIGEST = "2026-01-05T08:30:00+00:00"
 
+# A digest's options for the test repo's head red: its checks failed, and so did a job of its run.
+def red-head-options [jobs: list<any> = [{name: test, conclusion: failure}]]: nothing -> record {
+  {heads: {$REPO: {state: FAILURE}}, runs: {$REPO: [(run-row 7 CI failure 1hr)]}, jobs: {$REPO: {"7": $jobs}}}
+}
+
 # Runs `upkeep.nu digest` as `run-detect` does, at `--now` `TUESDAY` unless the arguments give a
 # time, after a digest posted at `LAST_DIGEST` unless `state_files` gives another `digest.json`,
 # and with `digest-answers` unless `answers` is given.
@@ -1258,7 +1271,10 @@ def digest-cases []: nothing -> list<any> {
       assert equal $digest.changes ["a new finding"]
     }}
     {name: "digest-lines: red CI is a line, and turning red or green is a change; an unread head keeps its color", run: {||
-      let red = digest-facts {heads: [{repo: $REPO, head: (head {check_state: FAILURE})} {repo: $REPORT_REPO, head: (head {check_state: ERROR})}]}
+      let red = digest-facts {heads: [
+        {repo: $REPO, head: (head {check_state: FAILURE}), red: true} {repo: $REPORT_REPO, head: (head {check_state: ERROR}), red: true}
+        {repo: $EXCLUDED_REPO, head: (head {check_state: FAILURE}), red: false}
+      ]}
       let digest = digest-lines $red (last-digest ($TUESDAY - 1day))
       assert equal ($digest.lines | skip 1) ["CI red: octo-dev/widgets at 0123456789ab." "CI red: octo-dev/gadgets at 0123456789ab."]
       assert equal [$digest.changes $digest.keep.red] [["CI turned red or green"] [$REPORT_REPO $REPO]]
@@ -1461,11 +1477,11 @@ def digest-cases []: nothing -> list<any> {
       assert equal [$quiet.exit_code $quiet.printed.0.due $quiet.printed.0.changes] [1 false []] $quiet.stderr
       assert equal (open $"($quiet.state)/upkeep/digest.json").last_run (time-text $TUESDAY)
       let counted = {"upkeep/digest.json": {digest_at: $LAST_DIGEST, consecutive_errors: 2}}
-      let red = run-digest [digest "--check"] {heads: {$REPO: {state: FAILURE}}, state_files: $counted}
+      let red = run-digest [digest "--check"] ((red-head-options) | insert state_files $counted)
       assert equal [$red.exit_code $red.printed.0.changes] [0 ["CI turned red or green"]]
       let after = open $"($red.state)/upkeep/digest.json"
       assert equal [$after.consecutive_errors $after.red] [2 []]
-      let again = run-digest [digest "--check"] {heads: {$REPO: {state: FAILURE}}, state_files: {"upkeep/digest.json": $after}}
+      let again = run-digest [digest "--check"] ((red-head-options) | insert state_files {"upkeep/digest.json": $after})
       assert equal [$again.exit_code $again.printed.0.changes] [0 ["CI turned red or green"]]
       let calm = run-digest [digest "--check"] {state_files: $counted}
       assert equal [$calm.exit_code (open $"($calm.state)/upkeep/digest.json").consecutive_errors] [1 0]
@@ -1475,9 +1491,44 @@ def digest-cases []: nothing -> list<any> {
       let posting = run-digest [digest] {hold: true}
       assert equal [$posting.exit_code $posting.printed $posting.calls] [1 [{posted: false, reason: held}] []]
     }}
+    {name: "digest: a head whose checks failed only through cancelled or skipped jobs is not red, as for the ci-red detector", run: {||
+      let quiet = [{name: test, conclusion: cancelled} {name: lint, conclusion: skipped}]
+      let dry = run-digest [digest "--dry-run"] (red-head-options $quiet)
+      assert equal $dry.exit_code 0 $dry.stderr
+      assert not ($dry.printed.0.lines | any {|line| $line starts-with "CI red" }) ($dry.printed.0.lines | str join (char nl))
+      assert ($dry.calls | any {|call| $call starts-with $"gh run view 7 -R ($REPO)" })
+      let check = run-digest [digest "--check"] (red-head-options $quiet)
+      assert equal [$check.exit_code $check.printed.0.due] [1 false]
+      let red = run-digest [digest "--dry-run"] (red-head-options)
+      assert ("CI red: octo-dev/widgets at 0123456789ab." in $red.printed.0.lines) $red.stderr
+      let green = run-digest [digest "--dry-run"] {}
+      assert not ($green.calls | any {|call| $call starts-with "gh run " })
+    }}
+    {name: "digest: a failed check outside GitHub Actions is red whatever the runs say; a failed Actions check is left to the runs", run: {||
+      let status = {__typename: StatusContext, context: "ci/external", state: FAILURE}
+      let other_app = {__typename: CheckRun, name: "lint-bot", conclusion: FAILURE, checkSuite: {app: {slug: "lint-bot"}}}
+      let actions = {__typename: CheckRun, name: test, conclusion: FAILURE, checkSuite: {app: {slug: "github-actions"}}}
+      let quiet = [{name: test, conclusion: cancelled}]
+      for contexts in [[$status] [$other_app]] {
+        let run = run-digest [digest "--dry-run"] (red-head-options $quiet | update heads {|options| {$REPO: {state: FAILURE, contexts: $contexts}} })
+        assert ("CI red: octo-dev/widgets at 0123456789ab." in $run.printed.0.lines) ($run.printed.0.lines | str join (char nl))
+        assert not ($run.calls | any {|call| $call starts-with "gh run " })
+      }
+      let passed = {__typename: StatusContext, context: "ci/external", state: SUCCESS}
+      let left = run-digest [digest "--dry-run"] (red-head-options $quiet | update heads {|options| {$REPO: {state: FAILURE, contexts: [$actions $passed]}} })
+      assert not ($left.printed.0.lines | any {|line| $line starts-with "CI red" }) ($left.printed.0.lines | str join (char nl))
+    }}
+    {name: "digest: a head whose runs cannot be read is not read, and keeps the color the last digest showed", run: {||
+      let failing = {call: $"gh run list -R ($REPO) ", replies: [(reply "" 1 "HTTP 502")]}
+      let options = red-head-options | insert answers ([$failing] ++ (digest-answers)) | insert state_files {"upkeep/digest.json": {digest_at: $LAST_DIGEST, red: [$REPO]}}
+      let run = run-digest [digest "--dry-run"] $options
+      assert ("CI not read: octo-dev/widgets." in $run.printed.0.lines) ($run.printed.0.lines | str join (char nl))
+      assert not ($run.printed.0.lines | any {|line| $line starts-with "CI red" })
+      assert ($run.stderr has "digest: octo-dev/widgets: the default head could not be read") $run.stderr
+    }}
     {name: "digest: once a digest has shown red CI or the weekly hold, the next check is not due for it", run: {||
       let usage = usage-file {weekly: [[($TUESDAY - 10min) 98 ($TUESDAY + 1day)]], fable: []}
-      for options in [{heads: {$REPO: {state: FAILURE}}} {usage: $usage}] {
+      for options in [(red-head-options) {usage: $usage}] {
         let posted = run-digest [digest] $options
         assert equal [$posted.exit_code $posted.printed.0.posted] [0 true] $posted.stderr
         let kept = open $"($posted.state)/upkeep/digest.json"

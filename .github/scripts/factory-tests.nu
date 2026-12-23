@@ -2371,6 +2371,7 @@ def item-page [item: record]: nothing -> record {
       status: ($item.status | str replace "-" "_")
       doneMeans: $item.done_means
       description: $item.description
+      createdAt: (if $item.created_at? != null { ($item.created_at | into int) // 1_000_000 })
       chat: {id: $item.chat_id}
       question: (if $item.question != null { {eventId: $item.question} })
       wait: null
@@ -2451,7 +2452,7 @@ const READS = [
 # `build-pr`; `row`, the repo's policy row, or null for none; `chat`, the chat that runs it,
 # or null for a shell outside any chat;
 # `answers`, a record of the stand-in's replies by call, read before `job-answers`; `files`,
-# texts by file name; `from_copy`, which runs a copy that stands beside the policy and waits
+# texts by file name; `file_times`, the modification time of some of those files, by name; `from_copy`, which runs a copy that stands beside the policy and waits
 # for nothing; `weekly`, a reading for that copy to use in place of its own.
 #
 # `<dir>` stands for the folder in an argument, a step and a file. The result holds the exit
@@ -2476,6 +2477,7 @@ def run-factory [arguments: list<string>, options: record = {}]: nothing -> reco
     let is_text = ($file.text | describe) == "string"
     (if $is_text { $file.text | str replace --all "<dir>" $folder } else { $file.text }) | save --raw --force $"($folder)/($file.name)"
   }
+  for entry in ($options.file_times? | default {} | transpose name time) { touch -m -t $entry.time $"($folder)/($entry.name)" }
   let script = if ($options.from_copy? | default false) {
     cp ($FACTORY | path dirname | path join lib.nu) $folder
     if "upkeep.nu" not-in ($options.files? | default {}) { cp ($FACTORY | path dirname | path join upkeep.nu) $folder }
@@ -2736,8 +2738,11 @@ def ownership-cases []: nothing -> list<any> {
 }
 
 # The body of a job's mail, and where the request it names is saved.
-const SAVED_REQUEST = "state/handoffs/1-request.md"
-const HANDOFF = "FACTORY-JOB v1\nRepo: octo-dev/widgets\nSource: owner request\nRequest-file: <dir>/state/handoffs/1-request.md\n"
+# The name `job` gives a handoff's file, and the files of one saved typed request.
+const STEM = "20260105-090000-abcd"
+const SAVED_REQUEST = "state/handoffs/20260105-090000-abcd-request.md"
+const HANDOFF = "FACTORY-JOB v1\nRepo: octo-dev/widgets\nSource: owner request\nRequest-file: <dir>/state/handoffs/20260105-090000-abcd-request.md\n"
+const ISSUE_BODY = "FACTORY-JOB v1\nRepo: octo-dev/widgets\nSource: https://github.com/octo-dev/widgets/issues/5\nDo not hand this off again. Reply only if this job will not run.\n"
 
 def intake-cases []: nothing -> list<any> {
   let files = {"request.md": "Mend the parser.\n"}
@@ -2872,7 +2877,7 @@ def intake-cases []: nothing -> list<any> {
       assert-ended $run 0 {item: 12}
       assert equal $run.changes [
         $"orca bot item add --title widgets: mend the parser --done-means-file ($run.folder)/done.md --status planned --description-file ($run.folder)/($SAVED_REQUEST) --json"
-        "orca bot item comment 12 --text FACTORY job repo=octo-dev/widgets issue=none login=octo-dev previous=none kind=change --json"
+        "orca bot item comment 12 --text FACTORY job repo=octo-dev/widgets issue=none login=octo-dev previous=none kind=change handoff=20260105-090000-abcd --json"
       ]
     }}
     {name: "open: an item that cannot be made a job is canceled", run: {||
@@ -2901,7 +2906,7 @@ def intake-cases []: nothing -> list<any> {
     {name: "open: the kind of a typed request", run: {||
       for kind in [bug consult] {
         let run = run-factory [...$open "--kind" $kind] {files: $mail}
-        assert ((facts-written $run).0 ends-with $" kind=($kind)")
+        assert ((facts-written $run).0 ends-with $" kind=($kind) handoff=20260105-090000-abcd")
       }
       let unknown = run-factory [...$open "--kind" pins] {files: $mail}
       assert equal [$unknown.exit_code $unknown.calls] [2 []]
@@ -4503,7 +4508,22 @@ const IN_FOLDER = "worktree=id:00000000-0000-4000-8000-000000000006::<dir>"
 const ADDED = {"words.md": "Use approach B.\nIt is \"faster\" – 100% `sure`.\n"}
 const FORWARD = [forward "--item" "12" "--request-file" "<dir>/words.md"]
 const NOTE_WORDS = [note "--item" "12" "--text-file" "<dir>/words.md"]
-const SAVED_JOB = {"state/handoffs/1.md": $HANDOFF, $SAVED_REQUEST: "Mend the parser.\n"}
+const SAVED_JOB = {"state/handoffs/20260105-090000-abcd.md": $HANDOFF, $SAVED_REQUEST: "Mend the parser.\n"}
+
+# Runs `returned` in Home on the typed request's saved handoff. `options` are `run-factory`'s,
+# with `handoff`, the name of the handoff's file under `state/handoffs` (the saved one by
+# default), `rows`, the bot's open items (the job item 12 by default), and `closed`, the rows
+# of its closed items (none by default).
+def run-returned [options: record = {}]: nothing -> record {
+  let handoff = $options.handoff? | default $"($STEM).md"
+  let answers = {
+    "orca bot chats": (reply (fixture bot-chats.json | to json))
+    "orca bot item list --bot Munt Machine --status": (accepted {items: ($options.closed? | default [])})
+    "orca bot item list": (accepted {items: ($options.rows? | default [{number: 12}])})
+  } | merge ($options.answers? | default {})
+  let given = {chat: $HOME_CHAT, files: $SAVED_JOB} | merge $options | upsert answers $answers
+  run-factory [returned "--handoff" $"<dir>/state/handoffs/($handoff)"] $given
+}
 
 # The stand-in's answers for a bot with these open items: a list of {number, steps, extra}.
 def open-items [items: list<any>]: nothing -> record {
@@ -4592,7 +4612,7 @@ def second-job-cases []: nothing -> list<any> {
       let mail = {"handoff.md": $"($HANDOFF)Previous: item 3\n", $SAVED_REQUEST: "Mend it.\n", "done.md": "It prints.\n"}
       assert-ended (run-factory [admit "--handoff" "<dir>/handoff.md"] {files: $mail}) 0 {decision: ok}
       let opened = run-factory [open "--handoff" "<dir>/handoff.md" "--title" t "--done-means-file" "<dir>/done.md"] {files: $mail}
-      assert equal (facts-written $opened) ["job repo=octo-dev/widgets issue=none login=octo-dev previous=3 kind=change"]
+      assert equal (facts-written $opened) ["job repo=octo-dev/widgets issue=none login=octo-dev previous=3 kind=change handoff=20260105-090000-abcd"]
       assert not ($opened.calls | any {|call| $call =~ ' 3 ' })
     }}
     {name: "job --previous: an item that holds no job of the repo is refused", run: {||
@@ -4605,8 +4625,8 @@ def second-job-cases []: nothing -> list<any> {
       }
     }}
     {name: "job --resend: sends the saved body again, whatever is open", run: {||
-      let run = run-factory [job "--resend" "<dir>/state/handoffs/1.md"] {files: $SAVED_JOB, answers: $two_open}
-      let body_file = $"($run.folder)/state/handoffs/1.md"
+      let run = run-factory [job "--resend" "<dir>/state/handoffs/20260105-090000-abcd.md"] {files: $SAVED_JOB, answers: $two_open}
+      let body_file = $"($run.folder)/state/handoffs/20260105-090000-abcd.md"
       assert-ended $run 0 {sent: true, body_file: $body_file, message_id: msg_1}
       assert equal $run.changes [
         $"orca orchestration send --to bot:Munt Machine --chat new --type handoff --subject Job: octo-dev/widgets --body-file ($body_file) --json"
@@ -4615,22 +4635,102 @@ def second-job-cases []: nothing -> list<any> {
       assert equal (glob --no-dir $"($run.folder)/state/**/*" | length) 2
     }}
     {name: "job --resend: sends only a job's body under handoffs whose request is there", run: {||
-      let added = {"state/handoffs/2.md": (forward-body 12 "Hello.")}
+      let added = {"state/handoffs/20260105-090000-beef.md": (forward-body 12 "Hello.")}
       for case in [
         [file files words];
         ["elsewhere.md" {"elsewhere.md": $HANDOFF, $SAVED_REQUEST: "Mend it.\n"} "The file to send again is not in "]
         ["state/handoffs/../1.md" {"state/1.md": $HANDOFF, $SAVED_REQUEST: "Mend it.\n"} "The file to send again is not in "]
         ["state/handoffs/gone.md" {} ""]
-        ["state/handoffs/2.md" $added "The body does not begin with FACTORY-JOB v1."]
-        ["state/handoffs/1.md" {"state/handoffs/1.md": $HANDOFF} "-request.md is gone."]
+        ["state/handoffs/20260105-090000-beef.md" $added "The body does not begin with FACTORY-JOB v1."]
+        ["state/handoffs/followup-12-20260105-090000-abcd.md" {"state/handoffs/followup-12-20260105-090000-abcd.md": $HANDOFF, $SAVED_REQUEST: "Mend it.\n"} "is not the file of a job's handoff."]
+        ["state/handoffs/20260105-090000-abcd.md" {"state/handoffs/20260105-090000-abcd.md": $HANDOFF} "-request.md is gone."]
       ] {
         let run = run-factory [job "--resend" $"<dir>/($case.file)"] {files: $case.files}
         assert-holds $run {exit_code: 1, stdout: "", changes: []}
         assert ($run.stderr has $case.words) $run.stderr
       }
-      let unlisted = run-factory [job "--resend" "<dir>/state/handoffs/1.md"] {files: $SAVED_JOB, row: null}
+      let unlisted = run-factory [job "--resend" "<dir>/state/handoffs/20260105-090000-abcd.md"] {files: $SAVED_JOB, row: null}
       assert-ended $unlisted 4 {sent: false, refused: "not a listed repo"}
       assert equal $unlisted.changes []
+    }}
+    {name: "returned: runs in Home only, and only on the file of a job's handoff", run: {||
+      let away = run-returned {chat: $JOB_CHAT}
+      assert-ended $away 6 {refused: "not the Home chat"}
+      assert equal $away.changes []
+      for name in ["followup-12-20260105-090000-abcd.md" "1.md" "20260105-090000-abcd-request.md"] {
+        let files = {$"state/handoffs/($name)": $HANDOFF} | upsert $SAVED_REQUEST "Mend it.\n"
+        let run = run-returned {handoff: $name, files: $files}
+        assert-holds $run {exit_code: 1, stdout: "", changes: []}
+        assert ($run.stderr has "is not the file of a job's handoff.") $run.stderr
+      }
+    }}
+    {name: "returned: a typed request's job that an item records started, open or closed since the handoff was saved", run: {||
+      let started = run-returned {steps: [$"($JOB) handoff=($STEM)"], rows: [{number: 12}]}
+      assert-ended $started 0 {started: true, item: 12}
+      assert equal $started.changes []
+      let file_time = {$"state/handoffs/($STEM).md": ((date now) - 1hr)}
+      let closed_at = ((date now) - 30min | into int) // 1_000_000
+      let finished = run-returned {
+        steps: [$"($JOB) handoff=($STEM)"], extra: {status: done}, file_times: $file_time
+        closed: [{number: 12, closedAt: $closed_at, updatedAt: $closed_at}]
+      }
+      assert-ended $finished 0 {started: true, item: 12}
+      let before = ((date now) - 2hr | into int) // 1_000_000
+      let earlier = run-returned {
+        steps: [$"($JOB) handoff=($STEM)"], extra: {status: done}, file_times: $file_time
+        closed: [{number: 12, closedAt: $before, updatedAt: $before}]
+      }
+      assert-ended $earlier 0 {started: false, item: 12, asked: true}
+    }}
+    {name: "returned: a typed job opened before open recorded the handoff counts when it is of the repo and newer than the handoff", run: {||
+      let file_time = {$"state/handoffs/($STEM).md": ((date now) - 1hr)}
+      let newer = run-returned {steps: [$JOB], extra: {created_at: ((date now) - 30min)}, rows: [{number: 12}], file_times: $file_time}
+      assert-ended $newer 0 {started: true, item: 12}
+      for case in [
+        [steps extra];
+        [[$JOB] {created_at: ((date now) - 2hr)}]
+        [[$JOB] {}]
+        [[($JOB | str replace "octo-dev/widgets" "octo-dev/gadgets")] {created_at: ((date now) - 30min)}]
+        [[($JOB | str replace "issue=none" $"issue=($ISSUE_URL)")] {created_at: ((date now) - 30min)}]
+        [[$"($JOB) handoff=20260105-090000-beef"] {created_at: ((date now) - 30min)}]
+      ] {
+        let run = run-returned {steps: $case.steps, extra: $case.extra, rows: [{number: 12}], file_times: $file_time}
+        assert-ended $run 0 {started: false, item: 12, asked: true}
+      }
+    }}
+    {name: "returned: with no item that holds the job, a Job did not start item asks to send it again, once", run: {||
+      let run = run-returned {steps: [$"($JOB) handoff=($STEM)"], rows: []}
+      assert-ended $run 0 {started: false, item: 12, asked: true}
+      assert equal $run.changes [
+        $"orca bot item add --title Job did not start --description-file ($run.folder)/state/handoffs/($STEM).md --status planned --json"
+        "orca bot item set 12 --status needs-you --ask A job did not start. Send it again? --option Send again --option Drop it --recommended 1 --json"
+      ]
+      let asking = build-item [] --extra {number: 30, title: "Job did not start", description: $"($ISSUE_BODY)\n"}
+      let other = build-item [] --extra {number: 31, title: "Job did not start", description: "FACTORY-JOB v1\nRepo: octo-dev/gadgets\n"}
+      let options = {
+        handoff: $"($STEM).md", files: {$"state/handoffs/($STEM).md": $ISSUE_BODY}, steps: []
+        rows: [(item-row $other) (item-row $asking)], answers: {"orca bot item show 30": (item-page $asking), "orca bot item show 31": (item-page $other)}
+      }
+      let again = run-returned $options
+      assert-ended $again 0 {started: false, item: 30, asked: false}
+      assert equal $again.changes []
+      let fresh = run-returned ($options | update rows [(item-row $other)])
+      assert-ended $fresh 0 {started: false, item: 12, asked: true}
+    }}
+    {name: "returned: an issue's job started when a job item, open or closed since the handoff, records the issue", run: {||
+      let options = {handoff: $"($STEM).md", files: {$"state/handoffs/($STEM).md": $ISSUE_BODY}}
+      let issue_job = $JOB | str replace "issue=none" $"issue=($ISSUE_URL)"
+      let open = run-returned ($options | merge {steps: [$issue_job], rows: [{number: 12}]})
+      assert-ended $open 0 {started: true, item: 12}
+      let half_start = run-returned ($options | merge {steps: [], extra: {status: canceled}, rows: [{number: 12}]})
+      assert-ended $half_start 0 {started: false, item: 12, asked: true}
+      let typed = run-returned ($options | merge {steps: [$JOB], rows: [{number: 12}]})
+      assert-ended $typed 0 {started: false, item: 12, asked: true}
+      let file_time = {$"state/handoffs/($STEM).md": ((date now) - 1hr)}
+      let closed_at = ((date now) - 30min | into int) // 1_000_000
+      let closed = {closed: [{number: 12, closedAt: $closed_at, updatedAt: $closed_at}], file_times: $file_time}
+      let finished = run-returned ($options | merge {steps: [$issue_job], extra: {status: done}} | merge $closed)
+      assert-ended $finished 0 {started: true, item: 12}
     }}
     {name: "forward: the first line, and the words unchanged, to the chat that owns the item", run: {||
       let run = run-factory $FORWARD {files: $ADDED, chat: "chat-home"}
@@ -5759,7 +5859,6 @@ def changed-output-cases []: nothing -> list<any> {
 }
 
 const ISSUE_JOB = "job repo=octo-dev/widgets issue=https://github.com/octo-dev/widgets/issues/5 login=octo-dev previous=none kind=change"
-const ISSUE_BODY = "FACTORY-JOB v1\nRepo: octo-dev/widgets\nSource: https://github.com/octo-dev/widgets/issues/5\nDo not hand this off again. Reply only if this job will not run.\n"
 const ISSUE_MAIL = {"handoff.md": $ISSUE_BODY, "done.md": "It reads an empty list.\n"}
 const VIEW_ISSUE = "gh issue view 5 -R octo-dev/widgets --json"
 const LIST_LINKING = "orca bot item list --bot Munt Machine --link https://github.com/octo-dev/widgets/issues/5 --json"
@@ -5838,7 +5937,7 @@ def issue-cases []: nothing -> list<any> {
       }
     }}
     {name: "job --issue: goes without the other sources", run: {||
-      for arguments in [[...$job "--request-file" "<dir>/task.md"] [job "--issue" $ISSUE_URL] [job "--resend" "<dir>/state/handoffs/1.md" "--issue" $ISSUE_URL]] {
+      for arguments in [[...$job "--request-file" "<dir>/task.md"] [job "--issue" $ISSUE_URL] [job "--resend" "<dir>/state/handoffs/20260105-090000-abcd.md" "--issue" $ISSUE_URL]] {
         let run = run-factory $arguments {files: $SAVED_JOB}
         assert equal [$run.exit_code $run.calls] [2 []]
       }
@@ -5852,7 +5951,7 @@ def issue-cases []: nothing -> list<any> {
       assert equal (handoff-record (open --raw $run.printed.body_file)).previous 3
     }}
     {name: "job --resend: an issue's body names no request file", run: {||
-      let run = run-factory [job "--resend" "<dir>/state/handoffs/1.md"] {files: {"state/handoffs/1.md": $ISSUE_BODY}}
+      let run = run-factory [job "--resend" "<dir>/state/handoffs/20260105-090000-abcd.md"] {files: {"state/handoffs/20260105-090000-abcd.md": $ISSUE_BODY}}
       assert-ended $run 0 {sent: true}
       assert equal ($run.changes | length) 1
     }}
@@ -6141,7 +6240,7 @@ def dry-run-cases []: nothing -> list<any> {
     ["start, a retry" $RETRY_IMPLEMENT {steps: $IMPLEMENTING, states: {ctx_1: stopped}, answers: (retry-answers task_1)} ["orchestration worker-start"]]
     ["followup" (followup fix implement) {steps: $FAULTED} ["orchestration send" "bot item comment"]]
     ["forward" $FORWARD {files: $ADDED} ["orchestration send"]]
-    ["job, sent again" [job "--resend" "<dir>/state/handoffs/1.md"] {files: $SAVED_JOB} ["orchestration send"]]
+    ["job, sent again" [job "--resend" "<dir>/state/handoffs/20260105-090000-abcd.md"] {files: $SAVED_JOB} ["orchestration send"]]
     ["note" $NOTE_WORDS {files: $ADDED} ["bot item comment"]]
     ["close, answered" [close "--item" "12" "--answered"] {steps: [...$BLOCKED_JOB ...(asked null "I will do it")], from_copy: true} ["orchestration worker-release" "worktree rm" "bot item done" "bot item comment"]]
     ["wait" $WAIT ($PENDING | insert answers {"orca automations list": (mixed-automations)}) ["bot item set" "automations remove" "automations remove" "automations create" "bot item comment"]]
@@ -8193,6 +8292,55 @@ def health-cases []: nothing -> list<any> {
       assert equal $refused.exit_code 6 $refused.stderr
       assert equal (health-file-in $refused orphaned-12.json | get asked) false
       assert not ($refused.changes | any {|call| $call starts-with "orca bot item cancel" })
+    }}
+    {name: "health --cancel: a parked job whose chat is gone is cancelled as abandoned; an open chat, a closed item or no job is refused", run: {||
+      let parked = $GONE_JOB | update steps { append {sweep: parked} }
+      let cancelled = run-health ["--cancel" "12"] $parked
+      assert-ended $cancelled 0 {cancelled: true, item: 12}
+      let ground = "My owner asked Home to cancel item 12, whose chat is gone."
+      assert equal ($cancelled.changes | where {|call| not ($call starts-with "orca bot item comment 12 --text-file") }) [
+        "orca bot item reassign 12 --to bot:Munt Machine --chat chat-home --json"
+        "orca orchestration worker-stop --dispatch ctx_1 --json"
+        $"orca bot item cancel 12 --reason ($ground) --json"
+        "orca bot item comment 12 --text FACTORY closed how=abandoned --json"
+      ]
+      for case in [
+        [options refused];
+        [{} "chat open"] [($parked | update steps { append "closed how=abandoned" } | update extra { insert status canceled }) closed]
+        [{steps: [], extra: {chat_id: "chat-gone"}} "no job"]
+      ] {
+        let run = run-health ["--cancel" "12"] $case.options
+        assert-ended $run 6 {cancelled: false, refused: $case.refused}
+        assert equal $run.changes []
+      }
+      let not_home = run-health ["--cancel" "12"] ($parked | insert chat $JOB_CHAT)
+      assert-ended $not_home 6 {refused: "not the Home chat"}
+      assert equal (run-health ["--cancel" "12" "--answered"]).exit_code 2
+    }}
+    {name: "health --cancel: a cancel left half done is finished, whether Home took the item over or the item closed with no FACTORY closed", run: {||
+      let taken = run-health ["--cancel" "12"] ($GONE_JOB | update extra { update chat_id $HOME_CHAT })
+      assert-ended $taken 0 {cancelled: true, item: 12}
+      assert not ($taken.changes | any {|call| $call starts-with "orca bot item reassign" })
+      assert ("orca bot item comment 12 --text FACTORY closed how=abandoned --json" in $taken.changes) ($taken.changes | str join (char nl))
+      let closed = run-health ["--cancel" "12"] ($GONE_JOB | update extra { insert status canceled })
+      assert-ended $closed 0 {cancelled: true, item: 12}
+      assert not ($closed.changes | any {|call| $call starts-with "orca bot item cancel" })
+      assert ("orca bot item comment 12 --text FACTORY closed how=abandoned --json" in $closed.changes) ($closed.changes | str join (char nl))
+    }}
+    {name: "health --cancel: settles the job's orphaned file and its ask on Factory health, ending the ask when it is open", run: {||
+      let open = run-health ["--cancel" "12"] ($GONE_JOB | merge {health: [$ORPHANED_ASK], files: $ORPHANED_FILE})
+      assert-ended $open 0 {cancelled: true, item: 12}
+      assert equal ($open.changes | last 2) [
+        "orca bot item set 3 --status in-progress --json" "orca bot item comment 3 --text FACTORY settled key=orphaned-12 --json"
+      ]
+      assert equal (health-file-in $open orphaned-12.json) null
+      let looked = run-health ["--cancel" "12"] ($GONE_JOB | merge {health: [$ORPHANED_ASK {answer: "I will look"}]})
+      assert equal ($looked.changes | last) "orca bot item comment 3 --text FACTORY settled key=orphaned-12 --json"
+      assert not ($looked.changes | any {|call| $call starts-with "orca bot item set 3" })
+      let other = run-health ["--cancel" "12"] ($GONE_JOB | merge {health: [$DOCTOR_ASK]})
+      assert not ($other.changes | any {|call| $call =~ "^orca bot item (set|comment) 3 " })
+      let settled = run-health ["--cancel" "12"] ($GONE_JOB | merge {health: [$ORPHANED_ASK {answer: Cancel} "settled key=orphaned-12"]})
+      assert not ($settled.changes | any {|call| $call =~ "^orca bot item (set|comment) 3 " })
     }}
     {name: "health --answered: Acknowledged and other words; an item that moved on is left alone", run: {||
       let acknowledged = run-health ["--answered"] {health: [$DOCTOR_ASK {answer: Acknowledged}], files: $DOCTOR_FILE}

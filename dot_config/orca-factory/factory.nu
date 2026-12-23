@@ -67,6 +67,9 @@ const FINDING_LENGTH = 200
 # `/`, `:`, `.`, `_`, `-` and spaces.
 const REPORT_PATH = '^[\p{L}\p{N}/:._ -]+$'
 
+# The name `job` gives the file of a job's handoff, without `.md`.
+const HANDOFF_NAME = '^\d{8}-\d{6}-[0-9a-f]{4}$'
+
 def slashed []: string -> string { str replace --all '\' '/' }
 
 def one-line []: string -> string { str trim | str replace --all --regex '\s*\n\s*' ' ' }
@@ -265,7 +268,7 @@ def read-pr-state [context: record, url: string]: nothing -> string {
 }
 
 def main [] {
-  print --stderr "Usage: factory.nu <repos|policy|draft|job|forward|admit|open|state|record|next|start|followup|note|wait|ask|land|close|stalled|sweep|health> [flags]"
+  print --stderr "Usage: factory.nu <repos|policy|draft|job|forward|returned|admit|open|state|record|next|start|followup|note|wait|ask|land|close|stalled|sweep|health> [flags]"
   exit 2
 }
 
@@ -388,6 +391,7 @@ def "main job" [
     if $resend != null {
       let body_file = $resend | path expand | slashed
       require-saved $context $body_file "The file to send again"
+      require-job-handoff $body_file
       let job = read-handoff $context job $body_file
       if $job.request_file != null and not ($job.request_file | path exists) { error make {msg: $"The request ($job.request_file) is gone."} }
       require-listed-repo $context $job.repo
@@ -436,6 +440,87 @@ def "main forward" [
     let body_file = $"($context.state)/handoffs/followup-($item)-(file-stamp).md"
     save-text $context $body_file (forward-body $item $words)
     send-handoff $context $bot ["--item" $"($item)"] "Follow-up" $body_file
+  }
+}
+
+# Refuses a file whose name is not one `job` gives a job's handoff.
+def require-job-handoff [file: string] {
+  let parts = $file | path parse
+  if $parts.stem !~ $HANDOFF_NAME or $parts.extension != "md" {
+    error make {msg: $"($file) is not the file of a job's handoff."}
+  }
+}
+
+# The item that holds the job of a handoff `job` saved, or null. `facts` is {bot, job,
+# body_file}: the bot, the handoff as `read-handoff` reads it, and its file. Only a job item
+# open, or closed since the handoff was saved, counts. An issue's job records the issue. A
+# typed request's records the handoff's name, which `open` writes; a job opened before `open`
+# wrote it counts when it records none, no issue, the same repo, and was made after the
+# handoff was saved.
+def started-item [context: record, facts: record]: nothing -> any {
+  let since = ls $facts.body_file | get 0.modified
+  let job = $facts.job
+  let name = $facts.body_file | path parse | get stem
+  let is_own = if $job.request_file == null {
+    {|state| $state.source == $job.source }
+  } else {
+    {|state|
+      let is_unnamed = (
+        $state.handoff == "none" and $state.source == $OWNER_REQUEST
+        and ($state.repo | default "" | lowercase) == $job.repo
+        and $state.created_at != null and $state.created_at >= $since
+      )
+      $state.handoff == $name or $is_unnamed
+    }
+  }
+  list-job-items $context.orca $facts.bot --closed-since $since | where {|state| do $is_own $state } | get -o 0.item
+}
+
+# The open `Job did not start` item that asks about a handoff, or null: the one whose
+# description is the handoff's body.
+def asked-item [context: record, facts: record]: nothing -> any {
+  let body = open --raw $facts.body_file | into string | str trim
+  let rows = list-open-rows $context.orca $facts.bot | where {|row| $row.title == $FAILED_START_TITLE }
+  for row in $rows {
+    let item = read-item $context.orca $row.number
+    if ($item.description | default "" | str trim) == $body { return $row.number }
+  }
+  null
+}
+
+# Takes a handoff of `job` that came back to Home unanswered. When an item holds its job, the
+# job started, and its chat was lost later: that is the sweep's to find, so nothing is done.
+# Otherwise a `Job did not start` item asks the owner whether to send it again, unless one
+# asks about this handoff already. Runs in the Home chat only.
+def "main returned" [
+  --handoff: path
+  --orca: path = "orca", --gh: path = "gh", --state: path, --policy: path, --dry-run
+] {
+  require-flags {handoff: $handoff}
+  run-command {||
+    let context = open-context {orca: $orca, gh: $gh, state: $state, policy: $policy, dry_run: $dry_run}
+    let bot = (load-policy $context.policy).factory.bot
+    if not (is-home $context $bot) {
+      stop 6 {refused: "not the Home chat"} "returned runs in the Home chat only."
+    }
+    let body_file = $handoff | into string | slashed | path expand | slashed
+    require-saved $context $body_file "The handoff"
+    require-job-handoff $body_file
+    let job = read-handoff $context returned $body_file
+    let facts = {bot: $bot, job: $job, body_file: $body_file}
+    let started = started-item $context $facts
+    if $started != null { return (show $context {started: true, item: $started}) }
+    let asked = asked-item $context $facts
+    if $asked != null { return (show $context {started: false, item: $asked, asked: false}) }
+    let added = change-item $context [add "--title" $FAILED_START_TITLE "--description-file" $body_file "--status" planned]
+    let item = if $dry_run { 0 } else {
+      $added | require-fields "item add" [item] | get item | require-fields "an item" [number] | get number
+    }
+    change-item $context [
+      set $"($item)" "--status" needs-you "--ask" "A job did not start. Send it again?"
+      "--option" "Send again" "--option" "Drop it" "--recommended" "1"
+    ] | ignore
+    show $context {started: false, item: $item, asked: true}
   }
 }
 
@@ -516,6 +601,13 @@ def "main admit" [
   }
 }
 
+# The name of a typed request's handoff, which `returned` finds its job by, as the field of
+# the job's record: the name of the file `job` saved it in. An issue's job has none.
+def handoff-field [job: record]: nothing -> record {
+  if $job.request_file == null { return {} }
+  {handoff: ($job.request_file | path basename | str replace --regex '-request\.md$' '')}
+}
+
 # Makes the job's item from its handoff. An issue is refused as `admit` refuses it.
 def "main open" [
   --handoff: path
@@ -550,7 +642,7 @@ def "main open" [
     try {
       record-fact $context $item job ({
         repo: $job.repo, issue: ($place.url? | default none), login: $login, previous: $job.previous, kind: $job_kind
-      } | merge (if $row != null { {row: $row} } else { {} }))
+      } | merge (if $row != null { {row: $row} } else { {} }) | merge (handoff-field $job))
     } catch {|problem|
       let cancel = change-orca $context [
         bot item cancel $"($item)" "--reason" "The job could not be recorded." "--json"
@@ -2073,15 +2165,54 @@ def is-health-listed [context: record, usage: any, item: int]: nothing -> bool {
 }
 
 # Takes a job item over and closes it as abandoned, as `close --abandoned` does, on the
-# owner's `Cancel`. Returns the notes.
-def cancel-job [context: record, bot: string, item: int]: nothing -> list<string> {
+# owner's word. `facts` is {bot, item, ground}: the ground the item is cancelled on. Returns
+# the notes.
+def cancel-job [context: record, facts: record]: nothing -> list<string> {
+  let item = $facts.item
   let job = parse-state (read-item $context.orca $item)
   if $job.chat_id != $context.chat {
-    change-item $context [reassign $"($item)" "--to" $"bot:($bot)" "--chat" $context.chat] | ignore
+    change-item $context [reassign $"($item)" "--to" $"bot:($facts.bot)" "--chat" $context.chat] | ignore
   }
-  let notes = abandon-job $context $job (cancel-ground $item)
+  let notes = abandon-job $context $job $facts.ground
   record-fact $context $item closed {how: abandoned}
   $notes
+}
+
+# `health --cancel`: cancels an open job whose chat is gone, on the owner's word to Home, as
+# the `Cancel` answer to an `orphaned` ask does, and settles what the factory's health holds
+# about it. A job whose own chat is open is that chat's to cancel, so it is refused; one that
+# Home took over, or whose item closed with no `FACTORY closed`, is a cancel left half done, and
+# is finished.
+def cancel-orphan [context: record, facts: record]: nothing -> record {
+  let job = parse-state (read-item $context.orca $facts.item)
+  let refuse = {|reason, sentence| stop 6 {cancelled: false, refused: $reason} $"Item ($facts.item) was not cancelled: ($sentence)." }
+  if not $job.has_job { do $refuse "no job" "it holds no factory job" }
+  if $job.closed and $job.closed_how != null { do $refuse "closed" "it is closed" }
+  if $job.chat_id != $context.chat and $job.chat_id in (list-chats $context.orca $facts.bot) {
+    do $refuse "chat open" "its chat is open, so pass the words on with forward"
+  }
+  let ground = $"My owner asked Home to cancel item ($facts.item), whose chat is gone."
+  let notes = cancel-job $context ($facts | insert ground $ground)
+  settle-health-of $context $facts
+  {cancelled: true, item: $facts.item, notes: $notes}
+}
+
+# Ends what the factory's health holds about a job cancelled on the owner's word: the files of
+# its `orphaned` and `unanswered` asks, and the newest ask on Home's `Factory health` item when
+# it is about the job and not settled: an open one is ended, and either is settled with
+# `FACTORY settled`, as an answered one is. `facts` is {bot, item}.
+def settle-health-of [context: record, facts: record] {
+  let keys = [orphaned unanswered] | each {|code| $"($code)-($facts.item)" }
+  for key in $keys { remove-file $context $"($context.state)/health/($key).json" }
+  let row = list-open-rows $context.orca $facts.bot | where {|row| $row.title == $HEALTH_TITLE and $row.chat_id == $context.chat } | get -o 0
+  if $row == null { return }
+  let state = parse-state (read-item $context.orca $row.number)
+  let ask = health-ask $state null
+  if $ask == null or $ask.key not-in $keys or $ask.settled { return }
+  if $ask.answer == null and $state.question != null {
+    change-item $context [set $"($row.number)" "--status" in-progress] | ignore
+  }
+  record-fact $context $row.number settled {key: $ask.key}
 }
 
 # Does what the owner's answer to a health ask asks for, short of raising the next ask, and
@@ -2115,7 +2246,7 @@ def carry-out [context: record, facts: record, ask: record]: nothing -> record {
     }
     _ => {
       save-health $context $file ($held | upsert asked false)
-      let notes = cancel-job $context $facts.bot $ask.about
+      let notes = cancel-job $context {bot: $facts.bot, item: $ask.about, ground: (cancel-ground $ask.about)}
       remove-file $context $file
       {done: cancelled, notes: $notes}
     }
@@ -2139,20 +2270,24 @@ def health-answered [context: record, facts: record]: nothing -> record {
 
 # Home's health: `--setup` makes the standing items; plain `health` raises the factory's
 # own asks on the `Factory health` item, one at a time; `--answered` carries out the
-# owner's answer to one.
+# owner's answer to one; `--cancel` cancels a job whose chat is gone.
 def "main health" [
   --setup
   --answered
+  --cancel: int
   --usage: path
   --orca: path = "orca", --gh: path = "gh", --state: path, --policy: path, --dry-run
 ] {
-  if $setup and $answered { misuse "Give at most one of --setup and --answered." }
+  if ([$setup $answered ($cancel != null)] | where {|given| $given } | length) > 1 {
+    misuse "Give at most one of --setup, --answered and --cancel."
+  }
   run-command {||
     let context = open-context {orca: $orca, gh: $gh, state: $state, policy: $policy, dry_run: $dry_run}
     let bot = (load-policy $context.policy).factory.bot
     if not (is-home $context $bot) {
       stop 6 {refused: "not the Home chat"} "health runs in the Home chat only."
     }
+    if $cancel != null { return (show $context (cancel-orphan $context {bot: $bot, item: $cancel})) }
     let rows = list-open-rows $context.orca $bot
     if $setup {
       show $context {made: (make-standing $context $rows | each {|entry| $entry.title })}

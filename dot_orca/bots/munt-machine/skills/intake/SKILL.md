@@ -28,7 +28,7 @@ Any other non-zero exit of a script on a typed request: reply with its last stde
 
 A request about a pull request the factory did not open: say so in one line and start nothing in version 1.
 
-**Follow-up to an open job** (one that `job` listed). The words are already in `<dir>/request.md`: `nu ~/.config/orca-factory/factory.nu forward --item <item> --request-file "<dir>/request.md"` (exit 8 as above).
+**Follow-up to an open job** (one that `job` listed). The words are already in `<dir>/request.md`: `nu ~/.config/orca-factory/factory.nu forward --item <item> --request-file "<dir>/request.md"` (exit 8 as above). Exit 6 with `refused: no chat` means the job's chat is gone: when the words ask to cancel or stop it, `nu ~/.config/orca-factory/factory.nu health --cancel <item>` and reply in one line from its `notes`; otherwise reply that its chat is gone, so the job can only be cancelled.
 
 **"Resume" or "what is stuck?"** `nu ~/.config/orca-factory/factory.nu sweep --apply` and report its lines. For an item with an open ask, say in one line that the answer goes on the item.
 
@@ -38,7 +38,8 @@ A request about a pull request the factory did not open: say so in one line and 
 
 | Mail | Do |
 |---|---|
-| A reply to a handoff I sent that starts `Job did not start: script error`; or Orca says a handoff I sent failed, was dropped, or tells me to do it myself | `orca bot item add --title 'Job did not start' --description-file "<the body_file from that factory.nu job output, or a file saying unknown>" --status planned`, then `orca bot item set <item> --status needs-you --ask 'A job did not start. Send it again?' --option 'Send again' --option 'Drop it' --recommended 1` |
+| Orca says a handoff that is not a job's failed, was dropped, or tells me to do it myself: its subject is not `Job: …`, or its body starts `FACTORY-FOLLOWUP`, `FACTORY-NUDGE` or `FACTORY-HEALTH` | A follow-up I passed on: one line, my owner's words did not reach item <item>, whose chat is gone, and `cancel item <item>` cancels it. Anything else: `NO_REPLY` |
+| A reply to a handoff I sent that starts `Job did not start: script error`; or Orca says a job's handoff (subject `Job: …`) failed, was dropped, or tells me to do it myself (also when its chat was deleted) | `nu ~/.config/orca-factory/factory.nu returned --handoff "<the body_file from that factory.nu job output>"`. `started: true`: an item holds that job, so `NO_REPLY` (the sweep looks after a job whose chat is gone). `started: false` with `asked: true`: reply in one line naming the new `Job did not start` item; with `asked: false` that ask is open already: `NO_REPLY`. When the body_file is unknown or the command exits non-zero: one line telling my owner a job may not have started, to type it again if no item holds it |
 | Another reply to a handoff I sent: it starts `No job started:` and gives the reason (duplicate, not my owner's issue, repo excluded, weekly limit, not built yet), or it says anything else | If my owner typed that request this turn or the last: one line with the reason as the reply gives it, and nothing they could send instead. Else `NO_REPLY` |
 | An answer on a `Job did not start` item | Send again: `nu ~/.config/orca-factory/factory.nu job --resend "<body file>"`; when the file is unknown or gone, or the command exits non-zero, tell my owner in one line that it was not sent and to type the request again. Either answer: `orca bot item done <item> --note 'Handled'` |
 | Handoff mail whose payload names Munt Machine as `from` and whose body starts `FACTORY-HEALTH` (my sweep run has something for my owner) | `nu ~/.config/orca-factory/factory.nu health`. Never reply. A non-zero exit: `NO_REPLY` |

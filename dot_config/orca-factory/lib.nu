@@ -11,7 +11,7 @@ const UPKEEP_KINDS = [ci-red pins security]
 const IMPLEMENT_ROWS = [trivial routine standard complex]
 const REVIEW_ROWS = [light deep risk]
 const LENS_KEYS = [approach docs verify security deps workflow ui]
-const OWNER_REQUEST = "owner request"
+export const OWNER_REQUEST = "owner request"
 
 # Stands in a changed-path list for the paths GitHub left out.
 const INCOMPLETE_LIST = "(file list incomplete)"
@@ -1000,6 +1000,7 @@ export def parse-state [item: record]: nothing -> record {
     login: $job.login?
     source: (if ($job.issue? | default "none") == "none" { $OWNER_REQUEST } else { $job.issue })
     previous: ($job.previous? | default "none")
+    handoff: ($job.handoff? | default "none")
     job_row: $job.row?
     has_job: ($job != null)
     kind: $kind
@@ -1849,7 +1850,7 @@ const UPKEEP_VALUES = {
 
 def short-sha [sha: string]: nothing -> string { $sha | str substring 0..11 }
 
-# The runs on a default head whose jobs `detect-ci-red` reads: for each workflow the newest
+# The runs on a default head whose jobs `failed-runs` reads: for each workflow the newest
 # completed run on the head, when it failed. `runs` are the rows of `gh run list`, each
 # {databaseId, conclusion, status, workflowName, updatedAt, url, headSha}.
 export def red-runs [head: record, runs: list<any>]: nothing -> list<any> {
@@ -1861,11 +1862,22 @@ export def red-runs [head: record, runs: list<any>]: nothing -> list<any> {
   | where {|run| $run.conclusion == "failure" }
 }
 
+# The runs that make a default head red, each with `failed_jobs`, the names of its jobs that
+# failed: of `red-runs`, those with a job that failed. A run whose jobs were only cancelled or
+# skipped is not red. `facts` is {runs, jobs}: the rows of `gh run list` for the head, and by
+# run id the jobs of each run `red-runs` names, each {name, conclusion}. The `ci-red`
+# detector and the digest both read red from this.
+export def failed-runs [head: record, facts: record]: nothing -> list<any> {
+  red-runs $head $facts.runs | each {|run|
+    let listed = $facts.jobs | get -o ($run.databaseId | into string) | default []
+    $run | insert failed_jobs ($listed | where {|job| $job.conclusion == "failure" } | each {|job| $job.name })
+  } | where {|run| $run.failed_jobs | is-not-empty }
+}
+
 # What the `ci-red` detector finds on a repo's default head, from its `read-heads` record.
-# `facts` is {repo, runs, jobs, now}: the rows of `gh run list` for the head, and by run id
-# the jobs of each run `red-runs` names, each {name, conclusion}. A head no check ran on is
-# a note, never an issue. A run is red when one of its jobs failed (a run whose jobs were
-# only cancelled is not) and it finished over 30 minutes ago.
+# `facts` is {repo, runs, jobs, now}, as `failed-runs` reads them. A head no check ran on is
+# a note, never an issue. A run is red as `failed-runs` says, once it finished over 30
+# minutes ago.
 #
 # A finding is {repo, kind, key, line, values}: `values` holds what its issue is written
 # from, null for a note.
@@ -1875,14 +1887,9 @@ export def detect-ci-red [head: record, facts: record]: nothing -> list<any> {
   if not $head.head_checked {
     return [{repo: $facts.repo, kind: ci-red, key: $"unchecked:($short)", line: $"($facts.repo): the head ($short) ran no check", values: null}]
   }
-  let failed_jobs = {|run|
-    $facts.jobs | get -o ($run.databaseId | into string) | default [] | where {|job| $job.conclusion == "failure" } | get name
-  }
-  let red = red-runs $head $facts.runs | where {|run|
-    ($facts.now - $run.finished) > $RED_AFTER and (do $failed_jobs $run | is-not-empty)
-  }
+  let red = failed-runs $head $facts | where {|run| ($facts.now - $run.finished) > $RED_AFTER }
   if ($red | is-empty) { return [] }
-  let names = $red | each {|run| do $failed_jobs $run } | flatten | uniq
+  let names = $red | each {|run| $run.failed_jobs } | flatten | uniq
   [{
     repo: $facts.repo, kind: ci-red, key: $short
     line: $"($facts.repo): ($head.default_branch) red at ($short), failed jobs: ($names | str join ', ')"
@@ -2448,8 +2455,12 @@ export def unclaimed-worktrees [worktrees: list<any>, jobs: list<any>]: nothing 
 # How long a health file waits, not raised, before the digest names it.
 const HEALTH_UNRAISED = 24hr
 
-# The check states that make a default head red.
+# The check states that say a default head may be red.
 const RED_STATES = [FAILURE ERROR]
+
+# Whether a head's checks say it may be red, which its failing checks and `failed-runs` then
+# decide: GitHub's rollup reads a cancelled run as failed.
+export def may-be-red [head: record]: nothing -> bool { $head.head_checked and $head.check_state? in $RED_STATES }
 
 # A time written as text, or null when there is none or it does not parse.
 def text-time [value: any]: nothing -> any {
@@ -2868,7 +2879,9 @@ def fit-line [flag: string, name_of: closure]: nothing -> string {
 # an ask raised, a health file not raised for a day, a new finding, CI turned red or green, the
 # weekly hold began or ended, the first digest of an ISO week, which also adds the weekly lines),
 # and `keep` is {weekly_hold, red}
-# for `digest.json`. A head that could not be read keeps its last red or green.
+# for `digest.json`. A head is red when its entry's `red` is true: a check outside GitHub
+# Actions failed, or `failed-runs` names a run. One that could not be read keeps its last red
+# or green.
 export def digest-lines [facts: record, last: record]: nothing -> record {
   let now = $facts.now
   let since = text-time $last.digest_at?
@@ -2882,7 +2895,7 @@ export def digest-lines [facts: record, last: record]: nothing -> record {
   let unraised = $health | where {|at| ($now - $at) > $HEALTH_UNRAISED }
   let findings = $facts.findings | where {|finding| do $is_new (text-time $finding.at?) }
   let unread = $facts.heads | where {|entry| $entry.head == null } | get repo
-  let red_heads = $facts.heads | where {|entry| $entry.head != null and $entry.head.check_state? in $RED_STATES }
+  let red_heads = $facts.heads | where {|entry| $entry.head != null and $entry.red? == true }
   let last_red = $last.red? | default [] | sort
   let red = ($red_heads | get repo) ++ ($last_red | where {|repo| $repo in $unread }) | sort
   let is_week_first = is-week-first $since $now
@@ -4457,7 +4470,9 @@ export def read-heads [gh: string, repo: string]: nothing -> record {
   let query = (
     'query { repository(owner: "' + $place.owner + '", name: "' + $place.name + '") { isPrivate '
     + 'hasVulnerabilityAlertsEnabled defaultBranchRef { name target { ... on Commit { oid committedDate '
-    + 'statusCheckRollup { state } } } } vulnerabilityAlerts(states: OPEN, first: 1) { totalCount } } }'
+    + 'statusCheckRollup { state contexts(first: 100) { nodes { __typename ... on StatusContext { context state } '
+    + '... on CheckRun { name conclusion checkSuite { app { slug } } } } } } } } } '
+    + 'vulnerabilityAlerts(states: OPEN, first: 1) { totalCount } } }'
   )
   let answer = gh-output $gh [api graphql "-f" $"query=($query)"] | from json
   let head = head-record $answer []
@@ -4468,7 +4483,17 @@ export def read-heads [gh: string, repo: string]: nothing -> record {
   head-record $answer $runs
 }
 
-# One record from the repository query and the list of the default branch's runs.
+# Whether a check in a head's rollup failed outside GitHub Actions, whose runs `failed-runs`
+# reads: a commit status that failed or erred, or another app's check run that failed.
+def is-outside-failure [node: record]: nothing -> bool {
+  if $node.__typename? == "StatusContext" { return ($node.state? in [FAILURE ERROR]) }
+  let is_actions = $node.checkSuite?.app?.slug? == "github-actions"
+  $node.__typename? == "CheckRun" and not $is_actions and $node.conclusion? in [FAILURE TIMED_OUT STARTUP_FAILURE]
+}
+
+# One record from the repository query and the list of the default branch's runs. A head's
+# `failing_checks` are the names of the checks in its rollup that `is-outside-failure` reads
+# as failed.
 export def head-record [answer: any, runs: list<any>]: nothing -> record {
   let repository = $answer.data?.repository? | require-fields "the repository" [
     isPrivate hasVulnerabilityAlertsEnabled defaultBranchRef vulnerabilityAlerts
@@ -4476,12 +4501,14 @@ export def head-record [answer: any, runs: list<any>]: nothing -> record {
   let branch = $repository.defaultBranchRef | require-fields "the default branch" [name target]
   let commit = $branch.target | require-fields "the default head" [oid committedDate statusCheckRollup]
   let is_checked = $commit.statusCheckRollup != null
+  let contexts = $commit.statusCheckRollup?.contexts?.nodes? | default []
   {
     default_branch: $branch.name
     sha: $commit.oid
     committed_at: ($commit.committedDate | into datetime)
     head_checked: $is_checked
     check_state: $commit.statusCheckRollup.state?
+    failing_checks: ($contexts | where {|node| is-outside-failure $node } | each {|node| $node.context? | default $node.name? })
     has_ci: ($is_checked or ($runs | is-not-empty))
     alerts_enabled: $repository.hasVulnerabilityAlertsEnabled
     open_alerts: $repository.vulnerabilityAlerts.totalCount
