@@ -576,7 +576,9 @@ def main [] {
   let folder = mktemp --tmpdir --directory | path expand
   let policy_file = $folder | path join policy.toml
   shipped-policy-text | save $policy_file
-  $env.SHIPPED_POLICY = load-policy $policy_file
+
+  # The cases count free slots, so the limit on jobs is theirs and not the shipped one.
+  $env.SHIPPED_POLICY = load-policy $policy_file | update factory.max_jobs 2
   $env.CASE_FOLDERS = $folder
 
   let cases = [(stand-in-cases) (helper-cases) (check-cases) (claim-cases)] | flatten

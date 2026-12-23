@@ -263,8 +263,8 @@ worktrees, and asks you before anything merges.
   `apploi -c`, and only for a repo Orca lists. A repo with no row takes no job and no
   upkeep; a repo given a row in both a fragment and `repos.local.toml` is a TOML error
   that stops every script until one row goes. `doctor.nu --repo <owner>/<name>` prints
-  what a repo lacks before it joins. `personal`'s fragment holds the dotfiles row only:
-  it takes no job at all, and upkeep only reports on it. Its pins detector finds no pin
+  what a repo lacks before it joins. In `personal`'s fragment the dotfiles row
+  takes no job at all, and upkeep only reports on it. The pins detector finds no pin
   there, since the mise pins render from `dot_config/mise/config.toml.tmpl`; the
   security detector is silent in any repo whose Dependabot alerts are off, which the
   doctor warns of.

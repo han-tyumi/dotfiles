@@ -9,3 +9,10 @@
 [repos."han-tyumi/dotfiles"]
 landing = "excluded"
 maintenance = "report"
+
+# The title is held to 64 characters: the squash merge appends the pull request's number,
+# and the repo's commit rules allow a subject of 72.
+[repos."han-tyumi/preen"]
+landing = "ask"
+title_pattern = '^(?=.{1,64}$)(build|chore|ci|docs|feat|fix|perf|refactor|revert|style|test)(\([a-z0-9./-]+\))?!?: [^A-Z ].*$'
+maintenance = "report"
