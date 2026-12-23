@@ -424,6 +424,14 @@ in
     ripgrep.enable = true;
     starship.enable = true;
     tealdeer.enable = true;
+    tmux = {
+      enable = true;
+      historyLimit = 10000;
+
+      # Without it a swipe in a phone's SSH app cannot reach the scrollback.
+      mouse = true;
+      terminal = "tmux-256color";
+    };
     zoxide.enable = true;
     zsh = {
       enable = true;
