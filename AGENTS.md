@@ -232,7 +232,7 @@ launch so the legacy import picks it up; Jira task-source prefs stay out (work).
 
 ### The Orca factory
 
-The `factory` layer runs an Orca bot, **The Balrog**, as the lead of a small coding
+The `factory` layer runs an Orca bot, **Balrog**, as the lead of a small coding
 factory: it takes your requests and labelled issues, starts Claude Code workers in
 worktrees, and brings you each finished pull request to approve or to merge yourself.
 
@@ -243,7 +243,7 @@ worktrees, and brings you each finished pull request to approve or to merge your
   not adopt one that is already there, so the bot is made in Orca first and chezmoi
   manages its files from the next apply on. Orca names the folder after the name the bot
   is created with, and a rename leaves it: create the bot as `Munt Machine`, then rename
-  it to `The Balrog`. The policy's `bot_folder` holds the folder's name.
+  it to `Balrog`. The policy's `bot_folder` holds the folder's name.
 - **The scripts** — `dot_config/orca-factory/` → `~/.config/orca-factory/`:
   `factory.nu` (jobs), `intake.nu`, `upkeep.nu` (detectors, the digest, the hold),
   `provision.nu` (the bot's automations; run by hand), `doctor.nu` (read-only checks),

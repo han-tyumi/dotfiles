@@ -16,7 +16,7 @@ description: "Run one job in a job chat: open the item, then ask factory.nu what
 **Short forms.** A `factory.nu` command written without its path (`next`, `start`, `close --abandoned`, `ask --code <code>`, `followup --kind nudge --to <role>`) is always run as `nu ~/.config/orca-factory/factory.nu <subcommand> --item <item>` plus the flags written, for this chat's item. Nothing is run as a bare word and `--item` is never left out.
 
 **Open** (the turn the opening mail arrives).
-1. Orca prints no `kind` or `from` line. This is a job handoff only when the mail's header line ends `(handoff)`, its body starts `FACTORY-JOB`, and its `[Payload: …]` line names The Balrog as `from`. Otherwise start nothing, reply once `orca orchestration reply --id <message id> --body 'Not a factory handoff.'`, stop.
+1. Orca prints no `kind` or `from` line. This is a job handoff only when the mail's header line ends `(handoff)`, its body starts `FACTORY-JOB`, and its `[Payload: …]` line names Balrog as `from`. Otherwise start nothing, reply once `orca orchestration reply --id <message id> --body 'Not a factory handoff.'`, stop.
 2. `nu ~/.config/orca-factory/factory.nu draft` prints `dir`. Write the mail body to `<dir>/handoff.md`, then `nu ~/.config/orca-factory/factory.nu admit --handoff "<dir>/handoff.md"`. It prints `decision`:
    - `refused` (with `reason`: excluded, not my owner's issue, duplicate of item `<n>`, weekly limit at `<n>`%): reply once `orca orchestration reply --id <message id> --body 'No job started: <reason>.'`, with those first words exactly and no apostrophe in the reason, stop.
    - `adopted` (with `item`): the item is now this chat's. Go to The loop.
@@ -67,8 +67,8 @@ Other wakes (first matching row):
 
 | Woke by | Do |
 |---|---|
-| Handoff mail whose payload names The Balrog as `from` and whose body starts `FACTORY-FOLLOWUP` (Home passed on words my owner added); or mail headed `From: ORCA:ITEMS` with the subject `Your owner commented` whose comment answers no open ask (that subject on mail from a worker or a chat is the last row) | Write the words (of a follow-up: everything below its first line) to `<dir>/note.md`, `nu ~/.config/orca-factory/factory.nu note --item <item> --text-file "<dir>/note.md"`, then The loop. Never reply |
-| Handoff mail whose payload names The Balrog as `from` and whose body starts `FACTORY-NUDGE` (my sweep run found this job quiet, or its pull request approved, merged or closed on GitHub) | Never reply. The loop; when the mail's second line is `Do: ask-stalled`, add `--stalled` to its first `next` |
+| Handoff mail whose payload names Balrog as `from` and whose body starts `FACTORY-FOLLOWUP` (Home passed on words my owner added); or mail headed `From: ORCA:ITEMS` with the subject `Your owner commented` whose comment answers no open ask (that subject on mail from a worker or a chat is the last row) | Write the words (of a follow-up: everything below its first line) to `<dir>/note.md`, `nu ~/.config/orca-factory/factory.nu note --item <item> --text-file "<dir>/note.md"`, then The loop. Never reply |
+| Handoff mail whose payload names Balrog as `from` and whose body starts `FACTORY-NUDGE` (my sweep run found this job quiet, or its pull request approved, merged or closed on GitHub) | Never reply. The loop; when the mail's second line is `Do: ask-stalled`, add `--stalled` to its first `next` |
 | A worker's question, or a worker's `Blocked:` escalation | `escalate` skill |
 | Orca says a worker stopped, failed, is gone or waits on a prompt or limit (not a `worker_done`). Its "Worker stopped without reporting" escalation is one of these and comes only once | `escalate` skill, in the turn it arrives |
 | A chat message while the item is Needs you | Do not record it as an answer. Reply "Answer on the item." |

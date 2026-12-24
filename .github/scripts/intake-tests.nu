@@ -97,8 +97,8 @@ def run-intake [arguments: list<string>, options: record = {}]: nothing -> recor
     }
     let open_rows = $rows | where {|row| $row.status not-in [done canceled] }
     [
-      {call: $"orca bot item list --bot The Balrog --link ($url) --all", replies: [(accepted {items: $rows})]}
-      {call: $"orca bot item list --bot The Balrog --link ($url)", replies: [(accepted {items: $open_rows})]}
+      {call: $"orca bot item list --bot Balrog --link ($url) --all", replies: [(accepted {items: $rows})]}
+      {call: $"orca bot item list --bot Balrog --link ($url)", replies: [(accepted {items: $open_rows})]}
     ]
   } | flatten
   let viewed = $issues | get url | append ($views | columns) | uniq | where {|url| (issue-place $url) != null } | each {|url|
@@ -113,7 +113,7 @@ def run-intake [arguments: list<string>, options: record = {}]: nothing -> recor
     ...$linked
     ...$viewed
     ...($jobs | enumerate | each {|entry| {call: $"orca bot item show (101 + $entry.index) --json", replies: [(job-page (101 + $entry.index) $entry.item)]} })
-    {call: "orca bot item list --bot The Balrog --limit 100", replies: [(accepted {items: ($job_numbers | each {|number| {number: $number} })})]}
+    {call: "orca bot item list --bot Balrog --limit 100", replies: [(accepted {items: ($job_numbers | each {|number| {number: $number} })})]}
     {call: "orca repo list", replies: [(repo-list [$REPO $NO_INTAKE_REPO $EXCLUDED_REPO "octo-dev/unlisted"])]}
     {call: "gh api user", replies: [(reply "octo-dev\n")]}
     {call: "gh search issues", replies: [(reply ($issues | to json))]}
@@ -414,7 +414,7 @@ def claim-cases []: nothing -> list<any> {
       assert equal $run.printed [{repo: $REPO, number: 5, body_file: $body_file, sent: true}]
       assert equal $run.changes [
         "gh issue edit 5 -R octo-dev/widgets --remove-label balrog --add-label balrog-claimed"
-        $"orca orchestration send --to bot:The Balrog --chat new --type handoff --subject Job: octo-dev/widgets#5 --body-file ($body_file) --json"
+        $"orca orchestration send --to bot:Balrog --chat new --type handoff --subject Job: octo-dev/widgets#5 --body-file ($body_file) --json"
       ]
       assert equal (open --raw $body_file) (handoff-body {repo: $REPO, issue: (issue-url 5)})
       assert equal (handoff-record (open --raw $body_file)) {repo: $REPO, source: (issue-url 5), request_file: null, previous: null}
