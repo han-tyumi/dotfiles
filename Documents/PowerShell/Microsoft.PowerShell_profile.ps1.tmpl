@@ -33,9 +33,10 @@ if (Get-Module -ListAvailable -Name PSFzf) {
 #   apploi -w   upgrade winget packages only
 #   apploi -m   upgrade mise plugins + runtimes (and regenerate the nu activations)
 #   apploi -f   overwrite targets edited or deleted since chezmoi last wrote them
+# -Unattended, for the nightly task, leaves out upgrades that would raise a UAC prompt.
 # Each step prints a line so a converged (no-op) run still confirms it ran.
 function apploi {
-  param([switch] $Chezmoi, [switch] $Winget, [switch] $Mise, [switch] $Force)
+  param([switch] $Chezmoi, [switch] $Winget, [switch] $Mise, [switch] $Force, [switch] $Unattended)
   $all = -not ($Chezmoi -or $Winget -or $Mise)
   $source = chezmoi source-path
 
@@ -74,7 +75,7 @@ function apploi {
 
   if ($all -or $Winget) {
     Write-Host 'apploi: upgrading winget packages...' -ForegroundColor Cyan
-    & (Join-Path $HOME '.config\winget\upgrade.ps1')
+    & (Join-Path $HOME '.config\winget\upgrade.ps1') -Unattended:$Unattended
   }
 
   if ($all -or $Mise) {

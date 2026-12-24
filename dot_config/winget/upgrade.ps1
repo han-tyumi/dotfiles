@@ -23,6 +23,11 @@
 #   unexpanded and so off PATH in every new process. The value kind is restored
 #   first, and winget is called by its full alias path so a broken PATH cannot
 #   stop this run.
+# - -Unattended is for a run nobody watches. An unanswered UAC prompt never lapses
+#   and blocks every MSI install behind it, so that run upgrades only per-user
+#   packages here, leaves WSL alone, and relies on the elevated task for the rest.
+param([switch] $Unattended)
+
 $environmentKey = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Environment', $true)
 $userPath = [string]$environmentKey.GetValue('Path', '', 'DoNotExpandEnvironmentNames')
 if ($userPath.Contains('%') -and $environmentKey.GetValueKind('Path') -ne [Microsoft.Win32.RegistryValueKind]::ExpandString) {
@@ -110,11 +115,12 @@ Get-ChildItem $packageRoot -Directory -Filter "*$sourceSuffix" | ForEach-Object 
     }
 }
 
-& $winget upgrade --all --silent @commonArgs
+$scopeArgs = if ($Unattended) { @('--scope', 'user') } else { @() }
+& $winget upgrade --all --silent @scopeArgs @commonArgs
 
 if ((Test-UpgradeListed $upgradeList 'Git.Git') -and $taskStarted) {
   Write-Host 'apploi: Git upgrade deferred: a Git Bash is running, so it lands on the next run with none open' -ForegroundColor Yellow
-} elseif (Test-UpgradeListed $upgradeList 'Git.Git') {
+} elseif ((Test-UpgradeListed $upgradeList 'Git.Git') -and -not $Unattended) {
   $gitBefore = git --version
   & $winget upgrade --id Git.Git --exact --silent --custom '/SKIPIFINUSE' @commonArgs | Out-Null
   if ((git --version) -eq $gitBefore) {
@@ -124,7 +130,7 @@ if ((Test-UpgradeListed $upgradeList 'Git.Git') -and $taskStarted) {
   }
 }
 
-if (Test-UpgradeListed $upgradeList 'Microsoft.WSL') {
+if ((Test-UpgradeListed $upgradeList 'Microsoft.WSL') -and -not $Unattended) {
   Write-Host 'apploi: updating WSL (prompts for elevation)...' -ForegroundColor Cyan
   wsl --update
 }

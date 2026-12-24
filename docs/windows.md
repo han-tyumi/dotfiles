@@ -44,7 +44,7 @@ targets.
 | Trigger | Scripts |
 |---|---|
 | `run_after` (every apply; acts only on a difference) | `15-winget-elevated-task` (the elevated upgrade task; one UAC prompt when its copy changes) |
-| `run_onchange` (re-runs when *its content* changes) | `10-winget` (install apps) · `20-mise` (runtimes, and mise's shims on the User PATH) · `30-nushell` (shell activations) · `35-registry-tweaks` (dev/privacy registry — self-elevates for the HKLM bits) · `55-remote-power` (gpd-win-max-2 layer: no sleep and no lid action on the charger) |
+| `run_onchange` (re-runs when *its content* changes) | `10-winget` (install apps) · `20-mise` (runtimes, and mise's shims on the User PATH) · `30-nushell` (shell activations) · `35-registry-tweaks` (dev/privacy registry — self-elevates for the HKLM bits) · `55-remote-access` (gpd-win-max-2 layer: awake with the lid closed, Tailscale and Orca always up, nightly upgrades) |
 | `run_once` (once, then recorded) | `25-orca-skills` · `50-clone-hero-launcher` (personal layer) · `60-nerdfont` · `70-psfzf` |
 
 `35-registry-tweaks` pops a single UAC prompt, but only when its HKLM keys have
@@ -451,16 +451,33 @@ manifest and the installed tools behind; remove them by hand.
 
 ### Remote access
 
-The layer keeps the GPD reachable while it's away from you. `55-remote-power` sets
-the active power scheme so that on the charger it never sleeps or hibernates and
-closing the lid does nothing; on battery a closed lid still sleeps. The layer's
+The layer keeps the GPD reachable and up to date while you're away from it.
+`55-remote-access`, which needs no elevation, sets up four things:
+
+- **Power**: on the charger it never sleeps or hibernates and closing the lid does
+  nothing; on battery a closed lid still sleeps.
+- **Tailscale** stays connected with nobody signed in (`tailscale set --unattended`).
+- **Orca** opens at sign-in, from the user's `Run` key.
+- **`NightlyUpgrade`**, a scheduled task, runs `apploi -Winget -Mise -Unattended` at
+  05:00 while you're signed in. `-Unattended` leaves out whatever would wait on a UAC
+  prompt: WSL, and machine-wide packages the elevated task doesn't cover, such as
+  Nushell. It never applies the dotfiles. The last run's output is in
+  `%LOCALAPPDATA%\dotfiles\nightly-upgrade.log`.
+
+The layer's
 winget manifest installs **Sunshine** (`LizardByte.Sunshine`), a game-streaming host
 that runs as a service; connect to it with Moonlight (iPhone, or the Mac's
 `moonlight` cask from the personal layer) through the GPD's Tailscale address. Pair
-once from Sunshine's web UI at `https://localhost:47990`. Two one-time steps stay
-manual: turn on **Run unattended** in Tailscale's tray menu so it connects before
-anyone signs in, and check that Sunshine still has a display to capture with the lid
-closed (if not, add a virtual display driver).
+once from Sunshine's web UI at `https://localhost:47990`. One check stays
+manual: that Sunshine still has a display to capture with the lid closed (if not, add
+a virtual display driver).
+
+Windows Update installs by itself and restarts outside its active hours. Orca and the
+nightly task need a signed-in session, so after a restart someone has to sign in,
+through Sunshine if nobody is at the machine, unless Windows does it: **Settings →
+Accounts → Sign-in options → Use my sign-in info to automatically finish setting up
+after an update** is meant to sign back in, locked, after an update restart or
+`shutdown /g`, but not after a power cut.
 
 ## Deferred
 

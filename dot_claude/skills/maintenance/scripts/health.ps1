@@ -105,6 +105,12 @@ if ($pinnedBehind) {
   Write-Attention 'Pinned packages behind (their own updaters, Microsoft Update or the elevated task own these):'
   $pinnedBehind | ForEach-Object { Write-Detail $_ }
 }
+$nightlyTask = Get-ScheduledTask -TaskName 'NightlyUpgrade' -ErrorAction SilentlyContinue
+if ($nightlyTask) {
+  $nightlyRun = (Get-ScheduledTaskInfo -InputObject $nightlyTask).LastRunTime
+  $nightlyMessage = "Nightly upgrade last ran $nightlyRun; output in $env:LOCALAPPDATA\dotfiles\nightly-upgrade.log"
+  if ($nightlyRun -gt (Get-Date).AddDays(-2)) { Write-Ok $nightlyMessage } else { Write-Attention $nightlyMessage }
+}
 $elevatedTask = Get-ScheduledTask -TaskPath '\dotfiles\' -TaskName 'winget-elevated-upgrade' -ErrorAction SilentlyContinue
 if ($elevatedTask) {
   $elevatedInfo = Get-ScheduledTaskInfo -InputObject $elevatedTask

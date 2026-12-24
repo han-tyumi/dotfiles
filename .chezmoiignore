@@ -50,7 +50,7 @@ Documents
 40-rtss.ps1
 45-gpu-profiles.ps1
 50-clone-hero-launcher.ps1
-55-remote-power.ps1
+55-remote-access.ps1
 60-nerdfont.ps1
 70-psfzf.ps1
 {{ end -}}
