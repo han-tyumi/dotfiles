@@ -92,5 +92,5 @@
   },
   "runningProcesses": ["MotionAssistant", "RTSS"],
   "scheduledTasks": ["MotionAssistant", "RTSS"],
-  "amdDriverVersion": "32.0.32015.7029"
+  "amdDriverVersion": "32.0.32031.5009"
 }

@@ -159,7 +159,9 @@ settings chezmoi already provisions (GameDVR and the driver-update policy in
 
 ## Drivers
 
-- Driver 32.0.32015.7029 (dated 2026-10-17, from Windows Update) on the 890M;
+- Driver 32.0.32031.5009 (dated 2026-12-12) on both GPUs; its package landed
+  2026-12-17, and the user thinks an agent may have installed it. Before that,
+  32.0.32015.7029 (dated 2026-10-17, from Windows Update) on the 890M;
   it replaced Adrenalin 26.9.2's 32.0.32015.2008. Windows Update delivers drivers
   here by design, and can also deliver an older WHQL package: after a Windows
   update, confirm both adapters report the same version
@@ -395,6 +397,20 @@ the crash.
 
 ## Known gotchas
 
+- **Thermal throttling looks like a ~10 s freeze:** on 2026-12-19, at the 28 W
+  limit with another agent's program loading about five cores, the CPU reached
+  99 C, then fell to about 30% clock and 5-8 W for roughly 10 s before
+  recovering. CPU usage rises while it lasts, because everything takes longer.
+  It read 97-98 C at only 18-25 W minutes later, so check for blocked vents
+  first; Motion Assistant's fan control is off (firmware curve). Unelevated
+  counters show it: `\Thermal Zone Information(*)\High Precision Temperature`
+  (tenths of a kelvin), `\Energy Meter(RAPL_Package0_PKG)\Power` (mW) and
+  `\Processor Information(*)\% Processor Performance`. `% Performance Limit`
+  stays at 100 throughout, and Windows logs no event.
+  On 2026-12-23, raised on a stand with the vents clear, it held 82-85 C
+  (brief peaks to 91) at a steady 27.5 W for six minutes with no slowdown, and
+  fell to 47-53 C within three minutes of going idle. The user keeps it on that
+  stand; flat on a surface blocks the vents underneath.
 - **D3D12 device removal**: World of Warcraft crashed with device loss under
   D3D12 on this eGPU; forcing D3D11 (`SET gxApi "D3D11"` in `Config.wtf`) fixed
   it. Try the same for other games that crash with `DXGI_ERROR_DEVICE_REMOVED`,
