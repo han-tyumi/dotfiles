@@ -444,8 +444,8 @@ provisioned with **winget** and **mise** instead of Nix.
   `20-mise-install` runs `mise install` against the shared `dot_config/mise/config.toml.tmpl`
   and the layer fragments, both OS-gated down on Windows to the runtimes something
   there runs (node for the Orca skills' npx install, uv for the steam skill, bun for
-  the Claude desktop app's MCP servers), and appends `%LOCALAPPDATA%\mise\shims` to the User PATH, for apps that
-  never run `mise activate` (the Claude desktop app's hooks and MCP servers); `30-nushell-activations` generates nushell's mise/starship/zoxide
+  personal projects), and appends `%LOCALAPPDATA%\mise\shims` to the User PATH, for apps
+  that never run `mise activate`; `30-nushell-activations` generates nushell's mise/starship/zoxide
   modules. `run_once_after_60-nerdfont.ps1` installs Iosevka Nerd Font (Mono)
   per-user; it fails loudly so a transient error re-fires on the next apply instead
   of recording the run_once done with nothing done. `run_once_after_25-orca-skills.ps1`

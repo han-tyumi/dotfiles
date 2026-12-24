@@ -19,7 +19,6 @@
         { "PackageIdentifier": "voidtools.Everything", "Scope": "machine" },
         { "PackageIdentifier": "Microsoft.WindowsTerminal" },
         { "PackageIdentifier": "ZedIndustries.Zed" },
-        { "PackageIdentifier": "Anthropic.Claude" },
         { "PackageIdentifier": "Anthropic.ClaudeCode" },
         { "PackageIdentifier": "StablyAI.Orca" },
         { "PackageIdentifier": "Vivaldi.Vivaldi" },

@@ -37,7 +37,7 @@ if ($LASTEXITCODE -ne 0) {
 
 # Put mise's shims on the User PATH for the processes that never run a shell
 # profile's `mise activate`: apps started from the Start menu, and the hooks and
-# MCP servers they spawn (the Claude desktop app's run a bare `bun`). Written
+# MCP servers they spawn. Written
 # through the registry so the value stays REG_EXPAND_SZ with its %VAR% entries
 # unexpanded, which [Environment]::SetEnvironmentVariable would flatten.
 # Appended, so an activated shell's own ordering still wins.

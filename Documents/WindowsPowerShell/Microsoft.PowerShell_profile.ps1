@@ -1,5 +1,5 @@
 # Windows PowerShell 5.1 profile: hand interactive sessions off to PowerShell 7.
-# Surfaces that hard-code powershell.exe (e.g. the Claude Desktop terminal) land
+# Surfaces that hard-code powershell.exe land
 # here and immediately get pwsh instead. Guards keep automation unaffected:
 #   - launches with -Command/-File/-EncodedCommand/-NonInteractive/-WindowStyle
 #     (scripts, scheduled tasks, tool-spawned shells) never hop

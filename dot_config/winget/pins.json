@@ -1,6 +1,5 @@
 {
   "Pins": [
-    { "PackageIdentifier": "Anthropic.Claude", "Reason": "Desktop app updates itself and bundles its own Claude Code." },
     { "PackageIdentifier": "Bitwarden.Bitwarden", "Reason": "Has its own updater; a winget reinstall would kill the running vault." },
     { "PackageIdentifier": "Blizzard.BattleNet", "Reason": "Launcher updates itself; reports an unknown version and its manifest demands an install location." },
     { "PackageIdentifier": "CreativeTechnology.OpenAL", "Reason": "Reports an unknown version, so winget would reinstall the same runtime every run." },
