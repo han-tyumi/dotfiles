@@ -32,7 +32,11 @@
 {{-   $tables = append $tables ($localText | trim) -}}
 {{- end -}}
 [factory]
-bot = "Munt Machine"
+bot = "The Balrog"
+
+# The folder under ~/.orca/bots. Orca names it after the name a bot is created with, and
+# renaming the bot leaves it as it is.
+bot_folder = "munt-machine"
 source_dir = {{ .chezmoi.sourceDir | quote }}
 owners = []
 local_repos = {{ $localRepos | toJson }}
@@ -48,8 +52,8 @@ max_intake_per_day = 10
 fable_gate = 90
 weekly_hold = 97
 digest_time = "08:30"
-intake_label = "factory"
-claimed_label = "factory-claimed"
+intake_label = "balrog"
+claimed_label = "balrog-claimed"
 tested_orca_version = "1.4.320"
 
 [defaults]
@@ -69,7 +73,7 @@ lenses_off = []
 protected = [".github/**", "**/AGENTS.md", "**/CLAUDE.md", "**/.claude/**", "**/.agents/**", "**/.mcp.json"]
 
 [roster]
-lead = "Munt Machine"
+lead = "The Balrog"
 plan = "Nonagon Infinity"
 investigate = "People-Vultures"
 implement = "The Altered Beast"

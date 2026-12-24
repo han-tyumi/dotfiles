@@ -2,19 +2,19 @@
   "ok": true,
   "result": {
     "botId": "bot-1",
-    "botName": "Munt Machine",
+    "botName": "The Balrog",
     "items": [
       {
         "uid": "00000000-0000-4000-8000-000000000012",
         "number": 12,
         "owner": {
           "botId": "bot-1",
-          "name": "Munt Machine"
+          "name": "The Balrog"
         },
         "assignee": {
           "kind": "bot",
           "botId": "bot-1",
-          "name": "Munt Machine"
+          "name": "The Balrog"
         },
         "title": "widgets: mend the parser",
         "description": null,
@@ -44,12 +44,12 @@
         "number": 14,
         "owner": {
           "botId": "bot-1",
-          "name": "Munt Machine"
+          "name": "The Balrog"
         },
         "assignee": {
           "kind": "bot",
           "botId": "bot-1",
-          "name": "Munt Machine"
+          "name": "The Balrog"
         },
         "title": "widgets: mend the parser",
         "description": null,

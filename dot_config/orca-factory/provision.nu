@@ -117,7 +117,7 @@ def main [
   let home = $home | default "~" | path expand | slashed
   let found = try { list-bots $orca | where {|entry| $entry.name == $bot } } catch {|problem| fail $problem.msg 1 }
   if ($found | is-empty) { fail $"Create the bot named ($bot) in Orca first" 2 }
-  let second = $"($home)/.orca/bots/($bot | lowercase | str replace --all ' ' '-')-2"
+  let second = $"($home)/.orca/bots/($policy_record.factory.bot_folder)-2"
   if ($second | path exists) { fail $"($second) exists: Orca made a second folder for the bot; remove it first" 2 }
 
   let context = try {

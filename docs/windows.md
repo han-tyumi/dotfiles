@@ -117,8 +117,8 @@ settings live in `%APPDATA%\Orca`. To match the Mac on a profile with no
 `profiles\local-default\orca-data.json` there before launching, then run
 `orca plugin install stablyai.orca-catppuccin-theme` for the theme it selects.
 
-With the `factory` layer on, this machine also runs the Orca factory: the
-**Munt Machine** bot and its scripts under `~/.config/orca-factory` (the
+With the `factory` layer on, this machine also runs the Orca factory: the bot
+**The Balrog** and its scripts under `~/.config/orca-factory` (the
 `AGENTS.md` section "The Orca factory" says how it is built, how a repo joins, the
 push guard each clone needs by hand, and how to recover the bot's files). Orca starts
 the factory's scheduled checks without your shell, so `nu` and `gh` must resolve in a

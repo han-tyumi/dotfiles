@@ -385,7 +385,7 @@ def policy-cases []: nothing -> list<any> {
       let policy = $env.SHIPPED_POLICY
       assert equal ($policy | columns) [factory defaults roster kinds path_tags routing lead runs rates]
       assert equal ($policy.factory | columns) [
-        bot source_dir owners local_repos max_jobs max_dispatches max_reviews max_waits wait_minutes
+        bot bot_folder source_dir owners local_repos max_jobs max_dispatches max_reviews max_waits wait_minutes
         max_consult_rounds max_lenses max_maintenance_open max_intake_per_day fable_gate weekly_hold
         digest_time intake_label claimed_label tested_orca_version
       ]
@@ -2961,7 +2961,7 @@ def intake-cases []: nothing -> list<any> {
       assert equal (open --raw $request_file) "Mend the parser.\n"
       assert equal (handoff-record (open --raw $body_file)) {repo: $REPO, source: "owner request", request_file: $request_file, previous: null}
       assert equal (calls-in $run.folder | where $it.1 == orchestration) [[
-        orca orchestration send "--to" "bot:Munt Machine" "--chat" new "--type" handoff
+        orca orchestration send "--to" "bot:The Balrog" "--chat" new "--type" handoff
         "--subject" "Job: octo-dev/widgets" "--body-file" $body_file "--json"
       ]]
     }}
@@ -4500,7 +4500,7 @@ def wait-cases []: nothing -> list<any> {
       assert equal $run.changes [
         $SET_WAITING
         ...$REMOVED_MIXED
-        $"orca automations create --bot Munt Machine --name Checks item 12 --once --by ($by) --item 12 --prompt Checks reminder for item 12. --json"
+        $"orca automations create --bot The Balrog --name Checks item 12 --once --by ($by) --item 12 --prompt Checks reminder for item 12. --json"
         $"orca bot item comment 12 --text FACTORY wait n=1 by=($by) shape=reminder sha=($SHA) --json"
       ]
     }}
@@ -4703,7 +4703,7 @@ def run-returned [options: record = {}]: nothing -> record {
   let handoff = $options.handoff? | default $"($STEM).md"
   let answers = {
     "orca bot chats": (reply (fixture bot-chats.json | to json))
-    "orca bot item list --bot Munt Machine --status": (accepted {items: ($options.closed? | default [])})
+    "orca bot item list --bot The Balrog --status": (accepted {items: ($options.closed? | default [])})
     "orca bot item list": (accepted {items: ($options.rows? | default [{number: 12}])})
   } | merge ($options.answers? | default {})
   let given = {chat: $HOME_CHAT, files: $SAVED_JOB} | merge $options | upsert answers $answers
@@ -4737,7 +4737,7 @@ def second-job-cases []: nothing -> list<any> {
         assert-ended $run 6 {sent: false, refused: "open jobs", open: $both}
         assert equal ($run.stderr | str trim) $"Open jobs in ($repo): item 14 \(job 14\), item 15 \(job 15\)."
         assert (is-unsent $run)
-        assert ("orca bot item list --bot Munt Machine --limit 100 --json" in $run.calls)
+        assert ("orca bot item list --bot The Balrog --limit 100 --json" in $run.calls)
       }
     }}
     {name: "job: --beside sends only when it names every open job of the repo", run: {||
@@ -4761,7 +4761,7 @@ def second-job-cases []: nothing -> list<any> {
       let answers = $two_open | update "orca bot item list" $pages
       let run = run-factory [...$job "--beside" "14"] {files: $files, answers: $answers}
       assert-ended $run 6 {open: $both}
-      assert ("orca bot item list --bot Munt Machine --limit 100 --cursor 9:14 --json" in $run.calls)
+      assert ("orca bot item list --bot The Balrog --limit 100 --cursor 9:14 --json" in $run.calls)
     }}
     {name: "job: nothing is sent when the open jobs cannot be read", run: {||
       let nameless = accepted {items: [{number: 14}, {title: "No number"}]}
@@ -4814,7 +4814,7 @@ def second-job-cases []: nothing -> list<any> {
       let body_file = $"($run.folder)/state/handoffs/20260105-090000-abcd.md"
       assert-ended $run 0 {sent: true, body_file: $body_file, message_id: msg_1}
       assert equal $run.changes [
-        $"orca orchestration send --to bot:Munt Machine --chat new --type handoff --subject Job: octo-dev/widgets --body-file ($body_file) --json"
+        $"orca orchestration send --to bot:The Balrog --chat new --type handoff --subject Job: octo-dev/widgets --body-file ($body_file) --json"
       ]
       assert not ($run.calls | any {|call| $call starts-with "orca bot item" })
       assert equal (glob --no-dir $"($run.folder)/state/**/*" | length) 2
@@ -4924,7 +4924,7 @@ def second-job-cases []: nothing -> list<any> {
       assert ($body_file =~ '/state/handoffs/followup-12-\d{8}-\d{6}-[0-9a-f]{4}\.md$')
       assert equal (open --raw $body_file) $"FACTORY-FOLLOWUP v1 item 12: not a new job. Words my owner added.\n\n($ADDED | get 'words.md')"
       assert equal $run.changes [
-        $"orca orchestration send --to bot:Munt Machine --item 12 --type handoff --subject Follow-up --body-file ($body_file) --json"
+        $"orca orchestration send --to bot:The Balrog --item 12 --type handoff --subject Follow-up --body-file ($body_file) --json"
       ]
       assert equal $run.stderr ""
       assert not ($run.stdout has "Keep going")
@@ -5136,7 +5136,7 @@ def ask-cases []: nothing -> list<any> {
     ["start-failed" [$JOB] [] "" "A worker did not start on item 12. Retry?" [Retry Stop]]
     ["lost-contact" $IMPLEMENTING [] "" "A worker on item 12 lost contact. Retry?" [Retry "I will look" Stop]]
     ["script-error" $IMPLEMENTING [] "" "The factory script failed on item 12. See the comment." [Resume "I will look" Stop]]
-    ["with-you" $PASSED [] "" "Item 12 is with you. Tell Munt Machine what to do next, or merge or close the PR. Resume when ready?" [Resume Stop]]
+    ["with-you" $PASSED [] "" "Item 12 is with you. Tell The Balrog what to do next, or merge or close the PR. Resume when ready?" [Resume Stop]]
   ] | each-case "ask" {|case|
     let run = run-factory [ask "--item" "12" "--code" $case.name ...$case.flags] {
       steps: $case.steps, files: {"report.md": $blocked_report}
@@ -6055,7 +6055,7 @@ def changed-output-cases []: nothing -> list<any> {
 const ISSUE_JOB = "job repo=octo-dev/widgets issue=https://github.com/octo-dev/widgets/issues/5 login=octo-dev previous=none kind=change"
 const ISSUE_MAIL = {"handoff.md": $ISSUE_BODY, "done.md": "It reads an empty list.\n"}
 const VIEW_ISSUE = "gh issue view 5 -R octo-dev/widgets --json"
-const LIST_LINKING = "orca bot item list --bot Munt Machine --link https://github.com/octo-dev/widgets/issues/5 --json"
+const LIST_LINKING = "orca bot item list --bot The Balrog --link https://github.com/octo-dev/widgets/issues/5 --json"
 
 # The stand-in's answers for the issue, by its owner unless `author` names another login or
 # null, with a test's changes to what it holds.
@@ -6613,7 +6613,7 @@ def doctor-cfg []: nothing -> string { $DOCTOR | path dirname | slashed-path }
 # The files of a home that passes every check, by path under the home.
 const DOCTOR_HOME = {
   ".orca/bots/munt-machine/bot.json": "{}"
-  ".orca/bots/munt-machine/SOUL.md": "Munt Machine runs the factory.\n"
+  ".orca/bots/munt-machine/SOUL.md": "The Balrog runs the factory.\n"
   ".orca/bots/munt-machine/skills/factory-lead/SKILL.md": "Lead.\n"
   ".orca/bots/munt-machine/.claude/settings.json": "{}"
   ".orca/bots/munt-machine/.claude/settings.local.json": "{}"
@@ -6662,7 +6662,7 @@ def help-answer [command: string, flags: list<string>]: nothing -> record {
 # What `orca automations trigger-options --source github` answers, with these connectors and
 # these events beside those Orca 1.4.316 lists, which name `ci_finished` in the guide alone.
 def trigger-options [connected: list<string>, added_events: list<string>]: nothing -> record {
-  let guide = "github: none of these start Munt Machine: github.ci_failed, github.ci_passed, github.ci_finished"
+  let guide = "github: none of these start The Balrog: github.ci_failed, github.ci_passed, github.ci_finished"
   accepted {events: {github: ([issue_opened pr_opened pr_pushed pr_merged comment review_comment review mentioned review_requested assigned ci_failed] ++ $added_events)}, connected: $connected, guide: $guide}
 }
 
@@ -6722,7 +6722,7 @@ def fresh-usage-file [at: datetime]: nothing -> string {
 }
 
 # The bot list of Orca with the factory's bot, `bot-1`.
-const BOT_LIST = {bots: [{id: bot-1, name: "Munt Machine", agent: claude, paused: false, linked: true}]}
+const BOT_LIST = {bots: [{id: bot-1, name: "The Balrog", agent: claude, paused: false, linked: true}]}
 
 # An automation of the factory's bot as `orca automations list` holds it, for a row of
 # `factory-automations`.
@@ -6848,7 +6848,7 @@ def run-doctor [arguments: list<string>, options: record = {}]: nothing -> recor
     {call: "orca automations list", replies: [(accepted {automations: $listed, firedWaits: ($options.fired? | default [])})]}
     {call: "orca automations runs", replies: [(accepted {runs: []})]}
     {call: "orca --version", replies: [(reply $"((doctor-versions).orca)\n")]}
-    {call: "orca bot work list", replies: [(accepted {items: [], botName: "Munt Machine", workspaces: []})]}
+    {call: "orca bot work list", replies: [(accepted {items: [], botName: "The Balrog", workspaces: []})]}
     ...(open-job-items [])
     {call: "orca auth status", replies: [(reply ({ok: true, result: {state: signed-in, storage: {kind: os-keychain}}} | to json))]}
     {call: "orca automations trigger-options", replies: [(trigger-options [github webhook] [])]}
@@ -6986,7 +6986,7 @@ def broken-lines [run: record, options: record]: nothing -> list<string> {
     $"23g. warning: plumbing proof is for ((doctor-versions).orca) and ((doctor-versions).claude), not 1.4.999 and ((doctor-versions).claude): run it again"
     $"23g. warning: plumbing proof lacks ($haiku)/medium: run it for them"
     "23h. warning: gate reading stale: Fable rows are running on their fallback"
-    "25. the chat 'Job: octo-dev/widgets' of Munt Machine waits on a person"
+    "25. the chat 'Job: octo-dev/widgets' of The Balrog waits on a person"
     $"26. warning: ($REPO): the default branch main is unprotected: its plan offers no branch protection"
     $"27. ($REPO): git does not ignore a file named NUL in ($run.clone)"
   ]
@@ -7084,7 +7084,7 @@ def doctor-cases []: nothing -> list<any> {
       }
       let run = run-doctor [] {state_files: {"intake.json": ({claims: $claims} | to json)}}
       assert equal ($run.lines | where {|line| $line starts-with "9." }) [
-        $"9. ($url) was claimed three times and never started; relabel it factory to retry or remove factory-claimed."
+        $"9. ($url) was claimed three times and never started; relabel it balrog to retry or remove balrog-claimed."
       ]
       assert equal $run.exit_code 1
     }}
@@ -7183,14 +7183,14 @@ def doctor-cases []: nothing -> list<any> {
         {call: "orca agent list --state waiting", replies: [(agents-of [other-session chat-job])]}
         {call: "orca agent list --state blocked", replies: [(agents-of [chat-elsewhere])]}
       ]}
-      assert equal $run.lines ["25. the chat 'Job: octo-dev/widgets' of Munt Machine waits on a person"] $run.stderr
+      assert equal $run.lines ["25. the chat 'Job: octo-dev/widgets' of The Balrog waits on a person"] $run.stderr
       let others = run-doctor [] {answers: [{call: "orca agent list", replies: [(agents-of [other-session chat-elsewhere])]}]}
       assert equal [$others.exit_code $others.lines] [0 []] $others.stderr
       assert equal ($others.calls | where {|call| $call starts-with "orca agent list --state" }) [
         "orca agent list --state waiting --json" "orca agent list --state blocked --json"
       ]
       let blocked = run-doctor [] {answers: [{call: "orca agent list --state blocked", replies: [(agents-of [chat-home])]}]}
-      assert equal $blocked.lines ["25. the chat 'Home' of Munt Machine waits on a person"] $blocked.stderr
+      assert equal $blocked.lines ["25. the chat 'Home' of The Balrog waits on a person"] $blocked.stderr
       let cut = run-doctor [] {answers: [{call: "orca agent list --state waiting", replies: [(accepted {agents: [], truncated: true})]}]}
       assert equal [$cut.exit_code $cut.lines] [0 ["25. warning: orca agent list --state waiting was cut short: a chat that waits may not show"]]
     }}
@@ -7233,7 +7233,7 @@ def doctor-cases []: nothing -> list<any> {
       assert equal $run.lines [
         "11. 2 automations are named Checks item 3" "11. Checks item 7 waits on an item that is not open"
       ] $run.stderr
-      assert ("orca bot item list --bot Munt Machine --limit 100 --json" in $run.calls) ($run.calls | str join "\n")
+      assert ("orca bot item list --bot The Balrog --limit 100 --json" in $run.calls) ($run.calls | str join "\n")
       let one = run-doctor [] {automations: {|entries| $entries | append (automation-entry wait-1 "Checks item 3") }, answers: (open-job-items [])}
       assert equal [$one.exit_code $one.lines] [0 []] $one.stderr
     }}
@@ -7259,7 +7259,7 @@ def doctor-cases []: nothing -> list<any> {
       }
       assert equal [$other_settings.exit_code $other_settings.lines] [0 []] $other_settings.stderr
       let no_bot = run-doctor [] {answers: [{call: "orca bot list", replies: [(accepted {bots: []})]}]}
-      assert equal ($no_bot.lines | where {|line| $line starts-with "11. " }) ["11. could not run: Orca has no bot named Munt Machine: run provision.nu"]
+      assert equal ($no_bot.lines | where {|line| $line starts-with "11. " }) ["11. could not run: Orca has no bot named The Balrog: run provision.nu"]
     }}
     {name: "doctor: check 11 wants Factory events with its one rule where Orca is signed in, and none where it is not", run: {||
       let missing = run-doctor [] {automations: {|entries| $entries | drop }}
@@ -7346,7 +7346,7 @@ def doctor-cases []: nothing -> list<any> {
       let ago = ((date now) - 1day | into int) // 1_000_000
       let pinned = (shipped-snapshot).aliases
       let items = [
-        {call: "orca bot item list --bot Munt Machine --status", replies: [(accepted {items: [{number: 20, closedAt: $ago, updatedAt: $ago}]})]}
+        {call: "orca bot item list --bot The Balrog --status", replies: [(accepted {items: [{number: 20, closedAt: $ago, updatedAt: $ago}]})]}
         {call: "orca bot item list", replies: [(accepted {items: [{number: 12}]})]}
         {call: "orca bot item show 12", replies: [(do $show 12 [$JOB "dispatch k=1 role=implement row=standard"] in-progress)]}
         {call: "orca bot item show 20", replies: [(do $show 20 [$JOB "dispatch k=2 role=review row=deep model=opus" $"report k=2 role=review session=($session)"] done)]}
@@ -7438,7 +7438,7 @@ def doctor-cases []: nothing -> list<any> {
 
       let ms = {|age| ((date now) - $age | into int) // 1_000_000 }
       let edge = run-doctor [] {answers: [
-        {call: "orca bot item list --bot Munt Machine --status", replies: [(accepted {items: [
+        {call: "orca bot item list --bot The Balrog --status", replies: [(accepted {items: [
           {number: 20, closedAt: (do $ms (7day - 1hr)), updatedAt: (do $ms (7day - 1hr))}
           {number: 21, closedAt: (do $ms (7day + 1hr)), updatedAt: (do $ms (7day + 1hr))}
         ]})]}
@@ -7508,7 +7508,7 @@ def doctor-cases []: nothing -> list<any> {
       ]
       let run = run-doctor [] {answers: [{call: "orca bot work list", replies: [(accepted {items: $rows})]}]}
       assert equal $run.lines [$"12. the worker of ctx_old has been open since (started-on $old)"] $run.stderr
-      assert ($run.calls | any {|call| $call == "orca bot work list --bot Munt Machine --json" }) ($run.calls | str join "\n")
+      assert ($run.calls | any {|call| $call == "orca bot work list --bot The Balrog --json" }) ($run.calls | str join "\n")
     }}
     {name: "doctor: check 14 runs factory.nu state on the newest open job item, and nothing when there is none", run: {||
       let two = run-doctor [] {answers: (open-job-items [12 14])}
@@ -7557,13 +7557,13 @@ def doctor-cases []: nothing -> list<any> {
       let garbled = run-doctor [] ($auto | insert answers [{call: "orca auth status", replies: [(reply "Signed out\n" 1)]}])
       assert equal $garbled.lines [$no_events "19. orca auth status reads nothing it could parse, not signed-in" "19. warning: Orca offers no github ci_finished event"]
       assert ("orca auth status --json" in $ready.calls)
-      assert ("orca automations trigger-options --bot Munt Machine --source github --json" in $ready.calls)
+      assert ("orca automations trigger-options --bot The Balrog --source github --json" in $ready.calls)
       let signed_out = {call: "orca auth status", replies: [(reply ({ok: true, result: {state: signed-out}} | to json) 1)]}
       let unconnected = {call: "orca automations trigger-options", replies: [(trigger-options [webhook] [])]}
       let public = fixture read-heads.checked.json | update data.repository.isPrivate false | update data.repository.hasVulnerabilityAlertsEnabled true
       let failing = run-doctor [] ($auto | insert answers [$signed_out $unconnected {call: "gh api graphql", replies: [(reply ($public | to json))]}])
       assert equal $failing.lines [
-        $no_events "19. orca auth status reads signed-out, not signed-in" "19. GitHub is not connected to the automations of Munt Machine"
+        $no_events "19. orca auth status reads signed-out, not signed-in" "19. GitHub is not connected to the automations of The Balrog"
         "19. warning: Orca offers no github ci_finished event"
         $"19. ($REPO) has events auto but is public: Orca's GitHub app reaches private repos only"
       ] $failing.stderr
@@ -7684,8 +7684,8 @@ def run-provision [arguments: list<string>, options: record = {}]: nothing -> re
   let defaults = [
     {call: "orca bot list", replies: [(accepted $BOT_LIST)]}
     {call: "orca automations list", replies: [(accepted {automations: $listed})]}
-    {call: "orca bot set", replies: [(accepted {bot: {id: bot-1, name: "Munt Machine", launch: {model: $receipt.model, options: {effort: $receipt.effort}}}})]}
-    {call: "orca bot look-around set", replies: [(accepted {bot: {id: bot-1, name: "Munt Machine"}})]}
+    {call: "orca bot set", replies: [(accepted {bot: {id: bot-1, name: "The Balrog", launch: {model: $receipt.model, options: {effort: $receipt.effort}}}})]}
+    {call: "orca bot look-around set", replies: [(accepted {bot: {id: bot-1, name: "The Balrog"}})]}
     {call: "orca automations create", replies: [(accepted {automation: {id: auto-new}})]}
     {call: "orca automations edit", replies: [(accepted {automation: {id: auto-edited}})]}
     {call: "orca auth status", replies: [(reply ({ok: true, result: {state: signed-in}} | to json))]}
@@ -7780,7 +7780,7 @@ def provision-cases []: nothing -> list<any> {
     }}
     {name: "provision: exit 2 without the bot, and with munt-machine-2", run: {||
       let no_bot = run-provision [] {answers: [{call: "orca bot list", replies: [(accepted {bots: [{id: bot-2, name: "Other"}]})]}]}
-      assert equal [$no_bot.exit_code ($no_bot.stderr | str trim)] [2 "Create the bot named Munt Machine in Orca first"]
+      assert equal [$no_bot.exit_code ($no_bot.stderr | str trim)] [2 "Create the bot named The Balrog in Orca first"]
       assert equal $no_bot.calls ["orca bot list --json"]
       let second = run-provision [] {files: {".orca/bots/munt-machine-2/bot.json": "{}"}}
       assert equal $second.exit_code 2 $second.stderr
@@ -7790,10 +7790,10 @@ def provision-cases []: nothing -> list<any> {
     {name: "provision: bot set passes both flags and writes lead.json from the receipt", run: {||
       let run = run-provision [] {receipt: {model: opus, effort: high}}
       assert equal $run.exit_code 0 $run.stderr
-      assert ([orca bot set "--bot" "Munt Machine" "--model" opus "--effort" medium "--json"] in $run.arguments) ($run.calls | str join "\n")
+      assert ([orca bot set "--bot" "The Balrog" "--model" opus "--effort" medium "--json"] in $run.arguments) ($run.calls | str join "\n")
       assert equal (open --raw $"($run.state)/lead.json" | from json) {model: opus, effort: high}
       assert equal $run.lines.0 "set the lead pair to opus high"
-      assert ([orca bot look-around set "--bot" "Munt Machine" "--off" "--json"] in $run.arguments)
+      assert ([orca bot look-around set "--bot" "The Balrog" "--off" "--json"] in $run.arguments)
     }}
     {name: "provision: each automation is created --disabled with every flag of the table, and every precheck quotes absolute paths and --usage", run: {||
       let run = run-provision []
@@ -7801,7 +7801,7 @@ def provision-cases []: nothing -> list<any> {
       let table = table-flags $run
       let creates = $run.arguments | where {|call| ($call | take 3) == [orca automations create] }
       assert equal $creates ($table | items {|name, flags|
-        [orca automations create "--name" $name "--bot" "Munt Machine" ...$flags "--disabled" "--json"]
+        [orca automations create "--name" $name "--bot" "The Balrog" ...$flags "--disabled" "--json"]
       })
       assert equal ($run.lines | slice 1..5) ($table | columns | each {|name| $"created ($name), disabled" })
       for call in ($creates | where {|call| "Factory events" not-in $call }) {
@@ -7854,7 +7854,7 @@ def provision-cases []: nothing -> list<any> {
       let settled = {lead: {model: opus, effort: medium}, automations: {|entries| $entries }}
       let again = run-provision [] $settled
       assert equal [$again.exit_code $again.lines] [0 ["nothing to change"]] $again.stderr
-      assert equal (writes-of $again) ["orca bot look-around set --bot Munt Machine --off --json"]
+      assert equal (writes-of $again) ["orca bot look-around set --bot The Balrog --off --json"]
       let checked = run-provision ["--check"] $settled
       assert equal [$checked.lines (writes-of $checked)] [["nothing to change" $LOOK_AROUND] []]
     }}
@@ -7922,11 +7922,11 @@ def provision-cases []: nothing -> list<any> {
       let run = run-provision [labels "octo-dev/scratch"]
       assert equal $run.exit_code 0 $run.stderr
       assert equal $run.arguments [
-        [gh label create factory "-R" "octo-dev/scratch" "--force"] [gh label create factory-claimed "-R" "octo-dev/scratch" "--force"]
+        [gh label create balrog "-R" "octo-dev/scratch" "--force"] [gh label create balrog-claimed "-R" "octo-dev/scratch" "--force"]
       ]
-      assert equal $run.lines ["octo-dev/scratch: label factory" "octo-dev/scratch: label factory-claimed"]
+      assert equal $run.lines ["octo-dev/scratch: label balrog" "octo-dev/scratch: label balrog-claimed"]
       let refused = run-provision [labels "octo-dev/scratch"] {answers: [{call: "gh label create", replies: [(reply "" 1 "HTTP 404: Not Found\n")]}]}
-      assert equal [$refused.exit_code ($refused.stderr | str trim)] [1 "gh label create factory failed: HTTP 404: Not Found"]
+      assert equal [$refused.exit_code ($refused.stderr | str trim)] [1 "gh label create balrog failed: HTTP 404: Not Found"]
     }}
   ]
 }
@@ -8087,18 +8087,18 @@ def routing-check-cases []: nothing -> list<any> {
       ], nextCursor: "next"}
       let show = {|number, steps, status| item-page (build-item $steps --extra {number: $number, title: $"job ($number)", status: $status}) }
       write-stand-in $folder [
-        {call: "orca bot item list --bot Munt Machine --status", replies: [(accepted $closed_page)]}
+        {call: "orca bot item list --bot The Balrog --status", replies: [(accepted $closed_page)]}
         {call: "orca bot item list", replies: [(accepted {items: [{number: 12}]})]}
         {call: "orca bot item show 12", replies: [(do $show 12 [$JOB] in-progress)]}
         {call: "orca bot item show 20", replies: [(do $show 20 [$JOB] done)]}
         {call: "orca bot item show 21", replies: [(do $show 21 [] canceled)]}
       ]
       let orca = stand-in-path $folder orca
-      let jobs = list-job-items $orca "Munt Machine" --closed-since ((date now) - 7day)
+      let jobs = list-job-items $orca "The Balrog" --closed-since ((date now) - 7day)
       assert equal ($jobs | select item closed) [[item closed]; [12 false] [20 true]]
-      assert equal (list-job-items $orca "Munt Machine" | get item) [12]
+      assert equal (list-job-items $orca "The Balrog" | get item) [12]
       let pages = calls-in $folder | each { str join " " } | where {|call| $call has "--status" }
-      assert equal $pages ["orca bot item list --bot Munt Machine --status done,canceled --limit 100 --json"]
+      assert equal $pages ["orca bot item list --bot The Balrog --status done,canceled --limit 100 --json"]
       let more = closed-items {items: [{number: 30, closedAt: (do $ms 1day), updatedAt: (do $ms 1hr)}]} ((date now) - 7day)
       assert equal $more {numbers: [30], more: true}
       let reopened = closed-items {items: [{number: 31, closedAt: (do $ms 9day), updatedAt: (do $ms 1hr)}]} ((date now) - 7day)
@@ -8326,7 +8326,7 @@ def sweep-cases []: nothing -> list<any> {
       assert equal ($body | length) 1
       assert equal (open --raw $body.0) (nudge-body 12 false)
       assert equal $run.changes [
-        $"orca orchestration send --to bot:Munt Machine --item 12 --type handoff --subject Nudge item 12 --body-file ($body.0 | str replace --all '\' '/') --json"
+        $"orca orchestration send --to bot:The Balrog --item 12 --type handoff --subject Nudge item 12 --body-file ($body.0 | str replace --all '\' '/') --json"
         "orca bot item comment 12 --text SWEEP nudge --json"
       ]
       assert equal ($run.stdout | lines | each { from json }) [{item: 12, done: nudged, do: next}]
@@ -8614,7 +8614,7 @@ def health-cases []: nothing -> list<any> {
       assert-ended $cancelled 0 {handled: true, code: orphaned, item: 12, answer: Cancel, done: cancelled}
       let ground = "My owner answered Cancel on the Factory health ask about item 12."
       assert equal ($cancelled.changes | where {|call| not ($call starts-with "orca bot item comment 12 --text-file") }) [
-        "orca bot item reassign 12 --to bot:Munt Machine --chat chat-home --json"
+        "orca bot item reassign 12 --to bot:The Balrog --chat chat-home --json"
         "orca orchestration worker-stop --dispatch ctx_1 --json"
         $"orca bot item cancel 12 --reason ($ground) --json"
         "orca bot item comment 12 --text FACTORY closed how=abandoned --json"
@@ -8634,7 +8634,7 @@ def health-cases []: nothing -> list<any> {
       assert-ended $cancelled 0 {cancelled: true, item: 12}
       let ground = "My owner asked Home to cancel item 12, whose chat is gone."
       assert equal ($cancelled.changes | where {|call| not ($call starts-with "orca bot item comment 12 --text-file") }) [
-        "orca bot item reassign 12 --to bot:Munt Machine --chat chat-home --json"
+        "orca bot item reassign 12 --to bot:The Balrog --chat chat-home --json"
         "orca orchestration worker-stop --dispatch ctx_1 --json"
         $"orca bot item cancel 12 --reason ($ground) --json"
         "orca bot item comment 12 --text FACTORY closed how=abandoned --json"
@@ -8791,7 +8791,7 @@ def health-cases []: nothing -> list<any> {
       let told = run-sweep "--apply" $IMPLEMENTING ($quiet | insert asking false)
       assert equal ($told.stdout | lines | each { from json }) [{done: told, pending: 1}] $told.stderr
       assert equal ($told.changes | length) 1
-      assert ($told.changes.0 starts-with "orca orchestration send --to bot:Munt Machine --type handoff --subject Factory health --body-file ")
+      assert ($told.changes.0 starts-with "orca orchestration send --to bot:The Balrog --type handoff --subject Factory health --body-file ")
       assert equal (open --raw (glob $"($told.folder)/state/handoffs/health-*.md" | first)) (health-mail 1)
       let asking = run-sweep "--apply" $IMPLEMENTING $quiet
       assert equal [$asking.changes ($asking.stdout | lines | each { from json })] [[] [{done: nothing}]]

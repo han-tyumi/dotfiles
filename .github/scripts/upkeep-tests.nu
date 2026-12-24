@@ -888,7 +888,7 @@ def detect-cases []: nothing -> list<any> {
       let attribution = if $nu.os-info.name == "windows" { "\n🤖 Assisted-by: claude-code:test-model\n" } else { "" }
       assert equal $run.bodies [{name: "upkeep-ci-red.md", text: $"($template)($attribution)"}]
       let admitted = run-detect [detect "--apply" "--kind" ci-red] ((red-options) | insert rows {$REPO: {maintenance: issues, auto_admit: [ci-red]}})
-      assert equal $admitted.changes [$"gh issue create -R ($REPO) --title [factory:ci-red] main red at ($short) --body-file ($admitted.state)/bodies/upkeep-ci-red.md --label factory"]
+      assert equal $admitted.changes [$"gh issue create -R ($REPO) --title [factory:ci-red] main red at ($short) --body-file ($admitted.state)/bodies/upkeep-ci-red.md --label balrog"]
     }}
     {name: "detect --apply: with an app set up, the app opens the issue, and one it filed counts", run: {||
       let run = run-detect [detect "--apply" "--kind" ci-red] ((red-options) | insert state_text $APP_FILE)
@@ -965,7 +965,7 @@ def detect-cases []: nothing -> list<any> {
       let options = (red-options) | merge {rows: {$REPO: {maintenance: issues, auto_admit: [ci-red]}}, answers: [$refused]}
       let run = run-detect [detect "--apply" "--kind" ci-red] $options
       assert equal [$run.exit_code ($run.printed | get done) $run.detector.opened $run.detector.consecutive_errors] [1 [failed] [] 1]
-      assert ($run.calls | any {|call| $call ends-with "--label factory" })
+      assert ($run.calls | any {|call| $call ends-with "--label balrog" })
       assert str contains $run.detector.last_error "could not add label"
     }}
     {name: "detect --kind security: on a public repo an alert is reported and nothing public names it", run: {||
@@ -1099,8 +1099,8 @@ def weekly-cases []: nothing -> list<any> {
       ]
       let run = run-detect [detect "--check" "--kind" pins] {branches: {$REPO: $nodes}, worktrees: $worktrees}
       assert equal ($run.detector.counts | where repo == $REPO) [{repo: $REPO, stale_branches: 1, leftover_worktrees: 0}]
-      assert equal ($run.calls | where {|call| $call starts-with "orca bot item list --bot Munt Machine --status done,canceled" } | length) 1
-      assert ($run.calls | any {|call| $call starts-with "orca bot item list --bot Munt Machine --limit 100" })
+      assert equal ($run.calls | where {|call| $call starts-with "orca bot item list --bot The Balrog --status done,canceled" } | length) 1
+      assert ($run.calls | any {|call| $call starts-with "orca bot item list --bot The Balrog --limit 100" })
       assert ($run.calls | any {|call| $call starts-with "gh api graphql --paginate --slurp -f owner=octo-dev -f name=widgets -f query=" })
       let cut = {call: "orca worktree list", replies: [(accepted {worktrees: [], truncated: true})]}
       let failed = run-detect [detect "--check" "--kind" pins] {answers: [$cut]}
@@ -1171,13 +1171,13 @@ def weekly-cases []: nothing -> list<any> {
         {id: "repo-0::C:/Users/dev/widgets-job", repoId: repo-0, branch: "refs/heads/job", isMainWorktree: false}
       ]
       let answers = [
-        {call: "orca bot item list --bot Munt Machine --limit 100", replies: [(accepted {items: [{number: 9}]})]}
+        {call: "orca bot item list --bot The Balrog --limit 100", replies: [(accepted {items: [{number: 9}]})]}
         {call: "orca bot item show 9", replies: [(accepted $page)]}
       ]
       let run = run-detect [detect "--check" "--kind" pins] {worktrees: $worktrees, answers: $answers}
       assert equal [$run.exit_code $run.printed.0.failed] [1 0] $run.stderr
       assert ($run.calls | any {|call| $call starts-with "orca bot item show 9" })
-      assert not ($run.calls | any {|call| $call starts-with "orca bot item list --bot Munt Machine --status done,canceled" })
+      assert not ($run.calls | any {|call| $call starts-with "orca bot item list --bot The Balrog --status done,canceled" })
     }}
     {name: "detect --kind pins: a github pin in an untracked file, and a pin in a file with a local change, are left out", run: {||
       let options = {
@@ -1284,8 +1284,8 @@ def digest-answers [open: record = {}, closed: record = {}]: nothing -> list<any
     {number: ($number | into int), closedAt: (do $milliseconds $item.closed_at), updatedAt: (do $milliseconds $item.closed_at)}
   }
   [
-    {call: "orca bot item list --bot Munt Machine --status done,canceled", replies: [(accepted {items: $closed_rows})]}
-    {call: "orca bot item list --bot Munt Machine --limit 100", replies: [(accepted {items: (($open | columns | each {|number| {number: ($number | into int), title: "Mend it"} }) ++ [{number: 4, title: "Factory digest"}])})]}
+    {call: "orca bot item list --bot The Balrog --status done,canceled", replies: [(accepted {items: $closed_rows})]}
+    {call: "orca bot item list --bot The Balrog --limit 100", replies: [(accepted {items: (($open | columns | each {|number| {number: ($number | into int), title: "Mend it"} }) ++ [{number: 4, title: "Factory digest"}])})]}
     {call: "orca bot item show 4", replies: [(item-show 4 {title: "Factory digest"})]}
     ...$shows
     {call: "orca bot item comment 4 ", replies: [(accepted {comment: {id: e900}})]}
@@ -1505,7 +1505,7 @@ def digest-cases []: nothing -> list<any> {
       ] $run.stderr
     }}
     {name: "digest: with no Factory digest item, a recorded failure and no comment", run: {||
-      let answers = [{call: "orca bot item list --bot Munt Machine --limit 100", replies: [(accepted {items: []})]}]
+      let answers = [{call: "orca bot item list --bot The Balrog --limit 100", replies: [(accepted {items: []})]}]
       let last = {digest_at: "2026-01-05T08:30:00+00:00", consecutive_errors: 1}
       let run = run-digest [digest] {answers: $answers, state_files: {"upkeep/digest.json": $last}}
       assert equal [$run.exit_code $run.printed] [1 [{posted: false, reason: "no open item is titled Factory digest"}]]

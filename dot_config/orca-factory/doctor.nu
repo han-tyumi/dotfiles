@@ -45,8 +45,7 @@ def require-policy [context: record]: nothing -> record {
 }
 
 def bot-folder [context: record]: nothing -> string {
-  let slug = (require-policy $context).factory.bot | lowercase | str replace --all " " "-"
-  $"($context.home)/.orca/bots/($slug)"
+  $"($context.home)/.orca/bots/((require-policy $context).factory.bot_folder)"
 }
 
 # Every target chezmoi manages, with forward slashes.

@@ -97,13 +97,13 @@ def run-intake [arguments: list<string>, options: record = {}]: nothing -> recor
     }
     let open_rows = $rows | where {|row| $row.status not-in [done canceled] }
     [
-      {call: $"orca bot item list --bot Munt Machine --link ($url) --all", replies: [(accepted {items: $rows})]}
-      {call: $"orca bot item list --bot Munt Machine --link ($url)", replies: [(accepted {items: $open_rows})]}
+      {call: $"orca bot item list --bot The Balrog --link ($url) --all", replies: [(accepted {items: $rows})]}
+      {call: $"orca bot item list --bot The Balrog --link ($url)", replies: [(accepted {items: $open_rows})]}
     ]
   } | flatten
   let viewed = $issues | get url | append ($views | columns) | uniq | where {|url| (issue-place $url) != null } | each {|url|
     let place = issue-place $url
-    let view = $views | get -o $url | default {state: OPEN, labels: [factory]}
+    let view = $views | get -o $url | default {state: OPEN, labels: [balrog]}
     {
       call: $"gh issue view ($place.number) -R ($place.repo) --json labels,state"
       replies: [(reply ({state: $view.state, labels: ($view.labels | each {|name| {name: $name} })} | to json))]
@@ -113,7 +113,7 @@ def run-intake [arguments: list<string>, options: record = {}]: nothing -> recor
     ...$linked
     ...$viewed
     ...($jobs | enumerate | each {|entry| {call: $"orca bot item show (101 + $entry.index) --json", replies: [(job-page (101 + $entry.index) $entry.item)]} })
-    {call: "orca bot item list --bot Munt Machine --limit 100", replies: [(accepted {items: ($job_numbers | each {|number| {number: $number} })})]}
+    {call: "orca bot item list --bot The Balrog --limit 100", replies: [(accepted {items: ($job_numbers | each {|number| {number: $number} })})]}
     {call: "orca repo list", replies: [(repo-list [$REPO $NO_INTAKE_REPO $EXCLUDED_REPO "octo-dev/unlisted"])]}
     {call: "gh api user", replies: [(reply "octo-dev\n")]}
     {call: "gh search issues", replies: [(reply ($issues | to json))]}
@@ -172,7 +172,7 @@ def stand-in-cases []: nothing -> list<any> {
 
 def helper-cases []: nothing -> list<any> {
   let now = 2026-01-05T12:00:00+00:00
-  let facts = {state: OPEN, labels: [factory-claimed], items: [], intake_label: factory, claimed_label: factory-claimed, now: $now}
+  let facts = {state: OPEN, labels: [balrog-claimed], items: [], intake_label: balrog, claimed_label: balrog-claimed, now: $now}
   let claim = {claimed_at: ($now - 3hr), requeues: 0, dropped: false}
   [
     {name: "select-issues: only the listed repos, whatever their case", run: {||
@@ -215,11 +215,11 @@ def helper-cases []: nothing -> list<any> {
       assert equal (requeue-action $claim ($facts | update state closed)) remove
       let dropped = $claim | update dropped true
       assert equal (requeue-action $dropped $facts) keep
-      assert equal (requeue-action $dropped ($facts | update labels [factory])) remove
+      assert equal (requeue-action $dropped ($facts | update labels [balrog])) remove
       assert equal (requeue-action $dropped ($facts | update labels [])) remove
     }}
     {name: "requeue-action: an issue put back waits for a new claim and is not put back again", run: {||
-      assert equal (requeue-action ($claim | update requeues 1) ($facts | update labels [factory])) keep
+      assert equal (requeue-action ($claim | update requeues 1) ($facts | update labels [balrog])) keep
     }}
     {name: "requeue-action: an issue with neither label is forgotten 2 hours after its claim", run: {||
       assert equal (requeue-action $claim ($facts | update labels [])) remove
@@ -235,7 +235,7 @@ def helper-cases []: nothing -> list<any> {
     }}
     {name: "requeue-action: a dropped claim whose issue the owner labelled again is forgotten", run: {||
       let dropped = $claim | update dropped true
-      assert equal (requeue-action $dropped ($facts | update labels [factory-claimed factory])) remove
+      assert equal (requeue-action $dropped ($facts | update labels [balrog-claimed balrog])) remove
       assert equal (requeue-action $dropped $facts) keep
     }}
   ]
@@ -279,19 +279,19 @@ def check-cases []: nothing -> list<any> {
     {name: "check: only this machine's own claims are put back", run: {||
       let own = issue-url 5
       let run = run-intake [check] {
-        issues: [], views: {$own: {state: OPEN, labels: [factory-claimed]}}, intake: {claims: {$own: (claim-of 3hr)}}
+        issues: [], views: {$own: {state: OPEN, labels: [balrog-claimed]}}, intake: {claims: {$own: (claim-of 3hr)}}
       }
-      assert equal $run.changes ["gh issue edit 5 -R octo-dev/widgets --remove-label factory-claimed --add-label factory"]
+      assert equal $run.changes ["gh issue edit 5 -R octo-dev/widgets --remove-label balrog-claimed --add-label balrog"]
       assert equal ($run.intake.claims | get $own | get requeues) 1
       assert equal ($run.calls | where {|call| $call starts-with "gh issue view" }) ["gh issue view 5 -R octo-dev/widgets --json labels,state"]
-      let young = run-intake [check] {issues: [], views: {$own: {state: OPEN, labels: [factory-claimed]}}, intake: {claims: {$own: (claim-of 1hr)}}}
+      let young = run-intake [check] {issues: [], views: {$own: {state: OPEN, labels: [balrog-claimed]}}, intake: {claims: {$own: (claim-of 1hr)}}}
       assert equal $young.changes []
       assert equal ($young.intake.claims | get $own | get requeues) 0
     }}
     {name: "check: a claim put back twice is dropped and its label left as it is", run: {||
       let own = issue-url 5
       let run = run-intake [check] {
-        issues: [], views: {$own: {state: OPEN, labels: [factory-claimed]}}, intake: {claims: {$own: (claim-of 3hr {requeues: 2})}}
+        issues: [], views: {$own: {state: OPEN, labels: [balrog-claimed]}}, intake: {claims: {$own: (claim-of 3hr {requeues: 2})}}
       }
       assert equal $run.changes []
       assert equal ($run.intake.claims | get $own) (claim-of 3hr {requeues: 2, dropped: true} | update claimed_at ($run.intake.claims | get $own | get claimed_at))
@@ -299,15 +299,15 @@ def check-cases []: nothing -> list<any> {
     {name: "check: a claim whose only linking item is closed, or whose issue is closed, is removed and not put back", run: {||
       let own = issue-url 5
       let closed_item = run-intake [check] {
-        issues: [], links: {$own: [done]}, views: {$own: {state: OPEN, labels: [factory-claimed]}}, intake: {claims: {$own: (claim-of 3hr)}}
+        issues: [], links: {$own: [done]}, views: {$own: {state: OPEN, labels: [balrog-claimed]}}, intake: {claims: {$own: (claim-of 3hr)}}
       }
       assert equal [$closed_item.changes ($closed_item.intake.claims)] [[] {}]
       let closed_issue = run-intake [check] {
-        issues: [], views: {$own: {state: CLOSED, labels: [factory-claimed]}}, intake: {claims: {$own: (claim-of 3hr)}}
+        issues: [], views: {$own: {state: CLOSED, labels: [balrog-claimed]}}, intake: {claims: {$own: (claim-of 3hr)}}
       }
       assert equal [$closed_issue.changes ($closed_issue.intake.claims)] [[] {}]
       let started = run-intake [check] {
-        issues: [], links: {$own: [in-progress]}, views: {$own: {state: OPEN, labels: [factory-claimed]}}, intake: {claims: {$own: (claim-of 3hr)}}
+        issues: [], links: {$own: [in-progress]}, views: {$own: {state: OPEN, labels: [balrog-claimed]}}, intake: {claims: {$own: (claim-of 3hr)}}
       }
       assert equal [$started.changes ($started.intake.claims | columns)] [[] [$own]]
     }}
@@ -345,7 +345,7 @@ def check-cases []: nothing -> list<any> {
     {name: "check: a dry run puts nothing back and writes nothing", run: {||
       let own = issue-url 5
       let state = {claims: {$own: (claim-of 3hr)}}
-      let run = run-intake [check "--dry-run"] {issues: [], views: {$own: {state: OPEN, labels: [factory-claimed]}}, intake: $state}
+      let run = run-intake [check "--dry-run"] {issues: [], views: {$own: {state: OPEN, labels: [balrog-claimed]}}, intake: $state}
       assert equal $run.changes []
       assert equal $run.intake $state
       assert str contains $run.stderr "Would run: "
@@ -356,11 +356,11 @@ def check-cases []: nothing -> list<any> {
       let run = run-intake [check] {
         issues: []
         answers: [{call: "gh issue view 5 ", replies: [(reply "" 1 "HTTP 502\n")]}]
-        views: {$other: {state: OPEN, labels: [factory-claimed]}}
+        views: {$other: {state: OPEN, labels: [balrog-claimed]}}
         intake: {claims: {$unread: (claim-of 3hr), $other: (claim-of 3hr)}, consecutive_errors: 1, failing: check}
       }
       assert equal $run.exit_code 1 $run.stderr
-      assert equal $run.changes ["gh issue edit 6 -R octo-dev/widgets --remove-label factory-claimed --add-label factory"]
+      assert equal $run.changes ["gh issue edit 6 -R octo-dev/widgets --remove-label balrog-claimed --add-label balrog"]
       assert equal [($run.intake.claims | get $unread | get requeues) ($run.intake.claims | get $other | get requeues)] [0 1]
       assert equal [$run.intake.consecutive_errors $run.intake.failing] [2 check]
       assert str contains $run.intake.last_error $"($unread): gh issue view 5 -R octo-dev/widgets failed: HTTP 502"
@@ -368,7 +368,7 @@ def check-cases []: nothing -> list<any> {
     }}
     {name: "check: a claim whose job has not made its item yet holds a slot for 2 hours", run: {||
       let own = issue-url 9
-      let views = {$own: {state: OPEN, labels: [factory-claimed]}}
+      let views = {$own: {state: OPEN, labels: [balrog-claimed]}}
       let pending = run-intake [check] {jobs: [in-progress], views: $views, intake: {claims: {$own: (claim-of 1hr)}}}
       assert equal [$pending.exit_code $pending.printed.0.free] [1 0]
       let started = run-intake [check] {jobs: [in-progress], views: $views, links: {$own: [in-progress]}, intake: {claims: {$own: (claim-of 1hr)}}}
@@ -376,7 +376,7 @@ def check-cases []: nothing -> list<any> {
       let earlier_run = {status: done, closed_at: ((date now) - 1day)}
       let rerun = run-intake [check] {jobs: [in-progress], views: $views, links: {$own: [$earlier_run]}, intake: {claims: {$own: (claim-of 1hr)}}}
       assert equal $rerun.printed.0.free 0
-      let old = run-intake [check] {jobs: [in-progress], views: {$own: {state: OPEN, labels: [factory]}}, intake: {claims: {$own: (claim-of 3hr)}}}
+      let old = run-intake [check] {jobs: [in-progress], views: {$own: {state: OPEN, labels: [balrog]}}, intake: {claims: {$own: (claim-of 3hr)}}}
       assert equal $old.printed.0.free 1
       let dropped = run-intake [check] {jobs: [in-progress], views: $views, intake: {claims: {$own: (claim-of 1hr {dropped: true})}}}
       assert equal $dropped.printed.0.free 1
@@ -385,14 +385,14 @@ def check-cases []: nothing -> list<any> {
       let own = issue-url 5
       let earlier_run = {status: done, closed_at: ((date now) - 1day)}
       let run = run-intake [check] {
-        issues: [], links: {$own: [$earlier_run]}, views: {$own: {state: OPEN, labels: [factory-claimed]}}, intake: {claims: {$own: (claim-of 1hr)}}
+        issues: [], links: {$own: [$earlier_run]}, views: {$own: {state: OPEN, labels: [balrog-claimed]}}, intake: {claims: {$own: (claim-of 1hr)}}
       }
       assert equal [$run.changes ($run.intake.claims | columns)] [[] [$own]]
     }}
     {name: "check: a dropped claim is forgotten once the owner labels the issue again", run: {||
       let own = issue-url 5
       let run = run-intake [check] {
-        issues: [], views: {$own: {state: OPEN, labels: [factory-claimed factory]}}, intake: {claims: {$own: (claim-of 9hr {requeues: 2, dropped: true})}}
+        issues: [], views: {$own: {state: OPEN, labels: [balrog-claimed balrog]}}, intake: {claims: {$own: (claim-of 9hr {requeues: 2, dropped: true})}}
       }
       assert equal [$run.changes $run.intake.claims] [[] {}]
     }}
@@ -413,8 +413,8 @@ def claim-cases []: nothing -> list<any> {
       let body_file = $"($run.state)/handoffs/octo-dev-widgets-5.md"
       assert equal $run.printed [{repo: $REPO, number: 5, body_file: $body_file, sent: true}]
       assert equal $run.changes [
-        "gh issue edit 5 -R octo-dev/widgets --remove-label factory --add-label factory-claimed"
-        $"orca orchestration send --to bot:Munt Machine --chat new --type handoff --subject Job: octo-dev/widgets#5 --body-file ($body_file) --json"
+        "gh issue edit 5 -R octo-dev/widgets --remove-label balrog --add-label balrog-claimed"
+        $"orca orchestration send --to bot:The Balrog --chat new --type handoff --subject Job: octo-dev/widgets#5 --body-file ($body_file) --json"
       ]
       assert equal (open --raw $body_file) (handoff-body {repo: $REPO, issue: (issue-url 5)})
       assert equal (handoff-record (open --raw $body_file)) {repo: $REPO, source: (issue-url 5), request_file: null, previous: null}
@@ -442,15 +442,15 @@ def claim-cases []: nothing -> list<any> {
       let run = run-intake [claim "--send"] {issues: [(issue 5) (issue 6)], links: {(issue-url 5): [in-progress]}, jobs: [planned]}
       assert equal ($run.printed | get number) [6]
       assert equal ($run.changes | where {|call| $call starts-with "gh issue edit" }) [
-        "gh issue edit 5 -R octo-dev/widgets --remove-label factory --add-label factory-claimed"
-        "gh issue edit 6 -R octo-dev/widgets --remove-label factory --add-label factory-claimed"
+        "gh issue edit 5 -R octo-dev/widgets --remove-label balrog --add-label balrog-claimed"
+        "gh issue edit 6 -R octo-dev/widgets --remove-label balrog --add-label balrog-claimed"
       ]
       assert equal ($run.intake.claims | columns) [(issue-url 6)]
     }}
     {name: "claim: an issue that is closed, unlabelled or claimed when read again is skipped", run: {||
       let views = {
-        (issue-url 5): {state: CLOSED, labels: [factory]}, (issue-url 6): {state: OPEN, labels: []}
-        (issue-url 7): {state: OPEN, labels: [factory factory-claimed]}
+        (issue-url 5): {state: CLOSED, labels: [balrog]}, (issue-url 6): {state: OPEN, labels: []}
+        (issue-url 7): {state: OPEN, labels: [balrog balrog-claimed]}
       }
       let claims = {(issue-url 7): (claim-of 1hr)}
       let run = run-intake [claim "--send"] {issues: [(issue 5) (issue 6) (issue 7)], views: $views, intake: {claims: $claims}, jobs: []}
@@ -534,10 +534,10 @@ def claim-cases []: nothing -> list<any> {
       assert equal [($failed.intake.claims | get (issue-url 5)) $failed.intake.day] [$earlier {date: (today), count: 3}]
     }}
     {name: "claim: an issue carrying both labels is taken while no live claim names it", run: {||
-      let both = {(issue-url 5): {state: OPEN, labels: [factory-claimed factory]}}
+      let both = {(issue-url 5): {state: OPEN, labels: [balrog-claimed balrog]}}
       let fresh = run-intake [claim "--send"] {views: $both}
       assert equal ($fresh.printed | get number) [5]
-      assert equal ($fresh.changes | first) "gh issue edit 5 -R octo-dev/widgets --remove-label factory --add-label factory-claimed"
+      assert equal ($fresh.changes | first) "gh issue edit 5 -R octo-dev/widgets --remove-label balrog --add-label balrog-claimed"
       let after_drop = run-intake [claim "--send"] {views: $both, intake: {claims: {(issue-url 5): (claim-of 9hr {requeues: 2, dropped: true})}}}
       assert equal ($after_drop.intake.claims | get (issue-url 5) | reject claimed_at) {requeues: 0, dropped: false}
       let live = run-intake [claim "--send"] {views: $both, intake: {claims: {(issue-url 5): (claim-of 1hr)}}, jobs: []}
@@ -551,7 +551,7 @@ def claim-cases []: nothing -> list<any> {
       let run = run-intake [claim "--send"] {files: $APP_FILE, issues: [(issue 5) (issue 6)], answers: $answers}
       assert equal ($run.printed | get number | sort) [5 6] $run.stderr
       assert equal (calls-as-app $run.folder | sort) ([5 6] | each {|number|
-        $"token-for-octo-dev/widgets: gh issue edit ($number) -R octo-dev/widgets --remove-label factory --add-label factory-claimed"
+        $"token-for-octo-dev/widgets: gh issue edit ($number) -R octo-dev/widgets --remove-label balrog --add-label balrog-claimed"
       })
       let plain = run-intake [claim "--send"]
       assert equal ($plain.calls | where $it starts-with "gh search issues" | length) 1
