@@ -8,7 +8,7 @@ review reads it. A row changes only by the owner's one-line edit to the policy t
 
 ```toml
 checked = 2026-12-23
-orca = "1.4.320"
+orca = "1.4.322"
 claude = "2.1.356 (Claude Code)"
 ids = ["claude-haiku-5-5"]
 series = ["local|claude|default|weekly", "local|claude|default|fableWeekly"]
