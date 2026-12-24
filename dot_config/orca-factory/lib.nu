@@ -4466,8 +4466,8 @@ export def event-owner [orca: string, gh: string]: nothing -> any {
 # The one rule of `Factory events`: the owner reviewed a pull request, or closed or merged
 # one. Orca keeps a single webhook rule for an automation, so the owner is matched as the
 # event's sender, which both kinds have. Whoever holds the automation's URL can send any text,
-# so it picks only the action, whose words the rule itself bounds. It names no repo: a repo
-# joins when its webhook is given that URL.
+# so it picks only the action, whose words the rule itself bounds. It names no repo: a
+# repo joins when the GitHub App's webhook, or one of its own, sends to that URL.
 def event-rule [owner: string]: nothing -> record {
   {
     source: webhook, event: call

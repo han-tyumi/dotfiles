@@ -281,7 +281,8 @@ worktrees, and brings you each finished pull request to approve or to merge your
   commits, pushes, PRs and comments are the app's (`<slug>[bot]`), through `as-bot`.
   Merges, and the issues and chats you write, stay yours. The app is a private one on
   your account, with write access to contents, issues, pull requests, actions and
-  workflows, no webhook, and installed on the factory's repos only. Its two files go in
+  workflows, and installed on the factory's repos only. Its webhook is optional (see
+  **GitHub events** below). Its two files go in
   `~/.local/state/orca-factory/app/`, by hand and never in this repo: `app.json`
   (`{"slug", "client_id", "bot_id"}`, where `bot_id` is the `id` that
   `gh api 'users/<slug>[bot]'` prints) and `key.pem`, the private key. Without
@@ -300,11 +301,14 @@ worktrees, and brings you each finished pull request to approve or to merge your
   seconds through `Factory events`, the automation `provision.nu` writes on a machine signed
   in to Orca Cloud. It is started by your own reviews, merges and closes, and the script
   then reads GitHub itself. To set it up: `orca auth login`, run `provision.nu`, and enable
-  the automation, which is written disabled. Then each repo joins by a webhook of its own
-  (Settings → Webhooks): the URL from **Copy URL** on the automation's card in Orca,
-  content type `application/json`, no secret, and only the events "Pull requests" and "Pull
-  request reviews". The URL is a secret, is this machine's own, and stays the same until the
-  automation is deleted.
+  the automation, which is written disabled. Then turn on
+  the app's own webhook, which covers every repo it is installed on: in the app's settings,
+  the URL from **Copy URL** on the automation's card in Orca and no secret, and under
+  "Permissions & events" only the events "Pull request" and "Pull request review". The URL is
+  a secret, is this machine's own, and stays the same until the automation is deleted. The
+  app holds one URL, so a second machine, or one without the app, needs a webhook in each
+  repo's settings instead, with content type `application/json` and the same two events. A
+  repo with both starts the automation twice for each event.
 - **Your side** — the digest is posted on the `Factory digest` item when something
   changed since the last one, and on the week's first run; the factory's own asks
   arrive on the `Factory health` item. `nu ~/.config/orca-factory/upkeep.nu hold on`
