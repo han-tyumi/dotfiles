@@ -408,6 +408,8 @@ def routing-cases []: nothing -> list<any> {
     ["plan job" plan job false [claude opus high]]
     ["plan epic" plan epic false [claude fable high]]
     ["plan epic on its fallback" plan epic true [claude opus xhigh]]
+    ["plan rethink" plan rethink false [claude fable high]]
+    ["plan rethink on its fallback" plan rethink true [claude opus high]]
     ["review light" review light false [claude sonnet high]]
     ["review deep" review deep false [claude opus high]]
     ["review risk" review risk false [claude fable high]]
@@ -846,6 +848,27 @@ def state-cases []: nothing -> list<any> {
       ]
       assert equal $state.classified_row routine
     }}
+    {name: "parse-state: a pass whose reviewer was sent on is still a round, and starts the count of polishes", run: {||
+      let polished = [...$PASSED_WITH_SHOULD "dispatch k=3 role=implement row=standard"]
+      let sent_on = build-state [...$polished ($DONE | str replace k=1 k=3) "followup n=1 kind=rereview to=review k=2"]
+      assert equal [$sent_on.verdicts ($sent_on.rounds | get verdict)] [[] [pass]]
+      assert equal [(build-state $polished).caps.polish.used $sent_on.caps.polish.used] [1 1]
+    }}
+    {name: "parse-state: the work after a rethink is no escalation, and no polish until it was judged", run: {||
+      let rethinking = build-state [...$PASSED_WITH_SHOULD "dispatch k=3 role=plan row=rethink"]
+      assert equal [$rethinking.rethink.k $rethinking.rethought] [3 false]
+      let restarted = [
+        ...$PASSED_WITH_SHOULD "dispatch k=3 role=plan row=rethink" "dispatch k=4 role=implement row=routine"
+      ]
+      let state = build-state $restarted
+      assert equal [$state.rethought $state.escalated $state.classified_row $state.caps.polish.used] [true false routine 0]
+      let replaced = [...$restarted "dispatch k=5 role=implement row=routine"]
+      assert equal (build-state $replaced).caps.polish.used 0
+      let judged = [...$replaced "followup n=1 kind=rereview to=review k=2" ($PASSED_WITH_SHOULD | last)]
+      assert equal (build-state [...$judged "dispatch k=6 role=implement row=routine"]).caps.polish.used 1
+      let planned = build-state [$JOB "dispatch k=1 role=plan row=job" "dispatch k=2 role=implement row=standard"]
+      assert equal [$planned.rethink $planned.rethought] [null false]
+    }}
     {name: "parse-state: a planner's retry does not make the job escalated", run: {||
       let state = build-state [
         $JOB "dispatch k=1 role=plan row=job" "escalation k=2 fail=none" "dispatch k=2 role=plan row=job"
@@ -1145,6 +1168,10 @@ const RECLASSIFIED = "report k=1 role=implement class=RECLASSIFY%20complex"
 const ESCALATED = ["escalation k=2 fail=model" "dispatch k=2 role=implement row=complex"]
 const FIXING = "followup n=1 kind=fix to=implement k=1"
 const CHANGED_TWICE = [...$FAULTED $FIXING $DONE "followup n=2 kind=rereview to=review k=2" $CHANGES]
+const RETHINKING = [...$CHANGED_TWICE "dispatch k=3 role=plan row=rethink"]
+const RETHOUGHT = [...$RETHINKING "report k=3 role=plan path=C:/work/3-plan.md recommend=routine slices=0"]
+const RESTARTING = [...$RETHOUGHT "dispatch k=4 role=implement row=standard"]
+const RESTARTED = [...$RESTARTING "report k=4 role=implement path=C:/work/4-implement.md"]
 const COMPLEX = [$JOB "dispatch k=1 role=implement row=complex" $PR]
 const ROUTINE = [$JOB "dispatch k=1 role=implement row=routine" $PR $DONE]
 
@@ -1195,6 +1222,34 @@ def transition-cases []: nothing -> list<any> {
   let polished = [...$PASSED_WITH_SHOULD "followup n=1 kind=polish to=implement k=1" $DONE]
   let passed_again = [...$polished "followup n=2 kind=rereview to=review k=2" $"($PASS) should=1"]
   let polished_again = [...$passed_again "followup n=3 kind=polish to=implement k=1" $DONE]
+  let passed_thrice = [...$polished_again "followup n=4 kind=rereview to=review k=2" $"($PASS) should=1"]
+  let passes_rethought = [...$passed_thrice ...($RESTARTED | skip ($CHANGED_TWICE | length))]
+  let rethink = {action: start, role: plan, row: rethink, hint: "rethink C:/work/1-implement.md, C:/work/2-review.md"}
+  let rethink_blocked = "report k=3 role=plan path=C:/work/3-plan.md outcome=blocked"
+  let escalated_twice = [
+    ...$IMPLEMENTING $BLOCKED ...$ESCALATED $PR ($DONE | str replace k=1 k=2) "dispatch k=3 role=review row=deep"
+    ($CHANGES | str replace k=2 k=3) "followup n=1 kind=fix to=implement k=2" ($DONE | str replace k=1 k=2)
+    "followup n=2 kind=rereview to=review k=3" ($CHANGES | str replace k=2 k=3)
+  ]
+  let restart = {action: start, role: implement, row: standard, hint: "C:/work/3-plan.md"}
+  let restart_blocked = "report k=4 role=implement path=C:/work/4-implement.md outcome=blocked"
+  let blocked_after = [...$RETHOUGHT "dispatch k=4 role=implement row=complex" $restart_blocked]
+  let resumed_after = [...$blocked_after ...(asked blocked Resume)]
+  let stopped = {states: {ctx_1: stopped}}
+  let small = [$JOB "dispatch k=1 role=implement row=routine"]
+  let outgrown = "report k=1 role=implement path=C:/work/1-implement.md class=RECLASSIFY%20standard"
+  let outgrown_planning = [...$small $outgrown "dispatch k=2 role=plan row=job"]
+  let outgrown_plan = "report k=2 role=plan path=C:/work/2-plan.md recommend=standard slices=0"
+  let outgrown_start = {action: start, role: implement, row: standard, hint: "C:/work/2-plan.md"}
+  let fix = {action: followup, to: implement, kind: fix}
+  let replace_for_polish = {action: start, role: implement, row: standard, hint: "polish C:/work/2-review.md"}
+
+  # The steps of a job whose two workers came after `count` others.
+  let after_others = {|count, steps|
+    let others = if $count == 0 { [] } else { 1..$count | each {|k| $"dispatch k=($k) role=investigate row=any" } }
+    [$JOB ...$others ...($steps | skip 1 | str replace k=2 $"k=($count + 2)" | str replace k=1 $"k=($count + 1)")]
+  }
+  let changed_after = [...$RESTARTED "followup n=3 kind=rereview to=review k=2" $CHANGES]
   let rereviewed = 1..6 | each {|n| [$"followup n=($n) kind=rereview to=review k=2" ($PASSED_WITH_SHOULD | last)] } | flatten
   let answered_late = [
     ...$PASSED ...(1..5 | each {|n| [$"followup n=($n) kind=rereview to=review k=2" $PASS] } | flatten)
@@ -1243,7 +1298,8 @@ def transition-cases []: nothing -> list<any> {
     ["a blocked implementer after an escalation" [...$IMPLEMENTING $BLOCKED ...$ESCALATED "report k=2 role=implement outcome=blocked"] {} {action: ask, code: blocked}]
     ["a blocked planner" [...$PLANNING "report k=1 role=plan outcome=blocked"] {} {action: ask, code: blocked}]
     ["a blocked reviewer" [...$REVIEWED "report k=2 role=review outcome=blocked verdict=none"] {} {action: ask, code: blocked}]
-    ["a blocked planner with a note" [...$PLANNING $NOTE "report k=1 role=plan outcome=blocked"] {} {action: start, role: plan, row: job}]
+    ["a blocked planner with an older note" [...$PLANNING $NOTE "report k=1 role=plan outcome=blocked"] {} {action: ask, code: blocked}]
+    ["a blocked planner with a newer note" [...$PLANNING "report k=1 role=plan outcome=blocked" $NOTE] {} {action: start, role: plan, row: job}]
     ["a plan" $PLANNED {} {action: start, role: implement, row: standard, hint: "C:/work/1-plan.md"}]
     ["a plan of one pull request" [...$PLANNING ($PLAN | str replace slices=0 slices=1)] {} {action: start, role: implement, row: standard, hint: "C:/work/1-plan.md"}]
     ["a plan of several pull requests" $oversized {} {action: ask, code: blocked}]
@@ -1259,6 +1315,13 @@ def transition-cases []: nothing -> list<any> {
     ["an investigation that asks for a fix" [...$INVESTIGATING ($NOT_FIXED | str replace fix=no fix=yes)] {} {action: start, role: implement, row: routine, hint: "C:/work/1-investigate.md"}]
     ["a consult's investigation" [$CONSULT ...($INVESTIGATING | skip 1) $NOT_FIXED] {} {action: ask, code: consult}]
     ["a RECLASSIFY" [...$IMPLEMENTING $RECLASSIFIED] {} {action: start, role: implement, row: complex}]
+    ["a small job that turns out to be bigger" [...$small $outgrown] {} {action: start, role: plan, row: job, hint: "C:/work/1-implement.md"}]
+    ["a small job that turns out to be another small one" [...$small ($outgrown | str replace "%20standard" "%20trivial")] {} {action: start, role: implement, row: trivial}]
+    ["a planned small job that turns out to be bigger" [...$PLANNED "dispatch k=2 role=implement row=routine" ($outgrown | str replace k=1 k=2)] {} {action: start, role: implement, row: standard}]
+    ["a note while that planner works" [...$outgrown_planning $NOTE] {states: {ctx_2: working}} {action: wait-worker}]
+    ["that planner's plan, with an older note" [...$outgrown_planning $NOTE $outgrown_plan] {} $outgrown_start]
+    ["that planner's plan, with a newer note" [...$outgrown_planning $outgrown_plan $NOTE] {} $outgrown_start]
+    ["that planner, blocked until the owner's words" [...$outgrown_planning "report k=2 role=plan outcome=blocked" ...(asked blocked "Only the parser") $NOTE] {} {action: start, role: plan, row: job}]
     ["a second RECLASSIFY" [...$IMPLEMENTING $RECLASSIFIED "dispatch k=2 role=implement row=complex" "report k=2 role=implement class=RECLASSIFY%20standard"] {} {action: ask, code: blocked}]
     ["a finished change" $IMPLEMENTED {} $review]
     ["a routine change over 16 files" $ROUTINE {pr: {changed_files: 16}} {action: ask, code: scope}]
@@ -1276,9 +1339,38 @@ def transition-cases []: nothing -> list<any> {
     ["the first changes" $FAULTED {} {action: followup, to: implement, kind: fix}]
     ["the first changes, answered with nothing pushed" [...$FAULTED $FIXING $DONE] {} $rereview]
     ["the first changes, answered with a new head" [...$FAULTED $FIXING $DONE] {pr: {head: $NEW_SHA}} $rereview]
-    ["the second changes" $CHANGED_TWICE {} ($escalate | insert hint $REVIEW_REPORT)]
-    ["the second changes on the top row" [...$COMPLEX ...($CHANGED_TWICE | skip 3)] {} {action: ask, code: changes}]
-    ["the third changes" [...$CHANGED_TWICE "escalation k=3 fail=model" "dispatch k=3 role=implement row=complex" $CHANGES] {} {action: ask, code: changes}]
+    ["the second changes" $CHANGED_TWICE {} $rethink]
+    ["the second changes, for an implementer that was escalated" $escalated_twice {} ($rethink | update hint "rethink C:/work/report.md, C:/work/1-implement.md, C:/work/2-review.md")]
+    ["the second changes, when the implementer has ended" $CHANGED_TWICE $stopped $rethink]
+    ["the second changes, with three dispatches left" (do $after_others 3 $CHANGED_TWICE) {} $rethink]
+    ["the second changes, with two dispatches left" (do $after_others 4 $CHANGED_TWICE) {} {action: ask, code: changes}]
+    ["changes after a pass, which were not the first" [...$FAULTED $FIXING $DONE "followup n=2 kind=rereview to=review k=2" ($PASSED_WITH_SHOULD | last) "followup n=3 kind=polish to=implement k=1" $DONE "followup n=4 kind=rereview to=review k=2" $CHANGES] {} $fix]
+    ["the second changes, answered in a round more" [...$CHANGED_TWICE "followup n=3 kind=fix to=implement k=1" $DONE] {} $rereview]
+    ["a rethink at work" $RETHINKING {states: {ctx_3: working}} {action: wait-worker}]
+    ["a lost rethink" $RETHINKING {extra: {links: ((build-item $RETHINKING).links | where ref != ctx_3)}} $rethink]
+    ["a rethink at work when the owner merges" $RETHINKING {states: {ctx_3: working}, pr: {state: MERGED}} {action: close, how: merged}]
+    ["a rethink at work when the owner closes" $RETHINKING {states: {ctx_3: working}, pr: {state: CLOSED}} {action: close, how: abandoned}]
+    ["a note while the rethink is silent" [...$RETHINKING $NOTE] {} {action: worker-silent, dispatch: ctx_3, role: plan, link: completed}]
+    ["a rethink that needs the owner" [...$RETHINKING $rethink_blocked] {} {action: ask, code: blocked}]
+    ["the same, after Resume" [...$RETHINKING $rethink_blocked ...(asked blocked Resume)] {} ($rethink | update hint $"($rethink.hint), C:/work/3-plan.md")]
+    ["the same, after the owner's words" [...$RETHINKING $rethink_blocked $NOTE] {} ($rethink | update hint $"($rethink.hint), C:/work/3-plan.md")]
+    ["a rethink that needs the owner, with an older note" [...$RETHINKING $NOTE $rethink_blocked] {} {action: ask, code: blocked}]
+    ["a finished rethink" $RETHOUGHT {} $restart]
+    ["a finished rethink that asks for a higher row" ($RETHOUGHT | str replace recommend=routine recommend=complex) {} ($restart | update row complex)]
+    ["a finished rethink, with a note" [...$RETHINKING $NOTE ($RETHOUGHT | last)] {} $restart]
+    ["the work after a rethink, with a new head" $RESTARTED {pr: {head: $NEW_SHA}} $rereview]
+    ["the work after a rethink, with nothing pushed" $RESTARTED {} $rereview]
+    ["the same, for a light reviewer" ($RESTARTED | str replace "role=review row=deep" "role=review row=light") {} $review]
+    ["a lost implementer after a rethink" $RESTARTING {extra: {links: ((build-item $RESTARTING).links | where ref != ctx_4)}} ($restart | reject hint)]
+    ["a blocked implementer after a rethink" [...$RESTARTING $restart_blocked] {} $escalate]
+    ["the same, on the top row" $blocked_after {} {action: ask, code: blocked}]
+    ["the same, after Resume" $resumed_after {} {action: start, role: implement, row: complex, hint: "blocked C:/work/4-implement.md"}]
+    ["the same, after Resume, when it had pushed" $resumed_after {pr: {head: $NEW_SHA}} $review]
+    ["a RECLASSIFY after a rethink" [...$RESTARTING ($outgrown | str replace k=1 k=4 | str replace "%20standard" "%20complex")] {} {action: start, role: implement, row: complex}]
+    ["a note to the implementer after a rethink" [...$RESTARTED $NOTE] {} $owner_followup]
+    ["the first changes after a rethink" $changed_after {} $fix]
+    ["the second changes after a rethink" [...$changed_after "followup n=4 kind=fix to=implement k=4" ($DONE | str replace k=1 k=4) "followup n=5 kind=rereview to=review k=2" $CHANGES] {} {action: ask, code: changes}]
+    ["a pass that left a should after a rethink" [...($changed_after | drop 1) ($PASSED_WITH_SHOULD | last)] {} $polish]
     ["a conflict" $PASSED {pr: {mergeable: CONFLICTING}} {action: followup, to: implement, kind: conflict}]
     ["the third conflict" [...$PASSED ...($checked_twice | str replace checks conflict)] {pr: {mergeable: CONFLICTING}} {action: ask, code: conflict}]
     ["failed checks" $PASSED $failed {action: followup, to: implement, kind: checks}]
@@ -1294,12 +1386,20 @@ def transition-cases []: nothing -> list<any> {
     ["a second pass that left a nit" [...$polished "followup n=2 kind=rereview to=review k=2" $"($PASS) nit=1"] {} $polish]
     ["the second round, with nothing pushed" $polished_again {} {action: land}]
     ["the second round, with a new head" $polished_again {pr: {head: $NEW_SHA}} $rereview]
-    ["a third pass that left a should" [...$polished_again "followup n=4 kind=rereview to=review k=2" $"($PASS) should=1"] {} {action: land}]
+    ["a third pass that left a should" $passed_thrice {} $rethink]
+    ["the same, before failed checks" $passed_thrice $failed $rethink]
+    ["the same, when the implementer has ended" $passed_thrice $stopped $rethink]
+    ["the same, with three dispatches left" (do $after_others 3 $passed_thrice) {} $rethink]
+    ["the same, with two dispatches left" (do $after_others 4 $passed_thrice) {} {action: land}]
+    ["the work after that rethink, with nothing pushed" $passes_rethought {} {action: land}]
+    ["the work after that rethink, passed with a nit" [...$passes_rethought "followup n=5 kind=rereview to=review k=2" $"($PASS) nit=1"] {} {action: land}]
     ["an implementer started after a pass that left a should" [...$PASSED_WITH_SHOULD "dispatch k=3 role=implement row=standard" ($DONE | str replace k=1 k=3)] {} {action: land}]
     ["the same, then a new pass that left a should" [...$PASSED_WITH_SHOULD "dispatch k=3 role=implement row=standard" ($DONE | str replace k=1 k=3) "followup n=1 kind=rereview to=review k=2" ($PASSED_WITH_SHOULD | last)] {} $polish]
     ["a nit that the owner was asked about at this head" [...$REVIEWED $"($PASS) nit=1" {ask: merge}] {} {action: wait-owner}]
     ["a nit that no review could follow" [...$PASSED_WITH_SHOULD ...($rereviewed | drop 1) $"($PASS) nit=1"] {} {action: land}]
-    ["a should whose implementer has ended" $PASSED_WITH_SHOULD {states: {ctx_1: stopped}} {action: land}]
+    ["a should whose implementer has ended" $PASSED_WITH_SHOULD $stopped $replace_for_polish]
+    ["the same, with two dispatches left" (do $after_others 4 $PASSED_WITH_SHOULD) {states: {ctx_5: stopped}} $replace_for_polish]
+    ["the same, with one dispatch left" (do $after_others 5 $PASSED_WITH_SHOULD) {states: {ctx_6: stopped}} {action: land}]
     ["a should that no review could follow" [...$PASSED_WITH_SHOULD ...$rereviewed] {} {action: land}]
     ["a should that the owner approved" [...$PASSED_WITH_SHOULD ...(asked merge Approve $"sha=($SHA)")] {answered: true} {action: land}]
     ["pending checks" $PASSED {pr: {checks: pending}} {action: wait}]
@@ -1559,7 +1659,7 @@ def value-of [flag: string]: list<string> -> any {
 
 def start-cases []: nothing -> list<any> {
   let first_start = {role: implement, row: standard}
-  let spent = 1..6 | each {|k| $"dispatch k=($k) role=implement row=standard" }
+  let spent = 1..8 | each {|k| $"dispatch k=($k) role=implement row=standard" }
   let held = {at: $START, used: 97, resets_at: ($START + 1day), points: []}
   let open_gate = {weekly: null, fable_weekly: {at: $START, used: 10, resets_at: null, points: []}, series: []}
   let refusals = [
@@ -1573,6 +1673,7 @@ def start-cases []: nothing -> list<any> {
     ["a first start under the weekly hold" [$JOB] $first_start {facts: {usage: {weekly: $held, fable_weekly: null, series: []}}} {exit: 11, reason: "weekly limit"}]
     ["a later start under the weekly hold" $IMPLEMENTED {role: review} {facts: {usage: {weekly: $held, fable_weekly: null, series: []}}} {exit: 0}]
     ["a review without a pull request" $IMPLEMENTING {role: review} {} {exit: 2, reason: "A review needs a recorded pull request."}]
+    ["a rethink without a pull request" $IMPLEMENTING {role: plan, row: rethink} {} {exit: 2, reason: "A rethink needs a recorded pull request."}]
     ["an unknown role" [$JOB] {role: paint, row: standard} {} {exit: 2, reason: "There is no role paint."}]
     ["--escalate for a reviewer" $FAULTED {role: review, escalate: true} {} {exit: 2, reason: "--escalate is for a job that had an implementer, and goes without --row."}]
     ["--escalate with a row" $FAULTED {role: implement, row: complex, escalate: true} {} {exit: 2}]
@@ -1583,7 +1684,7 @@ def start-cases []: nothing -> list<any> {
     ["a retry of a job without a worker" [$JOB] {role: implement, retry_of: ctx_1} {} {exit: 2}]
     ["a retry with a done-means" $IMPLEMENTING {role: implement, retry_of: ctx_1} {facts: {done_means: "It works."}} {exit: 2}]
     ["a retry of a live worker" $IMPLEMENTING {role: implement, retry_of: ctx_1} {states: {ctx_1: working}} {exit: 2}]
-    ["a retry when the dispatches are spent" [$JOB ...$spent] {role: implement, retry_of: ctx_6} {} {exit: 3, cap: dispatches}]
+    ["a retry when the dispatches are spent" [$JOB ...$spent] {role: implement, retry_of: ctx_8} {} {exit: 3, cap: dispatches}]
     ["a retry after an escalation" [...$IMPLEMENTING ...$ESCALATED] {role: implement, retry_of: ctx_2} {} {exit: 3, cap: escalation}]
     ["the plan row epic" [$JOB] {role: plan, row: epic} {} {exit: 13, part: "factory.nu start --role plan --row epic"}]
     ["a consult's planner" [$CONSULT] {role: plan, row: job} {} {exit: 13, part: "factory.nu open --kind consult"}]
@@ -1596,6 +1697,13 @@ def start-cases []: nothing -> list<any> {
   }
 
   $refusals ++ [
+    {name: "start-plan: the brief names the rethink it carries out, and marks it once that work was judged", run: {||
+      let line_of = {|steps| (plan-of $steps $first_start).brief | lines | where $it starts-with "Earlier report: " }
+      assert equal (do $line_of $RETHOUGHT) ["Earlier report: C:/work/3-plan.md"]
+      let judged = [...$RESTARTED "followup n=3 kind=rereview to=review k=2" $CHANGES]
+      assert equal (do $line_of $judged) ["Earlier report: C:/work/3-plan.md (carried out)"]
+      assert equal (do $line_of [...$PLANNED "dispatch k=2 role=implement row=standard" $PR]) ["Earlier report: C:/work/1-plan.md"]
+    }}
     {name: "start-plan: a first worker", run: {||
       let plan = plan-of [$JOB] $first_start
       assert equal $plan.argv [
@@ -1811,6 +1919,11 @@ def brief-header-cases []: nothing -> list<any> {
       let reviewer = header-of {role: review, pr_url: $PR_URL, branch: fix-parser} $named
       assert not (do $has_line $reviewer "Changelog:")
       assert not (do $has_line $reviewer "PR title:")
+    }}
+    {name: "brief-header: a rethink's pull request, which no other planner gets", run: {||
+      let planner = {role: plan, pr_url: $PR_URL, branch: fix-parser}
+      assert ($"PR: ($PR_URL)  Branch: fix-parser" in (header-of ($planner | insert row rethink)))
+      assert not (do $has_line (header-of ($planner | insert row job)) "PR: ")
     }}
     {name: "brief-header: a reviewer's pull request and reproduction", run: {||
       let reviewer = {role: review, pr_url: $PR_URL, branch: fix-parser}
@@ -3513,6 +3626,31 @@ def next-cases []: nothing -> list<any> {
         assert equal (run-factory $NEXT $options).changes []
       }
     }}
+    {name: "next: a draft whose findings are being answered stays a draft until its implementer reports", run: {||
+      let draft = {pr: {draft: true}}
+      let twice = [1 3] | each {|n| [
+        $"followup n=($n) kind=polish to=implement k=1" $DONE
+        $"followup n=($n + 1) kind=rereview to=review k=2" ($PASSED_WITH_SHOULD | last)
+      ] } | flatten
+      let rethinking = [...$PASSED_WITH_SHOULD ...$twice "dispatch k=3 role=plan row=rethink"]
+      let rethought = [...$rethinking ($RETHOUGHT | last)]
+      let restarting = [...$rethought "dispatch k=4 role=implement row=standard"]
+      let polishing = [...$PASSED_WITH_SHOULD "followup n=1 kind=polish to=implement k=1"]
+      for case in [
+        [steps working action];
+        [$rethinking ctx_3 wait-worker] [$rethought null start] [$restarting ctx_4 wait-worker] [$polishing ctx_1 wait-worker]
+      ] {
+        let states = if $case.working == null { {} } else { {$case.working: working} }
+        let run = run-factory $NEXT ($draft | merge {steps: $case.steps, states: $states})
+        assert-holds $run.printed {action: $case.action}
+        assert equal $run.changes []
+      }
+      for steps in [[...$restarting ($RESTARTED | last)] [...$polishing $DONE]] {
+        let run = run-factory $NEXT ($draft | insert steps $steps)
+        assert-ended $run 0 {action: land}
+        assert equal $run.changes ["gh pr ready 7 -R octo-dev/widgets"]
+      }
+    }}
     {name: "next: a draft that was closed stays a draft", run: {||
       let run = run-factory $NEXT {steps: $PASSED, pr: {draft: true, state: CLOSED}}
       assert equal $run.exit_code 0
@@ -3538,11 +3676,11 @@ def next-cases []: nothing -> list<any> {
       assert-ended (run-factory $NEXT {steps: $steps}) 0 {action: start, role: implement, escalate: true}
     }}
     {name: "next: a fix round that is spent asks the owner after a blocked fix", run: {||
-      let steps = [...$FAULTED $FIXING $BLOCKED ...$LOOKED]
+      let steps = [...$FAULTED ...(1..3 | each {|n| [$"followup n=($n) kind=fix to=implement k=1" $BLOCKED ...$LOOKED] } | flatten)]
       assert-ended (run-factory $NEXT {steps: $steps}) 0 {action: followup, kind: fix}
       assert-ended (run-factory (followup fix implement) {steps: $steps}) 3 {refused: budget, cap: fix}
       let allowed = [...$steps ...(asked budget "Allow one more round" cap=fix)]
-      assert-ended (run-factory (followup fix implement) {steps: $allowed}) 0 {n: 2, kind: fix}
+      assert-ended (run-factory (followup fix implement) {steps: $allowed}) 0 {n: 4, kind: fix}
     }}
     {name: "next: --stalled asks the owner when nothing followed the nudge", run: {||
       let steps = [...$PASSED {sweep: nudge}]
@@ -3586,6 +3724,7 @@ def next-cases []: nothing -> list<any> {
 }
 
 const START_IMPLEMENT = [start "--item" "12" "--role" implement "--row" standard "--task-file" "<dir>/task.md"]
+const START_RETHINK = [start "--item" "12" "--role" plan "--row" rethink "--task-file" "<dir>/task.md"]
 const START_REVIEW = [start "--item" "12" "--role" review "--task-file" "<dir>/task.md"]
 
 def start-of [role: string, row: string]: nothing -> list<string> {
@@ -3619,11 +3758,11 @@ def dispatch-written [run: record]: nothing -> record {
 
 def worker-cases []: nothing -> list<any> {
   let working = {steps: $REVIEWED, states: {ctx_2: working}}
-  let six_starts = 1..6 | each {|number| $"dispatch k=($number) role=implement row=standard" }
+  let eight_starts = 1..8 | each {|number| $"dispatch k=($number) role=implement row=standard" }
   let refused = [
     [name arguments options exit_code printed];
     ["an excluded repo" $START_IMPLEMENT {row: null} 4 {refused: excluded, reason: "no row"}]
-    ["a spent cap" $START_IMPLEMENT {steps: [$JOB ...$six_starts]} 3 {refused: budget, cap: dispatches}]
+    ["a spent cap" $START_IMPLEMENT {steps: [$JOB ...$eight_starts]} 3 {refused: budget, cap: dispatches}]
     ["no row" [start "--item" "12" "--role" implement "--task-file" "<dir>/task.md"] {} 2 {refused: "A start of role implement needs --row."}]
     ["an unknown role" [start "--item" "12" "--role" cook "--task-file" "<dir>/task.md"] {} 2 {refused: "There is no role cook."}]
     ["a review without a pull request" $START_REVIEW {steps: [$JOB]} 2 {refused: "A review needs a recorded pull request."}]
@@ -3674,7 +3813,7 @@ def worker-cases []: nothing -> list<any> {
           $"--task-title The Altered Beast · item 12 implement --spec-file ($brief)"
         ] | str join " ")
         ([
-          "orca bot item comment 12 --text FACTORY dispatch k=1 max=6 role=implement row=standard model=sonnet effort=medium"
+          "orca bot item comment 12 --text FACTORY dispatch k=1 max=8 role=implement row=standard model=sonnet effort=medium"
           $"dispatch=($NEW_DISPATCH) task=task_1b0a3529250a worktree=($JOB_TREE) created=yes state=ready lenses=none"
           "dropped=none need_ran=no fallback=none stopped=none retry_of=none --json"
         ] | str join " ")
@@ -3807,7 +3946,7 @@ def worker-cases []: nothing -> list<any> {
         let facts = facts-written $run
         assert equal ($facts | length) 2
         assert equal $facts.0 "escalation k=2 fail=none"
-        assert ($facts.1 starts-with $"dispatch k=2 max=6 role=implement row=($rows.to) ")
+        assert ($facts.1 starts-with $"dispatch k=2 max=8 role=implement row=($rows.to) ")
       }
     }}
     {name: "start: a stopped reviewer is retried on its own row", run: {||
@@ -4141,6 +4280,7 @@ def look-first-cases []: nothing -> list<any> {
       let rows = $text | lines | skip until {|line| $line starts-with "**Classify**" } | take until {|line| $line starts-with "**Start.**" }
         | parse --regex '^\| (?<signal>.+) \| (?<role>plan|investigate|implement), `(?<row>[a-z]+)` \|$'
       assert equal ($rows | where role != implement | select role row) [[role row]; [investigate any] [plan job]]
+      assert (($rows | last).signal starts-with "Anything else")
       for start in $rows { assert equal (plan-of [$JOB] ($start | select role row)).exit 0 $start.signal }
       let why = $rows | where signal has '"why"'
       assert equal ($why | select role row) [[role row]; [investigate any]]
@@ -4189,7 +4329,7 @@ def followup-cases []: nothing -> list<any> {
   let rereviewed = 1..6 | each {|n| [$"followup n=($n) kind=rereview to=review k=2" $PASS] } | flatten
   let raisable = [
     [kind to steps cap];
-    [fix implement [...$FAULTED $FIXING $DONE] fix]
+    [fix implement [...$CHANGED_TWICE ...(3..4 | each {|n| [$"followup n=($n) kind=fix to=implement k=1" $DONE] } | flatten)] fix]
     [checks implement [...$PASSED ...$checked] checks]
     [conflict implement [...$PASSED ...($checked | str replace checks conflict)] conflict]
     [rereview review [...$PASSED ...$rereviewed] reviews]
@@ -4472,22 +4612,39 @@ def followup-cases []: nothing -> list<any> {
       let polished_again = record-of $second implement {Head: $final_sha} $last
       assert-ended (run-factory $NEXT ($last | insert steps $polished_again)) 0 {action: followup, to: review, kind: rereview}
       let rereviewing_again = [...$polished_again ...(facts-written (run-factory (followup rereview review) ($last | insert steps $polished_again)))]
-      let final = record-of $rereviewing_again review {Reviewed-sha: $final_sha} $last
+      let final = record-of $rereviewing_again review {Reviewed-sha: $final_sha, Findings: "0/0/0"} $last
       assert-ended (run-factory $NEXT ($last | insert steps $final)) 0 {action: land}
+      let left_open = record-of $rereviewing_again review {Reviewed-sha: $final_sha, Findings: "0/1/0"} $last
+      let run = run-factory $NEXT {steps: $left_open, pr: {head: $final_sha, draft: true}}
+      assert-ended $run 0 {action: start, role: plan, row: rethink}
+      assert equal $run.changes []
     }}
-    {name: "next: changes twice, the escalation, then a deep review", run: {||
+    {name: "next: changes twice, the rethink, the work it decides, then a deep review", run: {||
       let docs = {pr: {paths: ["docs/a.md"]}}
       let steps = $CHANGED_TWICE | str replace row=deep row=light
       let action = run-factory $NEXT ($docs | insert steps $steps)
-      assert-ended $action 0 {action: start, role: implement, escalate: true, hint: $REVIEW_REPORT}
-      let start = run-factory $ESCALATE ($docs | insert steps $steps)
+      assert-ended $action 0 {action: start, role: plan, row: rethink}
+      let usage = usage-file {fable: [[((date now) - 10min) 10 null]]}
+      let start = run-factory $START_RETHINK ($docs | insert steps $steps | insert usage $usage)
       assert-ended $start 0 {k: 3}
-      let escalated = [...$steps ...(facts-written $start | str replace $"dispatch=($NEW_DISPATCH)" "dispatch=ctx_3")]
+      assert ($start.changes.0 starts-with "orca orchestration worker-start --worktree id:tree-1 --item 12 --agent claude --model fable --effort high ")
+      let brief = open --raw $"($start.folder)/state/briefs/12-3-plan.md"
+      assert ($brief has "Item: 12  Start: 3  Row: rethink  Kind: change")
+      assert ($brief has $"PR: ($PR_URL)  Branch: fix-parser")
+      let rethinking = [...$steps ...(facts-written $start | str replace $"dispatch=($NEW_DISPATCH)" "dispatch=ctx_3")]
+      let rethought = record-of $rethinking plan {Recommend: standard} $docs "Item: 12  Start: 3"
+      let decided = run-factory $NEXT ($docs | insert steps $rethought)
+      assert-ended $decided 0 {action: start, role: implement, row: standard}
+      let restart = run-factory $START_IMPLEMENT ($docs | insert steps $rethought)
+      assert-ended $restart 0 {k: 4}
+      let earlier = (build-state $rethought).reports | last | get path
+      assert ((open --raw $"($restart.folder)/state/briefs/12-4-implement.md") has $"Earlier report: ($earlier)")
+      let restarted = [...$rethought ...(facts-written $restart | str replace $"dispatch=($NEW_DISPATCH)" "dispatch=ctx_4")]
 
       let moved = $docs | insert pr.head $NEW_SHA
-      let reported = record-of $escalated implement {Head: $NEW_SHA} $moved "Item: 12  Start: 3"
+      let reported = record-of $restarted implement {Head: $NEW_SHA} $moved "Item: 12  Start: 4"
       assert-ended (run-factory $NEXT ($moved | insert steps $reported)) 0 {action: start, role: review}
-      assert-holds (dispatch-written (run-factory $START_REVIEW ($moved | insert steps $reported))) {k: "4", role: review, row: deep}
+      assert-holds (dispatch-written (run-factory $START_REVIEW ($moved | insert steps $reported))) {k: "5", role: review, row: deep}
     }}
     {name: "start: --escalate goes one row up and writes the escalation first", run: {||
       for case in [
@@ -4498,7 +4655,7 @@ def followup-cases []: nothing -> list<any> {
         assert-ended $run 0 {k: $k, model: sonnet}
         let facts = facts-written $run
         assert equal $facts.0 $"escalation k=($k) fail=($case.fail)"
-        assert ($facts.1 starts-with $"dispatch k=($k) max=6 role=implement row=complex ")
+        assert ($facts.1 starts-with $"dispatch k=($k) max=8 role=implement row=complex ")
         assert ($run.changes.0 starts-with "orca orchestration worker-start --worktree id:tree-1 --item 12 --agent claude --model opus --effort high ")
         assert ((open --raw $"($run.folder)/state/briefs/12-($k)-implement.md") has $"Item: 12  Start: ($k)  Row: complex  Kind: change")
       }
@@ -5217,6 +5374,11 @@ def ask-cases []: nothing -> list<any> {
     ]
   }
   $ask_codes ++ [
+    {name: "ask: changes after a rethink says that the cause was looked for", run: {||
+      let run = run-factory [ask "--item" "12" "--code" changes] {steps: [...$RESTARTED "followup n=3 kind=rereview to=review k=2" $CHANGES]}
+      assert-ended $run 0 {asked: true, code: changes}
+      assert ($run.changes.0 has "--ask PR #7 still has review findings after the fix rounds and a fresh look at the cause. ") $run.changes.0
+    }}
     {name: "ask: a long reason is cut after a word", run: {||
       let start = 1..7 | each { "abcdefghi" } | str join " "
       for case in [
@@ -6747,6 +6909,7 @@ const DOCTOR_READS = [
   "orca account list" "orca --version" "orca bot chats" "orca agent list" "orca repo list" "orca bot work list" "orca bot item list"
   "orca bot item show" "orca auth status" "orca automations trigger-options" "orca bot list" "orca automations list"
   "orca automations runs" "orca agent models" "orca orchestration worker-show" "claude --version" "gh auth status" "gh api " "gh run list"
+  "gh label list"
   "chezmoi managed" "chezmoi verify"
 ]
 
@@ -6944,6 +7107,9 @@ def doctor-help-calls []: nothing -> list<string> {
   $HELP_FLAGS | each {|row| $"orca ($row.command) --help" } | append "orca orchestration send --help" | sort
 }
 
+# What `gh label list` answers for a repo with these labels.
+def labels-of [names: list<string>]: nothing -> record { reply ($names | each {|name| {name: $name} } | to json) }
+
 def run-doctor [arguments: list<string>, options: record = {}]: nothing -> record {
   let folder = mktemp --tmpdir-path $env.CASE_FOLDERS --directory | str replace --all '\' '/'
   let home = $"($folder)/home"
@@ -7015,6 +7181,7 @@ def run-doctor [arguments: list<string>, options: record = {}]: nothing -> recor
     {call: "gh api graphql", replies: [(reply ($heads | to json))]}
     {call: $"gh api repos/($REPO)/contents/AGENTS.md", replies: [(github-refusal 404 "Not Found")]}
     {call: $"gh api repos/($REPO)/contents/CONTRIBUTING.md", replies: [(github-refusal 404 "Not Found")]}
+    {call: $"gh label list -R ($REPO) ", replies: [(labels-of [balrog balrog-claimed])]}
     ...(protection-answers (reply $RULESET) (not-protected))
     {call: $"gh api repos/($REPO)", replies: [(reply ($REPO_VIEW | to json))]}
   ]
@@ -7168,6 +7335,7 @@ def doctor-cases []: nothing -> list<any> {
         "23f. could not run: orca exited 1: down" "23g. could not run: orca --version failed: down"
         "24. could not run: orca exited 1: down" "25. could not run: orca exited 1: down"
         "26. warning: branch protection was not read: gh api user failed: down" "27. could not run: gh api user failed: down"
+        "29. could not run: gh api user failed: down"
       ] $down.stderr
       assert equal $down.exit_code 1
     }}
@@ -7289,7 +7457,7 @@ def doctor-cases []: nothing -> list<any> {
       assert equal $ruleset.lines [
         "CI: runs on main" "AGENTS.md: present" "visibility: private" "Dependabot alerts: enabled"
         "squash merge commit: title COMMIT_OR_PR_TITLE, message COMMIT_MESSAGES" "delete branch on merge: on"
-        "default branch main: protected against force pushes and deletion by a ruleset"
+        "default branch main: protected against force pushes and deletion by a ruleset" "labels: present"
         "AGENTS.md:4: Never force-push; push a branch and open a PR."
       ]
       assert-reads-only $ruleset
@@ -7305,9 +7473,21 @@ def doctor-cases []: nothing -> list<any> {
       for kind in $kinds {
         let run = run-doctor ["--repo" $REPO] {answers: (protection-answers $kind.rules $kind.classic)}
         assert equal $run.exit_code 0 $run.stderr
-        assert equal ($run.lines | length) 7
+        assert equal ($run.lines | length) 8
         assert equal [$run.lines.1 $run.lines.6] ["AGENTS.md: missing" $"default branch main: ($kind.words)"]
       }
+      for case in [
+        [labels line];
+        [[bug] $"labels: balrog, balrog-claimed missing; run provision.nu labels ($REPO)"]
+        [[Balrog bug] $"labels: balrog-claimed missing; run provision.nu labels ($REPO)"]
+        [[balrog-claimed Balrog] "labels: present"]
+      ] {
+        assert equal (run-doctor ["--repo" $REPO] {answers: [{call: "gh label list", replies: [(labels-of $case.labels)]}]}).lines.7 $case.line
+      }
+      let unread_label = run-doctor ["--repo" $REPO] {answers: [{call: "gh label list", replies: [(github-refusal 502 "Server Error")]}]}
+      assert equal [$unread_label.exit_code $unread_label.stdout] [1 ""]
+      assert ($unread_label.stderr has $"the labels of ($REPO) were not read: gh: Server Error \(HTTP 502\)") $unread_label.stderr
+      assert ("labels: not checked, since the policy file does not load" in (run-doctor ["--repo" $REPO] {policy_text: "factory = "}).lines)
       let unread = run-doctor ["--repo" $REPO] {answers: (protection-answers (github-refusal 502 "Server Error") (not-protected))}
       assert equal [$unread.exit_code $unread.stdout] [1 ""]
       assert ($unread.stderr has "GitHub did not say how the branch is protected: gh: Server Error (HTTP 502)") $unread.stderr
@@ -7740,6 +7920,14 @@ def doctor-cases []: nothing -> list<any> {
       let gone = $"($env.CASE_FOLDERS | slashed-path)/no-such-clone"
       let unread = run-doctor [] {clone_path: $gone}
       assert equal $unread.lines [$"27. ($REPO): git could not read the clone at ($gone)"] $unread.stderr
+    }}
+    {name: "doctor 29: a repo that intake reads needs both labels", run: {||
+      let lacking = {answers: [{call: "gh label list", replies: [(labels-of [balrog])]}]}
+      let run = run-doctor [] $lacking
+      assert equal [$run.exit_code $run.lines] [1 [$"29. ($REPO): label balrog-claimed missing; run provision.nu labels ($REPO)"]] $run.stderr
+      assert equal (run-doctor [] ($lacking | insert rows {repos: {$REPO: {intake: false}}})).lines []
+      let unread = run-doctor [] {answers: [{call: "gh label list", replies: [(github-refusal 502 "Server Error")]}]}
+      assert equal [$unread.exit_code $unread.lines] [0 [$"29. warning: the labels of ($REPO) were not read: gh: Server Error \(HTTP 502\)"]] $unread.stderr
     }}
     {name: "doctor 28: the app must be able to write to each repo, when one is set up", run: {||
       let refusal = "as-bot: the app is not installed on octo-dev/widgets"

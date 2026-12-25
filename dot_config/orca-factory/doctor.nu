@@ -629,6 +629,32 @@ def check-nul-ignored [context: record]: nothing -> list<any> {
   $findings
 }
 
+# The labels of the factory's intake that a repo lacks.
+def missing-labels [context: record, repo: string]: nothing -> list<string> {
+  let factory = (require-policy $context).factory
+  let run = run-ext $context.gh [label list "-R" $repo "--limit" "1000" "--json" name]
+  if $run.exit_code != 0 { error make {msg: $"the labels of ($repo) were not read: (last-words $run)"} }
+  let names = $run.stdout | from json | get name | each {|name| $name | lowercase }
+  [$factory.intake_label $factory.claimed_label] | where {|label| ($label | lowercase) not-in $names }
+}
+
+def lacking-labels [missing: list<string>, repo: string]: nothing -> string {
+  $"($missing | str join ', ') missing; run provision.nu labels ($repo)"
+}
+
+# Whether each repo that intake reads has the labels it needs. An issue of a repo without them
+# is never claimed.
+def check-labels [context: record]: nothing -> list<any> {
+  allowed-clones $context | where {|clone| $clone.policy.intake } | each {|clone|
+    let read = try { {missing: (missing-labels $context $clone.repo), error: null} } catch {|problem| {missing: [], error: $problem.msg} }
+    if $read.error != null {
+      warning $read.error
+    } else if $read.missing != [] {
+      failure $"($clone.repo): label (lacking-labels $read.missing $clone.repo)"
+    }
+  } | compact
+}
+
 # Whether the factory's GitHub App, when one is set up, may write to each repo the factory
 # works in.
 def check-app [context: record]: nothing -> list<any> {
@@ -656,6 +682,7 @@ const CHECKS = [
   ["26" check-protection true]
   ["27" check-nul-ignored true]
   ["28" check-app true]
+  ["29" check-labels true]
 ]
 
 def run-check [name: string, context: record]: nothing -> list<any> {
@@ -694,6 +721,7 @@ def run-check [name: string, context: record]: nothing -> list<any> {
     "check-protection" => (check-protection $context)
     "check-nul-ignored" => (check-nul-ignored $context)
     "check-app" => (check-app $context)
+    "check-labels" => (check-labels $context)
   }
 }
 
@@ -703,6 +731,13 @@ def repo-file [context: record, repo: string, name: string]: nothing -> any {
   if $run.exit_code == 0 { return $run.stdout }
   if (api-status $run) == "404" { return null }
   error make {msg: $"($name) of ($repo) was not read: (last-words $run)"}
+}
+
+# Which of the factory's two labels a repo has and lacks, in one line.
+def label-line [context: record, repo: string]: nothing -> string {
+  if $context.policy == null { return "labels: not checked, since the policy file does not load" }
+  let missing = missing-labels $context $repo
+  if $missing == [] { "labels: present" } else { $"labels: (lacking-labels $missing $repo)" }
 }
 
 # What a repo lacks before it joins, one line each.
@@ -738,6 +773,7 @@ def repo-lines [context: record, repo: string]: nothing -> list<string> {
     $"squash merge commit: title ($view.squash_merge_commit_title?), message ($view.squash_merge_commit_message?)"
     $"delete branch on merge: (if $view.delete_branch_on_merge? == true { 'on' } else { 'off' })"
     $"default branch ($branch): ($protection.words)"
+    (label-line $context $repo)
   ] ++ (if $app_check != null {
     [$"GitHub App: (if $app_check.exit_code == 0 { $'($app | shown-author) may work here' } else { last-words $app_check })"]
   } else { [] }) ++ (if $agents != null { push-lines AGENTS.md $agents } else { [] }) ++ (

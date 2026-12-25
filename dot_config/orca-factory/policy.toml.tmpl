@@ -41,7 +41,7 @@ source_dir = {{ .chezmoi.sourceDir | quote }}
 owners = []
 local_repos = {{ $localRepos | toJson }}
 max_jobs = 2
-max_dispatches = 6
+max_dispatches = 8
 max_reviews = 7
 max_waits = 4
 wait_minutes = 75
@@ -114,6 +114,9 @@ any = { agent = "claude", model = "opus", effort = "high" }
 # xhigh needs a measured gain, and nothing measures one for planning. The epic fallback is the table's only xhigh.
 job = { agent = "claude", model = "opus", effort = "high" }
 epic = { agent = "claude", model = "fable", effort = "high", fallback_model = "opus", fallback_effort = "xhigh" }
+
+# A fresh look at a job whose reviews keep finding problems: what is the cause, and how does the job go on.
+rethink = { agent = "claude", model = "fable", effort = "high", fallback_model = "opus", fallback_effort = "high" }
 
 [routing.review]
 light = { agent = "claude", model = "sonnet", effort = "high" }

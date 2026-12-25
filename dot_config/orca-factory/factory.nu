@@ -256,15 +256,15 @@ def require-login [context: record, state: record] {
 }
 
 # The recorded pull request as it is now, or null. An open draft that passed its review at
-# this head is marked ready.
+# this head is marked ready, once the findings that review left are answered.
 def read-live-pr [context: record, state: record, policy: record]: nothing -> any {
   if $state.pr == null { return null }
   let pr = read-pr $context.gh $state.pr.url $policy
   let verdict = $state.verdicts | last
   let is_passed_draft = $pr.draft and $pr.state == "OPEN" and $verdict.verdict? == "pass" and $pr.head == $verdict.sha
 
-  # The commit that the polish round makes gets its checks, not the one it replaces.
-  if not $is_passed_draft or (is-polish-due $state $policy) { return $pr }
+  # Marking it ready can start its checks, which are for the commit that answers the findings.
+  if not $is_passed_draft or (is-answer-pending $state $policy) { return $pr }
   require-login $context $state
   if $context.dry_run {
     announce [$context.gh pr ready $"($pr.number)" "-R" $state.repo]
@@ -1251,7 +1251,10 @@ def ask-form [state: record, code: string, details: record]: nothing -> record {
       options: ["Allow one more round" Stop]
     }
     "block" => {question: $"The reviewer blocked ($pr). What now?", options: ["I will look" Stop]}
-    "changes" => {question: $"($pr) still has review findings after the fix rounds.", options: ["I will look" Stop]}
+    "changes" => {
+      question: $"($pr) still has review findings after the fix rounds(if $state.rethought { ' and a fresh look at the cause' })."
+      options: ["I will look" Stop]
+    }
     "checks" => {question: $"CI still fails on ($pr).", options: ["I will look" Stop]}
     "conflict" => {question: $"($pr) keeps conflicting with ($state.pr.base?).", options: ["I will look" Stop]}
     "dod" => {

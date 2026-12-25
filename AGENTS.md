@@ -294,11 +294,18 @@ worktrees, and brings you each finished pull request to approve or to merge your
   and with the app set up it also asks for your review on GitHub. The button or an approving
   review merges it, at the reviewed commit only: a new commit, a note or further work after
   it takes the approval back. A review's findings, small ones too, go back to the worker
-  before you are asked, at most twice after a pass, and the ask lists the ones still open,
-  with the worker's reasons. Merge it yourself and the factory closes the job. For a change,
-  answer the item in your own words: "Request changes" on GitHub takes an approval back but
-  starts no work. GitHub takes no review of your own pull request, so without the app there
-  is only the button and the merge.
+  before you are asked. When a second review in a row asks for changes, or two rounds after
+  a pass still leave findings, a fresh planner steps back once: it looks for the cause and
+  decides whether the work carries on, restarts another way or needs your choice (your
+  answer then goes to a new planner). The ask lists the findings still open, with the
+  worker's reasons. Merge it yourself and the factory closes the job. For a change, answer
+  the item in your own words: "Request changes" on GitHub takes an approval back but starts
+  no work. GitHub takes no review of your own pull request, so without the app there is only
+  the button and the merge.
+- **The check before the work** — a job that is not small, mechanical or already well
+  specified starts with a planner that asks whether the problem is real, whether the request
+  names its cause and what the simplest correct fix is. A bug with no known cause starts with
+  the investigator. When the request would solve the wrong problem you are asked first.
 - **GitHub events** — what you do on GitHub is picked up by the hourly sweep, or within
   seconds through `Factory events`, the automation `provision.nu` writes on a machine signed
   in to Orca Cloud. It is started by your own reviews, merges and closes, and the script

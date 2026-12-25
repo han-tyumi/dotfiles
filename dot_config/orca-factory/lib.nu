@@ -38,7 +38,7 @@ const REPO_ONLY_KEYS = [check_command changelog title_pattern lens_extra]
 const REFUSALS = ["Do not merge" "Leave it open" "Stop" "Cancel"]
 
 # Caps that no policy key sets.
-const FIXED_CAPS = {fix: 1, polish: 2, checks: 2, reruns: 4, conflict: 2, escalation: 1, dod: 2, header: 1, nudge: 1}
+const FIXED_CAPS = {fix: 3, polish: 2, checks: 2, reruns: 4, conflict: 2, escalation: 1, dod: 2, header: 1, nudge: 1}
 
 const POLICY_CAPS = {
   dispatches: max_dispatches
@@ -911,14 +911,21 @@ def report-standing [
 # - `disputed`: the records whose comments contradict each other (`disputed-records`). No
 #   report of a disputed dispatch counts, and nothing merges while there is one.
 # - `verdicts`: the review reports that gave one, by the order in which their reviewers
-#   were started, and `changes`, how many said `changes`.
+#   were started, and `changes`, how many said `changes`. A pass whose reviewer was sent on
+#   since is not one of them.
+# - `rounds`: every review report that gave a verdict, in the order they were written, those
+#   passes included. It is for counting: nothing merges on it.
 # - `asks`: each with its `code`, its `prompt` (the question alone; `question` is the whole
 #   text the owner saw, options included) and its first `answer` ({order, at, text, late, handled}, or
 #   null). An answer is `late` when another ask had replaced its ask by then.
+# - `rethink`: the newest dispatch of a planner on the row `rethink`, or null, and `rethought`,
+#   whether an implementer was started after it.
+# - `escalated`: whether an implementer was started one row up.
 # - `refusals`: every answer by the owner that refuses, on an ask of any chat.
 # - `caps`: how often each was used and raised. `header` and `nudge` are counted for the
 #   newest dispatch. A wait that ran checks again counts as one of the `reruns`, not of the
-#   `waits`. An implementer started after a pass that left findings counts as a `polish`.
+#   `waits`. An implementer started after a pass that left findings counts as a `polish`,
+#   unless it carries out a rethink: one started between a rethink and the next verdict.
 export def parse-state [item: record]: nothing -> record {
   let read = read-events $item.events
   let comments = $read.comments
@@ -948,6 +955,7 @@ export def parse-state [item: record]: nothing -> record {
     }
   }
   let implements = $dispatches | where role == "implement"
+  let rethink = $dispatches | where role == "plan" and row == "rethink" | last
 
   # The pull request is one that an implementer named to Orca, when any did.
   let sent_urls = $implements | each {|worker|
@@ -999,15 +1007,26 @@ export def parse-state [item: record]: nothing -> record {
   }
 
   # A report whose worker was sent on since is history: Orca holds the worker's next report
-  # in its place. It still counts as a round, but a pass that nothing bears out is none.
-  let given = $judged | where standing != "unconfirmed" | where {|entry|
-    $entry.standing == "confirmed" or $entry.report.verdict? != "pass"
-  } | get report | where role == "review" and outcome? == "done" and verdict? in [pass changes block]
+  # in its place. It still counts as a round, but a pass that nothing bears out is none to
+  # merge on, and only `rounds` holds it.
+  let judged_reviews = $judged | where standing != "unconfirmed" | where {|entry|
+    $entry.report.role == "review" and $entry.report.outcome? == "done" and $entry.report.verdict? in [pass changes block]
+  }
+  let rounds = $judged_reviews | get report
+  let given = $judged_reviews | where {|entry|
+    $entry.standing == "confirmed" or $entry.report.verdict != "pass"
+  } | get report
   let verdicts = $dispatches | each {|worker| $given | where dispatch == $worker.dispatch } | flatten
   let followup_count = {|followup_kind| $followups | where kind == $followup_kind | length }
   let newest_count = {|followup_kind| $followups | where kind == $followup_kind and k == $newest.k? | length }
-  let unpolished = $verdicts | where {|entry| $entry.verdict == "pass" and (finding-count $entry [should nit]) > 0 } | get -o 0
-  let polishers = if $unpolished == null { [] } else { $implements | where order > $unpolished.order }
+  let unpolished = $rounds | where {|entry| $entry.verdict == "pass" and (finding-count $entry [should nit]) > 0 } | get -o 0
+  let judged_rethink = if $rethink != null { $rounds | where order > $rethink.order | get -o 0.order }
+  let polishers = if $unpolished == null { [] } else {
+    $implements | where order > $unpolished.order | where {|worker|
+      let is_after_rethink = $rethink != null and $worker.order > $rethink.order
+      not ($is_after_rethink and ($judged_rethink == null or $worker.order < $judged_rethink))
+    }
+  }
   let used = {
     dispatches: ($dispatches | length)
     reviews: (($dispatches | where role == "review" | length) + (do $followup_count rereview))
@@ -1066,8 +1085,11 @@ export def parse-state [item: record]: nothing -> record {
     settled: (comments-of $comments settled)
     sweeps: $read.sweeps
     newest: $newest
+    rethink: $rethink
+    rethought: ($rethink != null and ($implements | any {|dispatch| $dispatch.order > $rethink.order }))
     review_brief: $review_brief
     verdicts: $verdicts
+    rounds: $rounds
     changes: ($verdicts | where verdict == "changes" | length)
     classified_row: $classified_row
     escalated: ($implements | any {|dispatch| $dispatch.k in $escalations.k? })
@@ -1080,9 +1102,9 @@ export def parse-state [item: record]: nothing -> record {
   }
 }
 
-# Whether a job may spend one more of a cap. Only the caps the owner can raise count
-# the owner's extra rounds.
-export def is-under-cap [state: record, policy: record, cap: string]: nothing -> bool {
+# Whether a job may spend one more of a cap, or `--more` more. Only the caps the owner can
+# raise count the owner's extra rounds.
+export def is-under-cap [state: record, policy: record, cap: string, --more: int = 1]: nothing -> bool {
   let spent = $state.caps | get $cap
   let limit = if $cap in $POLICY_CAPS {
     $policy.factory | get ($POLICY_CAPS | get $cap)
@@ -1090,7 +1112,7 @@ export def is-under-cap [state: record, policy: record, cap: string]: nothing ->
     $FIXED_CAPS | get $cap
   }
   let raised = if $cap in [polish escalation dod header nudge] { 0 } else { $spent.raised }
-  $spent.used < $limit + $raised
+  $spent.used + $more <= $limit + $raised
 }
 
 def open-ask [state: record]: nothing -> any {
@@ -1318,6 +1340,17 @@ def followup-hint [state: record, pr: any, kind: string]: nothing -> string {
   [$kind $carried] | compact --empty | str join " "
 }
 
+# The higher of two implement rows, either of which may be null.
+def higher-row [first: any, second: any]: nothing -> any {
+  if (implement-rank $second) > (implement-rank $first) { $second } else { $first }
+}
+
+# The hint of a rethink: every report of the job that counts, in order.
+def rethink-hint [state: record]: nothing -> string {
+  let paths = $state.reports | get path | where $it != "none" | uniq
+  $"rethink ($paths | str join ', ')"
+}
+
 # A `start` action. The script that runs it picks a reviewer's row and an escalated row.
 def start-action [
   state: record
@@ -1330,7 +1363,7 @@ def start-action [
   | merge (if $row != null and $role != "review" { {row: $row} } else { {} })
   | merge (if $escalate { {escalate: true} } else { {} })
   | merge (if $role == "implement" and $state.redefine { {redefine: true} } else { {} })
-  | merge {hint: $hint}
+  | merge {hint: (if $row == "rethink" { rethink-hint $state } else { $hint })}
 }
 
 # A `followup` action, or a `start` when the worker it would go to cannot be reached.
@@ -1464,7 +1497,10 @@ def decide [state: record, pr: any, answered: bool, now: datetime]: nothing -> r
   }
 
   let newest_has_report = $state.reports | any {|entry| $entry.order > $newest.order }
-  if $has_note and $has_implement { return (followup-action $state $pr implement owner) }
+
+  # Words that come while a planner runs go into the next brief: that of the implementer that
+  # carries its plan out, or that of a new planner when it was blocked.
+  if $has_note and $has_implement and $newest.role != "plan" { return (followup-action $state $pr implement owner) }
   if $has_note and $state.kind == "consult" and $newest_has_report {
     if (is-under-cap $state $policy consult) { return (followup-action $state $pr $newest.role owner) }
     return (ask-action budget consult)
@@ -1474,14 +1510,19 @@ def decide [state: record, pr: any, answered: bool, now: datetime]: nothing -> r
   }
 
   # An implementer that was blocked on something outside its pull request leaves the pull
-  # request to be judged as it is now.
+  # request to be judged as it is now, unless it had a rethink to carry out and pushed nothing:
+  # no review of that work could follow, so it goes on.
   let is_blocked = (is-blocked $report) or (is-oversized-plan $state $report)
   let is_resumed = $is_blocked and (is-resumed $state $report)
-  if $is_resumed and ($report.role != "implement" or $state.pr == null) {
+  let is_rethink_open = $state.rethought and (rethink-verdict $state) == null and (newest-verdict $state).sha? == $pr.head?
+  if $is_resumed and ($report.role != "implement" or $state.pr == null or $is_rethink_open) {
     return (start-action $state $newest.role --row $newest.row --hint $"blocked ($report.path)")
   }
   if $is_blocked and not $is_resumed {
-    if $has_note { return (start-action $state $newest.role --row $newest.row) }
+    # Words older than the report cannot answer what it asks.
+    if ($state.undelivered_notes | any {|note| $note.order > $report.order }) {
+      return (start-action $state $newest.role --row $newest.row)
+    }
     if $report.role == "implement" and $can_escalate { return (start-action $state implement --escalate) }
     return (ask-action blocked)
   }
@@ -1493,7 +1534,8 @@ def decide [state: record, pr: any, answered: bool, now: datetime]: nothing -> r
       return {action: epic}
     }
     if $state.kind == "consult" { return (ask-action consult) }
-    return (start-action $state implement --row $report.recommend --hint $report.path)
+    let row = if $plan_row == "rethink" { higher-row $report.recommend $state.implement_row } else { $report.recommend }
+    return (start-action $state implement --row $row --hint $report.path)
   }
   if $report.role == "investigate" {
     if $state.kind == "consult" { return (ask-action consult) }
@@ -1507,7 +1549,14 @@ def decide [state: record, pr: any, answered: bool, now: datetime]: nothing -> r
     if ($state.reports | where role == "implement" and class =~ '^RECLASSIFY' | length) > 1 {
       return (ask-action blocked)
     }
-    return (start-action $state implement --row ($report.class | split row " " | last))
+    let new_row = $report.class | split row " " | last
+
+    # A small job that turns out to be a bigger one has had no look at the request yet.
+    let is_checked = $state.reports | any {|entry| $entry.role in [plan investigate] }
+    if $state.implement_row in [trivial routine] and $new_row in [standard complex] and not $is_checked and $state.pr == null {
+      return (start-action $state plan --row job --hint $report.path)
+    }
+    return (start-action $state implement --row $new_row)
   }
 
   let verdict = newest-verdict $state
@@ -1520,28 +1569,21 @@ def decide [state: record, pr: any, answered: bool, now: datetime]: nothing -> r
   }
   if $verdict == null or $pr == null { return (ask-action script-error) }
 
-  if $verdict.sha != $pr.head {
-    let wanted = review-row $state.classified_row $state.escalated (reported-risk $state) $pr.protected_hits $pr.tags $state.kind
-    let given = $state.dispatches | where role == "review" | last | get row
-    if (row-rank $wanted) > (row-rank $given) { return (start-action $state review) }
-    if (is-under-cap $state $policy reviews) { return (followup-action $state $pr review rereview) }
-    return (ask-action budget reviews)
-  }
+  if $verdict.sha != $pr.head { return (rereview-action $state $pr $policy) }
   if $verdict.verdict == "block" { return (ask-action block) }
   if $verdict.verdict == "changes" {
-    if $state.changes == 1 {
-      # Nothing was pushed in the round for these findings, so the reviewer judges the reasons.
-      let is_answered = not $is_blocked and (round-after $state $verdict fix) != null
-      if not $is_answered { return (followup-action $state $pr implement fix) }
-      if (is-under-cap $state $policy reviews) { return (followup-action $state $pr review rereview) }
-      return (ask-action budget reviews)
-    }
-    if $state.changes == 2 and $can_escalate {
-      return (start-action $state implement --escalate --hint $verdict.path)
-    }
+    # Nothing was pushed in the round for these findings, so the reviewer judges the reasons.
+    let is_answered = not $is_blocked and (round-after $state $verdict fix) != null
+    if $is_answered { return (rereview-action $state $pr $policy) }
+    # The count starts anew at a pass and at a rethink.
+    let since = $state.rounds | where verdict == "pass" | get order | append ($state.rethink.order? | default (-1)) | math max
+    let refusals = $state.rounds | where verdict == "changes" and order > $since | length
+    if $refusals <= 1 { return (followup-action $state $pr implement fix) }
+    if (has-rethink-left $state $policy) { return (start-action $state plan --row rethink) }
     return (ask-action changes)
   }
   if (is-polish-due $state $policy) { return (followup-action $state $pr implement polish) }
+  if (is-rethink-due $state $policy) { return (start-action $state plan --row rethink) }
 
   if $pr.mergeable == "CONFLICTING" {
     if (is-under-cap $state $policy conflict) { return (followup-action $state $pr implement conflict) }
@@ -1569,22 +1611,72 @@ def decide [state: record, pr: any, answered: bool, now: datetime]: nothing -> r
   {action: land}
 }
 
+# The next look at a pull request that was reviewed before: by the same reviewer, or by a new
+# one when the job now asks for a higher review row.
+def rereview-action [state: record, pr: record, policy: record]: nothing -> record {
+  let wanted = review-row $state.classified_row ($state.escalated or $state.rethought) (reported-risk $state) $pr.protected_hits $pr.tags $state.kind
+  let given = $state.dispatches | where role == "review" | last | get row
+  if (row-rank $wanted) > (row-rank $given) { return (start-action $state review) }
+  if (is-under-cap $state $policy reviews) { return (followup-action $state $pr review rereview) }
+  ask-action budget reviews
+}
+
 # The cap that a wait for this pull request's checks spends.
 export def wait-cap [pr: record]: nothing -> string {
   if $pr.checks == "unstarted" { "reruns" } else { "waits" }
 }
 
-# Whether the implementer still owes a pass a round for the findings it left. A pass gets one
-# round, whether or not anything was pushed in it, and a job at most two. It is left out when
-# no review could follow it, when the implementer is gone, and once the owner was asked about
-# this very commit.
+# Whether the implementer still owes a pass a round for the findings it left. A job gets at
+# most two such rounds. When the implementer has ended, another one takes the round, if it and
+# a new reviewer still fit under the cap.
 export def is-polish-due [state: record, policy: record]: nothing -> bool {
+  let implementer = $state.dispatches | where role == "implement" | last
+  if $implementer == null { return false }
+  if (is-out-of-reach $implementer) and not (is-under-cap $state $policy dispatches --more 2) { return false }
+  (has-open-findings $state $policy) and (is-under-cap $state $policy polish)
+}
+
+# Whether a job may still start a rethink: it had none, and the planner, the implementer after
+# it and a deeper reviewer all fit under the cap. A planner that was lost, or that was blocked until
+# the owner answered, is replaced whatever this says.
+def has-rethink-left [state: record, policy: record]: nothing -> bool {
+  $state.rethink == null and (is-under-cap $state $policy dispatches --more 3)
+}
+
+# Whether a pass still leaves findings after the last round for them, so that a fresh planner
+# is to look for the cause.
+export def is-rethink-due [state: record, policy: record]: nothing -> bool {
+  if (is-under-cap $state $policy polish) or not (has-rethink-left $state $policy) { return false }
+  has-open-findings $state $policy
+}
+
+# Whether a pass's findings are still to be answered: a round or a rethink is due, or a
+# planner or an implementer was sent on after the pass and no implementer has reported since.
+export def is-answer-pending [state: record, policy: record]: nothing -> bool {
+  if (is-polish-due $state $policy) or (is-rethink-due $state $policy) { return true }
+  let verdict = newest-verdict $state
+  if $verdict == null { return false }
+  let builders = [plan implement]
+  let brief = $state.dispatches | where role in $builders | get order
+    | append ($state.followups | where to in $builders | get order)
+    | where $it > $verdict.order | sort | last
+  $brief != null and ($state.reports | where role == "implement" and order > $brief | is-empty)
+}
+
+# The first verdict given since the newest rethink, or null.
+def rethink-verdict [state: record]: nothing -> any {
+  if $state.rethink == null { return null }
+  $state.rounds | where order > $state.rethink.order | get -o 0
+}
+
+# Whether the newest review is a pass whose findings no round has answered yet, pushed or not.
+# They are left as they are when no review could follow the round, and once the owner was
+# asked about this very commit.
+def has-open-findings [state: record, policy: record]: nothing -> bool {
   let verdict = newest-verdict $state
   if $verdict.verdict? != "pass" or (finding-count $verdict [should nit]) == 0 { return false }
-  if not (is-under-cap $state $policy polish) or not (is-under-cap $state $policy reviews) { return false }
+  if not (is-under-cap $state $policy reviews) { return false }
   if ($state.asks | any {|ask| $ask.sha? == $verdict.sha }) { return false }
-  let implementer = $state.dispatches | where role == "implement" | last
-  if $implementer == null or (is-out-of-reach $implementer) { return false }
   (polish-round $state) == null
 }
 
@@ -3237,9 +3329,10 @@ export def cut-comments [bodies: list<string>, limit: int]: nothing -> record {
 # The header of a worker's brief, which only the script writes.
 #
 # `fields` is {role, item, k, row, kind, repo, default_branch, login, author, home, policy,
-# source, report_file, lenses}, where a null `default_branch` leaves its field out, with `pr_url` and `branch` for a reviewer, `repro`
-# (a report's path) when its review runs a reproduction again, and `earlier_report` (the path
-# of the plan or the investigation before it) for an implementer.
+# source, report_file, lenses}, where a null `default_branch` leaves its field out, with
+# `pr_url` and `branch` for a reviewer and a rethink, `repro` (a report's path) when its review
+# runs a reproduction again, and `earlier_report` (the path of the plan or the investigation
+# before it, marked once its rethink was judged) for an implementer.
 export def brief-header [fields: record]: nothing -> string {
   let policy = $fields.policy
   let skill = $"($fields.home)/.claude/skills/factory-worker"
@@ -3248,7 +3341,7 @@ export def brief-header [fields: record]: nothing -> string {
   } else {
     "read-only. You push nothing and post nothing."
   }
-  let review_lines = if $fields.role == "review" {
+  let review_lines = if $fields.role == "review" or $fields.row == "rethink" {
     [
       $"PR: ($fields.pr_url)  Branch: ($fields.branch)"
       (if $fields.repro? != null { $"Repro: ($fields.repro)" })
@@ -3473,6 +3566,9 @@ export def start-plan [state: record, policy: record, flags: record, facts: reco
   if $role == "review" and ($state.pr == null or $facts.pr == null) {
     return {exit: 2, reason: "A review needs a recorded pull request."}
   }
+  if $role == "plan" and $flags.row? == "rethink" and ($state.pr == null or $facts.pr == null) {
+    return {exit: 2, reason: "A rethink needs a recorded pull request."}
+  }
   if $state.kind == "consult" { return {exit: 2, reason: "A consult starts only a planner or an investigator."} }
 
   let is_escalation = $flags.escalate? | default false
@@ -3498,7 +3594,7 @@ export def start-plan [state: record, policy: record, flags: record, facts: reco
     if $row_above == null { return {exit: 2, reason: $"There is no row above ($state.implement_row)."} }
     $row_above
   } else if $role == "review" {
-    review-row $state.classified_row $state.escalated (reported-risk $state) $facts.pr.protected_hits $facts.pr.tags $state.kind
+    review-row $state.classified_row ($state.escalated or $state.rethought) (reported-risk $state) $facts.pr.protected_hits $facts.pr.tags $state.kind
   } else {
     $flags.row?
   }
@@ -3577,7 +3673,7 @@ export def start-plan [state: record, policy: record, flags: record, facts: reco
     lenses: []
     pr_url: $facts.pr?.url?
     branch: $facts.pr?.branch?
-    earlier_report: ($state.reports | where role in [plan investigate] and outcome == done | last | get -o path)
+    earlier_report: (earlier-report $state)
   }
   let finishing = finishing-text $pair.model $pair.effort
   let brief = [
@@ -3598,6 +3694,15 @@ export def start-plan [state: record, policy: record, flags: record, facts: reco
     brief: $"($brief)\n"
     brief_file: $brief_file
   }
+}
+
+# The path of the newest plan or investigation, or null. A rethink's is marked once a review
+# has judged the work it called for: what it decided is done then.
+def earlier-report [state: record]: nothing -> any {
+  let report = $state.reports | where role in [plan investigate] and outcome == done | last
+  if $report == null { return null }
+  let is_carried_out = $report.dispatch == $state.rethink.dispatch? and (rethink-verdict $state) != null
+  $"($report.path)(if $is_carried_out { ' (carried out)' })"
 }
 
 # Whether the owner's words ask for a job of their own, whatever is open.
