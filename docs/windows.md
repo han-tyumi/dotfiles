@@ -468,9 +468,14 @@ The layer's
 winget manifest installs **Sunshine** (`LizardByte.Sunshine`), a game-streaming host
 that runs as a service; connect to it with Moonlight (iPhone, or the Mac's
 `moonlight` cask from the personal layer) through the GPD's Tailscale address. Pair
-once from Sunshine's web UI at `https://localhost:47990`. One check stays
-manual: that Sunshine still has a display to capture with the lid closed (if not, add
-a virtual display driver).
+once from Sunshine's web UI at `https://localhost:47990`.
+
+Leave the lid open for Sunshine: with it closed and no other display connected,
+Moonlight gets no picture, and `sunshine.log` repeats `Failed to collect path source
+data`. Everything else keeps working. To keep the room dark, turn the brightness down
+to 0%, which leaves the stream alone. An HDMI dummy plug should give Sunshine a display
+with the lid closed, but is untested. A virtual display driver is the riskier way: a
+graphics driver update with one installed can leave the PC starting to a black screen.
 
 Windows Update installs by itself and restarts outside its active hours. Orca and the
 nightly task need a signed-in session, so after a restart someone has to sign in,
