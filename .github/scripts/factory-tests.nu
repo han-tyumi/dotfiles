@@ -2574,7 +2574,7 @@ def with-usage [folder: string, reading_commands: list<list<string>>]: list<stri
 }
 
 const READS = [
-  "orca bot item show" "orca bot item list" "orca bot chats" "orca bot work list" "orca repo list" "orca orchestration worker-show" "orca automations list"
+  "orca account list" "orca bot item show" "orca bot item list" "orca bot chats" "orca bot work list" "orca repo list" "orca orchestration worker-show" "orca automations list"
   "gh api " "gh issue view" "gh pr view" "gh pr checks" "chezmoi verify" "gh run list" "gh run view" "gh issue list"
 ]
 
@@ -6456,6 +6456,17 @@ def dry-run-cases []: nothing -> list<any> {
   }
 }
 
+# The answer of `orca account list` with these used percents, last read by Orca at `at`.
+def limits-answer [weekly: any, fable: any, at: datetime, status: string = "ok", source: any = null]: nothing -> record {
+  let in_milliseconds = {|time| ($time | into int) // 1_000_000 }
+  let limit = {|used| {usedPercent: $used, windowMinutes: 10080, resetsAt: (do $in_milliseconds ($at + 1day)), resetDescription: "Sat 5:00 PM"} }
+  accepted {rateLimits: {claude: {
+    provider: claude, weekly: (do $limit $weekly), fableWeekly: (do $limit $fable)
+    updatedAt: (do $in_milliseconds $at), error: null, status: $status
+    usageMetadata: ({credentialSource: credentials-file} | merge (if $source != null { {source: $source} } else { {} }))
+  }}}
+}
+
 # Orca's usage readings: what the reader makes of the file, and how `admit`, `start` and
 # `hold status` go by it.
 def usage-cases []: nothing -> list<any> {
@@ -6463,10 +6474,11 @@ def usage-cases []: nothing -> list<any> {
   let risky = [...($IMPLEMENTED | first 3) $"($DONE) risk=auth"]
   let fable_at = {|used| usage-file {fable: [[((date now) - 10min) $used null]]} }
   let review_of = {|options|
-    let run = run-factory ($START_REVIEW | append ($options.flags? | default [])) {steps: $risky, usage: $options.usage?}
+    let answers = if $options.limits? != null { {"orca account list": $options.limits} } else { {} }
+    let run = run-factory ($START_REVIEW | append ($options.flags? | default [])) {steps: $risky, usage: $options.usage?, answers: $answers}
     assert-ended $run 0 {k: 2}
     let start = $run.changes | where $it has "worker-start" | first
-    {start: $start, dispatch: (dispatch-written $run)}
+    {start: $start, dispatch: (dispatch-written $run), calls: $run.calls}
   }
   [
     {name: "read-usage: the newest point, 8 days of points and every series key", run: {||
@@ -6548,6 +6560,41 @@ def usage-cases []: nothing -> list<any> {
       assert ($stale.start has " --model opus --effort high ")
       assert-holds $stale.dispatch {fallback: unread}
     }}
+    {name: "start: with the file's reading old or missing, the risk review goes by what Orca holds now", run: {||
+      let now = date now
+      let old = usage-file {weekly: [[($now - 3hr) 50 null]], fable: [[($now - 3hr) 10 null]]}
+      for usage in [$old null "{"] {
+        let review = do $review_of {usage: $usage, limits: (limits-answer 50 44 ($now - 5min))}
+        assert ($review.start has " --model fable --effort high ")
+        assert-holds $review.dispatch {row: risk, fallback: none}
+      }
+      let at_gate = do $review_of {usage: $old, limits: (limits-answer 50 90 ($now - 5min))}
+      assert ($at_gate.start has " --model opus --effort high ")
+      assert-holds $at_gate.dispatch {row: risk, fallback: gate}
+      for limits in [
+        (limits-answer 50 44 ($now - 5min) error) (limits-answer 50 44 ($now - 121min)) (limits-answer 50 44 ($now + 1hr))
+        (limits-answer 50 44 ($now - 5min) ok live-session)
+        (limits-answer 50 null ($now - 5min)) (accepted {rateLimits: null}) (accepted {}) (declined runtime_unavailable) (reply "" 1 "no Orca")
+      ] {
+        assert-holds (do $review_of {usage: $old, limits: $limits}).dispatch {row: risk, fallback: unread}
+      }
+    }}
+    {name: "refresh-usage: fresh readings ask Orca nothing, and a newer reading keeps the file's points", run: {||
+      let now = date now
+      let fresh = usage-file {weekly: [[($now - 110min) 50 null]], fable: [[($now - 110min) 44 null]]}
+      let review = do $review_of {usage: $fresh, limits: (limits-answer 50 95 $now)}
+      assert-holds $review.dispatch {fallback: none}
+      assert ("orca account list --json" not-in $review.calls)
+
+      let folder = mktemp --tmpdir-path $env.CASE_FOLDERS --directory
+      write-stand-in $folder [{call: "orca account list", replies: [(limits-answer 61 45 ($now - 1hr))]}]
+      let mixed = usage-record (usage-file {weekly: [[($now - 30min) 62 null]], fable: [[($now - 3hr) 44 null]]}) $now
+      let refreshed = refresh-usage (stand-in-path $folder orca) $mixed $now
+      assert equal $refreshed.weekly $mixed.weekly
+      assert equal [$refreshed.fable_weekly.used $refreshed.fable_weekly.points] [45 $mixed.fable_weekly.points]
+      assert ($refreshed.fable_weekly.resets_at > $now)
+      assert equal $refreshed.series $mixed.series
+    }}
     {name: "start: --fallback records limit and the fallback pair; on a row with no fallback values it changes nothing", run: {||
       let review = do $review_of {usage: (do $fable_at 10), flags: ["--fallback"]}
       assert ($review.start has " --model opus --effort high ")
@@ -6591,7 +6638,7 @@ const DOCTOR = path self ../../dot_config/orca-factory/doctor.nu
 # The calls with which the doctor only reads. A `gh api` call is a read unless it names a
 # method or a field; the one GraphQL query of `read-heads` is a read too.
 const DOCTOR_READS = [
-  "orca --version" "orca bot chats" "orca agent list" "orca repo list" "orca bot work list" "orca bot item list"
+  "orca account list" "orca --version" "orca bot chats" "orca agent list" "orca repo list" "orca bot work list" "orca bot item list"
   "orca bot item show" "orca auth status" "orca automations trigger-options" "orca bot list" "orca automations list"
   "orca automations runs" "orca agent models" "orca orchestration worker-show" "claude --version" "gh auth status" "gh api " "gh run list"
   "chezmoi managed" "chezmoi verify"
@@ -7499,6 +7546,9 @@ def doctor-cases []: nothing -> list<any> {
       let weekly_only = fresh-usage-file ((date now) - 10min) | from json | reject series."local|claude|default|fableWeekly" | to json
       let one_series = run-doctor [] {usage: $weekly_only}
       assert equal $one_series.lines ["23h. warning: gate reading stale: Fable rows are running on their fallback"]
+      let limits_at = {|age| {usage_age: 3hr, answers: [{call: "orca account list", replies: [(limits-answer 50 44 ((date now) - $age))]}]} }
+      assert equal (run-doctor [] (do $limits_at 10min)).lines []
+      assert equal (run-doctor [] (do $limits_at 121min)).lines $stale.lines
     }}
     {name: "doctor: check 12 fails a working row over 7 days; a settled, draft, recent or undated one does not count", run: {||
       let old = work-row ctx_old working 8day

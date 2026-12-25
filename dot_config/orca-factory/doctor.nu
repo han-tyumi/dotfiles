@@ -505,9 +505,9 @@ def check-proof [context: record]: nothing -> list<any> {
 }
 
 def check-gate-reading [context: record]: nothing -> list<any> {
-  let reading = read-usage $context.usage (date now)
-  let since = (date now) - 2hr
-  let is_fresh = [$reading.weekly $reading.fable_weekly] | all {|series| $series != null and $series.at >= $since }
+  let now = date now
+  let usage = refresh-usage $context.orca (read-usage $context.usage $now) $now
+  let is_fresh = [$usage.weekly $usage.fable_weekly] | all {|reading| is-fresh-reading $reading $now }
   if $is_fresh { [] } else { [(warning "gate reading stale: Fable rows are running on their fallback")] }
 }
 

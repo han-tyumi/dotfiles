@@ -289,6 +289,40 @@ export def read-usage [path: any, now: datetime]: nothing -> record {
   usage-record $file $now
 }
 
+# Whether a usage reading, or null for none, is recent enough for a Fable row to go by.
+export def is-fresh-reading [reading: any, now: datetime]: nothing -> bool {
+  $reading != null and ($now - $reading.at) <= 2hr
+}
+
+# `usage`, or when one of its readings is not fresh, `usage` with each reading Orca holds a newer
+# one of replaced. The file gets a point only when a number changes, so a limit that is not being
+# used looks old there while Orca still reads it. When Orca cannot say, the file's reading stays.
+export def refresh-usage [orca: string, usage: record, now: datetime]: nothing -> record {
+  let readings = [$usage.weekly $usage.fable_weekly]
+  if ($readings | all {|reading| is-fresh-reading $reading $now }) { return $usage }
+  let limits = try { orca-json $orca [account list] | get rateLimits.claude } catch { null }
+  if not (is-record $limits) or $limits.status? != "ok" { return $usage }
+
+  # What a running Claude session reports has no Fable number: Orca carries over its last one
+  # under the new time.
+  if $limits.usageMetadata?.source? == "live-session" { return $usage }
+
+  let in_seconds = {|time| if $time != null { $time / 1000 } }
+  let refresh = {|reading, limit|
+    let live = try {
+      usage-point [(do $in_seconds $limits.updatedAt) $limit.usedPercent (do $in_seconds $limit.resetsAt?)] $now
+    } catch { null }
+    if $live == null or ($reading != null and $live.at <= $reading.at) {
+      $reading
+    } else {
+      $live | insert points ($reading.points? | default [])
+    }
+  }
+  $usage
+  | update weekly (do $refresh $usage.weekly $limits.weekly?)
+  | update fable_weekly (do $refresh $usage.fable_weekly $limits.fableWeekly?)
+}
+
 # The points used between two times: the sum of the rises from one point to the next inside
 # that window. A fall, a reset or a corrected reading, adds nothing.
 export def points-used [points: list<any>, from: datetime, to: datetime]: nothing -> int {
@@ -306,7 +340,7 @@ export def points-used [points: list<any>, from: datetime, to: datetime]: nothin
 export def usage-gate [usage: record, policy: record, now: datetime]: nothing -> record {
   let fable = $usage.fable_weekly
   let weekly = $usage.weekly
-  let fable_row = if $fable == null or ($now - $fable.at) > 2hr {
+  let fable_row = if not (is-fresh-reading $fable $now) {
     "unread"
   } else if $fable.used >= $policy.factory.fable_gate { "gate" } else { "row" }
   let weekly_held = if $weekly == null or $weekly.used < $policy.factory.weekly_hold {
@@ -3635,6 +3669,7 @@ export def write-with-gh [context: record, repo: string, arguments: list<string>
 # reads the help of each for its flags.
 export const HELP_FLAGS = [
   [command flags];
+  ["account list" []]
   ["orchestration send" [--chat --item --type --body-file --thread-id]]
   ["orchestration reply" [--id --body-file]]
   ["orchestration ask" []]

@@ -995,7 +995,7 @@ def "main start" [
       })
       done_means: (if $done_means_file != null { open --raw $done_means_file | into string })
       retried_task: $retried_task
-      usage: (read-usage $usage $now)
+      usage: (refresh-usage $orca (read-usage $usage $now) $now)
       now: $now
     }
     require-plan $plan
