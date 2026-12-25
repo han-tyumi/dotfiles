@@ -28,14 +28,26 @@ const AGENT_STAMP = '(?i)^[^\w>]*(assisted-by: *[a-z0-9-]+:|generated with \[?cl
 const PRAISE = 'thanks|thank you|thx|ty|cheers|nice|great|awesome|amazing|perfect|excellent|beautiful|cool|neat|ok|okay|love it|love this|well done|good job|good work|good stuff'
 const AROUND_PRAISE = 'many|much|so|a lot|again|very|really|this is|this|looks|work|job|one|and|for this|for that|for the fix|for the change'
 
-# Signs that say something against the work, with no word beside them.
-const OBJECTION_SIGNS = '[👎❌⛔🚫😕🤔]'
+# The signs that praise or agree with no word beside them, and GitHub's names for some. Any other
+# sign, or a frown in plain characters, may say something against the work.
+const PRAISE_SIGNS = '[👍👌🙌👏🎉🎊❤♥🧡💛💚💙💜🤎🖤🤍🩷🩵🩶💖💕💗💓💞💘💝💯🔥🚀✨⭐🌟💫😀😃😄😁😆😊🙂😉😍🥰😘🤩🥳😎🤗☺😋🙏💪🤝✅☑✔🚢🫡🫶🏆🥇🎈]'
+const PRAISE_CODES = ':(\+1|thumbsup|ok_hand|tada|heart|rocket|shipit|fire|100|clap|raised_hands|pray|sparkles|star|white_check_mark|heavy_check_mark|muscle|smile|smiley|grinning|slightly_smiling_face|blush|heart_eyes|partying_face|sunglasses):'
+const FROWN = r#'[:=]['’]?-?[(\[{/\\|]|-_+-'#
+
+# What makes a sign with another one: joiners, variants and skin tones.
+const SIGN_PARTS = '[\x{200d}\x{fe0e}\x{fe0f}\x{1f3fb}-\x{1f3ff}]'
 
 # A question outside a quote, on any line.
 const QUESTION = '(?m)^[^>\n][^\n]*\?([\s)"*_\]]|$)|^\?'
 
 # Words that only repeat what an approving review says already.
 const APPROVAL_TALK = '^(lgtm|sgtm|approved?|looks good( to me)?|all good|good to (go|merge)|ship it|merge it|go ahead|go for it|yes|yep|ok|okay|sure|done)$'
+
+# Those of them that say yes to a question.
+const ASSENT = '^(yes|yep|ok|okay|sure|done|go ahead|go for it)$'
+
+# How many of the questions still open are given beside a comment in the conversation.
+const QUESTIONS_SHOWN = 2
 
 # How much of a comment is shown where it is only named: as context in a note, on the item, in
 # an ask, and as the quote above an answer.
@@ -55,18 +67,13 @@ const READ_AT_ONCE = 100
 # How many answers up a thread its first comment is looked for.
 const THREAD_DEPTH = 200
 
-# A path on the machine the worker ran on, which has no place in a public answer: one with a
-# drive, one in a home or temporary folder in the form of any system or of Git Bash and WSL,
-# one that begins with a variable, and one in the folder that the workers' files go in.
-const LOCAL_PATH = '(?ix)
-  \b[a-z]:[\\/]
-  | (^|[^\w./-]) (/[a-z]|/mnt/[a-z])? /(users|home|tmp)/
-  | file://
-  | /private/(tmp|var)/ | /var/folders/
-  | %\w+%[\\/] | \$\{?home\b | \$env:
-  | (^|[^\w.-]) ~[\\/]
-  | \.scratch[\\/] | \bappdata[\\/] | \\users\\
-'
+# Folders that are a worker's machine's on any machine, with `/` between their parts: the ones
+# its files go in, macOS's temporary ones and those of WSL as Windows names them.
+const MACHINE_FOLDERS = '(^|[^\w.-])\.scratch/|/var/folders/|/wsl(\.localhost|\$)/'
+
+# Code within one line: the same number of ticks before and after it. A `|` may end a table's
+# cell, and the code with it.
+const CODE_SPAN = '(?<!`)(`+)(?!`)([^|]+?)(?<!`)\1(?!`)'
 
 # The settings of `pr_feedback` under which a job's pull request is read. One that the owner's
 # own login opened shows no difference between what the factory and the owner write.
@@ -108,10 +115,11 @@ export def unread-text [answer: any]: nothing -> any {
   if $cut_off != [] { $"Only a part of the pull request was read: ($cut_off | str join ', ')." }
 }
 
-# That answer as [{ref, id, login, is_bot, is_stamped, state, path, line, body, at, root, url}],
-# oldest first. `id` is what GitHub's GraphQL calls the comment, `state` the review's for a `v`
-# and null for the others, `line` the line a comment is on in words, and `root` the ref of the
-# comment that begins its thread, itself for the first. `is_stamped` tells that an agent wrote
+# That answer as [{ref, id, login, is_bot, is_stamped, is_approving, state, path, line, body,
+# at, root, url}], oldest first. `id` is what GitHub's GraphQL calls the comment, `state` the
+# review's for a `v` and null for the others, `line` the line a comment is on in words, and
+# `root` the ref of the comment that begins its thread, itself for the first. `is_approving`
+# tells that it is an approving review or came with one, and `is_stamped` that an agent wrote
 # it: its text says so, or that of the review it came with. What GitHub hides, and a review
 # that is not submitted yet, are left out.
 export def feedback-records [answer: any]: nothing -> list<any> {
@@ -121,13 +129,17 @@ export def feedback-records [answer: any]: nothing -> list<any> {
   mut records = []
   for review in $reviews {
     $records = $records | append (comment-record $review v {
-      state: $review.state, at: $review.submittedAt, url: $"($page.url)#pullrequestreview-($review.fullDatabaseId)"
+      state: $review.state
+      is_approving: ($review.state == "APPROVED")
+      at: $review.submittedAt
+      url: $"($page.url)#pullrequestreview-($review.fullDatabaseId)"
     })
     for comment in ($review.comments.nodes | require-each-fields "a review comment" [id fullDatabaseId body author createdAt path]) {
       $records = $records | append (comment-record $comment r {
         path: $comment.path
         line: (line-words $comment)
         is_stamped: ((is-stamped $comment.body) or (is-stamped $review.body))
+        is_approving: ($review.state == "APPROVED")
         at: $comment.createdAt
         parent: (if $comment.replyTo? != null { $"r($comment.replyTo.fullDatabaseId)" })
         url: $"($page.url)#discussion_r($comment.fullDatabaseId)"
@@ -152,19 +164,33 @@ def comment-record [node: record, letter: string, fields: record]: nothing -> re
     login: $login
     is_bot: ($node.author?.__typename? == "Bot")
     is_stamped: (is-stamped $node.body)
+    is_approving: false
     state: null
     path: null
     line: null
-    body: ($node.body | default "" | str replace --all --regex '(?s)<!--.*?-->' "" | str replace --all "\r\n" "\n" | str trim)
+    body: (clean-body $node.body)
     is_hidden: ($node.isMinimized? | default false)
     parent: null
   } | merge $fields | update at { into datetime }
 }
 
-# Whether a text ends with the line that names the agent which wrote it.
+# A comment's text as people see it, without what is hidden in it.
+def clean-body [body: any]: nothing -> string {
+  $body | default "" | str replace --all --regex '(?s)<!--.*?-->' "" | str replace --all "\r\n" "\n" | str trim
+}
+
+# Whether a text ends with the line that names the agent which wrote it. The addresses of links
+# may stand below that line, where nobody sees them.
 def is-stamped [body: any]: nothing -> bool {
-  let ending = $body | default "" | lines | str trim | where $it != "" | last
+  let ending = clean-body $body | lines | str trim | where $it != "" and $it !~ '^\[[^\]]+\]:\s*\S' | last
   $ending != null and $ending =~ $AGENT_STAMP
+}
+
+# A comment's text without the line that names the agent, where it ends with that.
+def without-stamp [body: string]: nothing -> string {
+  let clean = clean-body $body
+  let lines = $clean | lines
+  if ($lines | last | default "") =~ $AGENT_STAMP { $lines | drop 1 | str join "\n" | str trim } else { $clean }
 }
 
 def line-words [comment: record]: nothing -> any {
@@ -200,24 +226,49 @@ def is-by-factory [comment: record, author: string]: nothing -> bool {
   $comment.is_bot and (account-name $comment.login) == (account-name $author)
 }
 
-# What stands before a comment where people read it, or null: in its thread, or for one that
-# is on no file the comment or review before it.
-def comment-before [comment: record, comments: list<any>]: nothing -> any {
-  let earlier = $comments | take until {|other| $other.ref == $comment.ref }
-  if $comment.root != $comment.ref { return ($earlier | where root == $comment.root | last) }
-  if $comment.path == null { $earlier | where path == null and body != "" | last }
+# Where people read a comment: its thread, or the conversation for one that is on no file.
+def place-of [comment: record]: nothing -> string {
+  if $comment.path == null { "conversation" } else { $comment.root }
 }
 
-# Whether a comment of the owner's asks for nothing. Under someone's question none does, since
-# "Great" there may say yes to it.
-def is-small-talk [comment: record, comments: list<any>, login: string]: nothing -> bool {
-  let is_approving = $comment.state == "APPROVED"
-  let before = comment-before $comment $comments
-  let is_answer = $before != null and not (is-owners $before $login) and $before.body =~ $QUESTION
-  if $is_answer and not $is_approving or $comment.body =~ $QUESTION or $comment.body =~ $OBJECTION_SIGNS { return false }
-  let phrases = $comment.body | lowercase | str replace --all --regex '(^|\s)\+1\b' '${1}ok'
-    | str replace --all --regex '[^\p{L}\p{N}\s.,;!:-]' "" | split row --regex '[.,;!:\n-]+' | str trim | where $it != ""
-  $phrases | all {|phrase| $phrase =~ $APPROVAL_TALK and $is_approving or (is-praise $phrase) }
+# Whether a comment is not worth showing: by an app or a service that repeats the checks.
+def is-noise [comment: record]: nothing -> bool {
+  (account-name $comment.login) in (if $comment.is_bot { $NOISE_BOTS } else { $NOISE_ACCOUNTS })
+}
+
+# The questions that a comment of the owner's may answer, oldest first, each with
+# `is_answered`: whether the owner wrote in the question's place since. They are the factory's
+# and other people's before it, in its thread, or anywhere for one in the conversation. One is
+# settled when its writer went on there after the owner's words.
+def open-questions [comment: record, comments: list<any>, job: record]: nothing -> list<any> {
+  let earlier = $comments | take until {|other| $other.ref == $comment.ref }
+  $earlier | where {|asked|
+    let is_asking = $asked.body =~ $QUESTION and not (is-owners $asked $job.login) and not (is-noise $asked)
+    $is_asking and (not $asked.is_bot or (is-by-factory $asked $job.author)) and ($comment.path == null or $asked.root == $comment.root)
+  } | each {|asked|
+    let since = $earlier | skip until {|other| $other.ref == $asked.ref } | where (place-of $it) == (place-of $asked)
+      | skip until {|other| is-owners $other $job.login }
+    if not ($since | any {|other| $other.login == $asked.login }) { $asked | insert is_answered ($since != []) }
+  } | compact
+}
+
+# Whether a comment of the owner's asks for nothing. Under an open question none does, since
+# "Great" there may say yes to it. Once the owner wrote there, and in an approving review, only
+# a plain yes is an answer.
+def is-small-talk [comment: record, comments: list<any>, job: record]: nothing -> bool {
+  let signs = $comment.body | str replace --all --regex $PRAISE_CODES "👍" | str replace --all "<3" "👍" | str replace --all --regex $SIGN_PARTS ""
+  if $comment.body =~ $QUESTION or $signs =~ $FROWN { return false }
+  let phrases = $signs | lowercase | str replace --all --regex '(^|\s)\+1\b' '${1}ok'
+    | str replace --all --regex $PRAISE_SIGNS " " | str replace --all --regex '[*_~`"()]' ""
+    | split row --regex '[.,;!:\n-]+' | str trim | where $it != ""
+  if $phrases == [] and $signs !~ $PRAISE_SIGNS { return false }
+  let questions = open-questions $comment $comments $job
+    | where {|asked| not $comment.is_approving or (is-by-factory $asked $job.author) }
+  let is_answer = (
+    not $comment.is_approving and ($questions | any {|asked| not $asked.is_answered })
+    or $questions != [] and ($phrases | any {|phrase| $phrase =~ $ASSENT })
+  )
+  not $is_answer and ($phrases | all {|phrase| $phrase =~ $APPROVAL_TALK and $comment.is_approving or (is-praise $phrase) })
 }
 
 # Whether a phrase is made of nothing but thanks and praise.
@@ -235,11 +286,10 @@ def account-name [login: string]: nothing -> string { $login | lowercase | str r
 export def new-feedback [state: record, comments: list<any>]: nothing -> record {
   let taken = refs-of ($state.notes ++ $state.surfaced ++ $state.replied)
   let open = $comments | where {|comment|
-    let noise = if $comment.is_bot { $NOISE_BOTS } else { $NOISE_ACCOUNTS }
-    $comment.body != "" and $comment.ref not-in $taken and (account-name $comment.login) not-in $noise and not (is-by-factory $comment $state.author)
+    $comment.body != "" and $comment.ref not-in $taken and not (is-noise $comment) and not (is-by-factory $comment $state.author)
   }
   {
-    owner: ($open | where {|comment| (is-owners $comment $state.login) and not (is-small-talk $comment $comments $state.login) })
+    owner: ($open | where {|comment| (is-owners $comment $state.login) and not (is-small-talk $comment $comments $state) })
     others: ($open | where {|comment| not (is-owners $comment $state.login) })
   }
 }
@@ -259,9 +309,17 @@ def cut [count: int]: string -> string {
 
 def quoted []: string -> string { lines | each {|line| $"> ($line)" | str trim --right } | str join "\n" }
 
-# The owner's new comments as the words of one note. Each stands under its ref, with the comment
-# that begins its thread and the one it follows as context.
-export def feedback-note [owned: list<any>, comments: list<any>, login: string]: nothing -> string {
+# A comment in short, as context. A question of its that the cut leaves out follows it.
+def context-words [comment: record]: nothing -> string {
+  let start = $comment.body | cut $CONTEXT_LENGTH
+  let question = $comment.body | lines | where $it =~ $QUESTION | last | default "" | cut $CONTEXT_LENGTH
+  if ($start | str contains $question) { $"\"($start)\"" } else { $"\"($start)\", with the question \"($question)\"" }
+}
+
+# The owner's new comments as the words of one note. Each stands under its ref with what comes
+# before it as context: in a thread the comment that begins it and the one it follows, and in
+# the conversation the newest questions still open.
+export def feedback-note [owned: list<any>, comments: list<any>, job: record]: nothing -> string {
   let blocks = $owned | each {|comment|
     let where_words = [
       (if $comment.path != null { $"on `($comment.path)`(if $comment.line != null { $', ($comment.line)' })" })
@@ -275,9 +333,14 @@ export def feedback-note [owned: list<any>, comments: list<any>, login: string]:
     let thread = if $comment.root == $comment.ref { [] } else {
       $comments | where root == $comment.root and ref != $comment.ref and at <= $comment.at
     }
-    let context = [($thread | get -o 0) ($thread | last)] | compact | uniq-by ref | each {|earlier|
-      let writer = if (is-owners $earlier $login) { "your owner" } else { $"(writer-name $earlier $login), who is not your owner" }
-      $"Before it, by ($writer): \"($earlier.body | cut $CONTEXT_LENGTH)\""
+    let before = if $comment.path == null { open-questions $comment $comments $job | last $QUESTIONS_SHOWN } else {
+      [($thread | get -o 0) ($thread | last)] | compact | uniq-by ref
+    }
+    let context = $before | each {|earlier|
+      let writer = if (is-owners $earlier $job.login) { "your owner" } else if (is-by-factory $earlier $job.author) {
+        "the factory, as a worker's answer"
+      } else { $"(writer-name $earlier $job.login), who is not your owner" }
+      $"Before it, by ($writer): (context-words $earlier)"
     }
     [$"[($comment.ref)] ($where_words)" ...$context ($comment.body | quoted)] | str join "\n"
   }
@@ -315,10 +378,12 @@ export def others-text [state: record, comments: list<any>]: nothing -> any {
   ["Written by others on the pull request, and not acted on:" ...$lines ...$more] | str join "\n"
 }
 
-# The answers that can be posted now, each {ref, text}. An answer the worker wrote comes
+# The answers that can be posted now, each {ref, text, instead}. An answer the worker wrote comes
 # first; without one, a comment of the owner's gets a plain sentence once the work is done.
-# `reports` is the implementer's reports that count, in order, each {order, outcome, class,
-# head, replies}, with `replies` from `replies-of`.
+# `instead` is what the owner's comment gets when `text` can't be posted, null for another
+# person's. `reports` is the implementer's reports that count, in order, each {order, outcome,
+# class, head, replies}, with `replies` from `replies-of`, or null for a report that cannot be
+# read.
 export def due-replies [state: record, reports: list<any>]: nothing -> list<any> {
   let answered = refs-of $state.replied
   let sent = $state.dispatches | where role == "implement" and retry_of == "none" | get order
@@ -328,12 +393,16 @@ export def due-replies [state: record, reports: list<any>]: nothing -> list<any>
     let later = if $sent_at == null { [] } else { $reports | where order > $sent_at }
     let done = $later | where {|report| $report.outcome == "done" and $report.class !~ '^RECLASSIFY' } | last
     let before = $reports | where order < ($sent_at | default 0) | last
+    let pushed = if $done != null and $done.head? != null and $done.head != $before.head? { $done.head }
+    let is_all_read = $later | all {|report| $report.replies != null }
     list-field $note.refs? | where $it not-in $answered | each {|ref|
       let own = own-reply $later $ref
-      if $own != null { {ref: $ref, text: $own} } else if $done != null {
-        let is_pushed = $done.head? != null and $done.head != $before.head?
-        {ref: $ref, text: (if $is_pushed {
-          $"Pushed in ($done.head), with no separate answer to this comment."
+      if $own != null {
+        let push = if $pushed != null { $"Pushed in ($pushed). " }
+        {ref: $ref, text: $own, instead: $"($push)The worker's answer names something that is not public, so it is in Orca."}
+      } else if $done != null and $is_all_read {
+        {ref: $ref, instead: null, text: (if $pushed != null {
+          $"Pushed in ($pushed), with no separate answer to this comment."
         } else {
           "Nothing was changed for this comment, and the worker left no reason."
         })}
@@ -342,27 +411,80 @@ export def due-replies [state: record, reports: list<any>]: nothing -> list<any>
   } | flatten
   let others = refs-of $state.surfaced | where $it not-in $answered | each {|ref|
     let own = own-reply $reports $ref
-    if $own != null { {ref: $ref, text: $own} }
+    if $own != null { {ref: $ref, text: $own, instead: null} }
   } | compact
   $owned ++ $others
 }
 
-# The worker's newest answer to a comment, or null. One that names a path of its machine is
-# none, since the answer is read on GitHub.
+# The worker's newest answer to a comment, or null.
 def own-reply [reports: list<any>, ref: string]: nothing -> any {
-  let text = $reports | each {|report| $report.replies | where ref == $ref | get text } | flatten | last
-  if $text != null and $text !~ $LOCAL_PATH { $text }
+  $reports | each {|report| $report.replies | default [] | where ref == $ref | get text } | flatten | last
 }
 
-# A text whose `@name`s call nobody. Those in code are left, since GitHub links none there.
+# A path or a text with paths in one form: small letters, and one `/` between the parts.
+def one-form []: string -> string { lowercase | str replace --all --regex '[\\/]+' '/' }
+
+# A text as a regular expression that matches just it.
+def literally []: string -> string { str replace --all --regex '([\\.+*?()|\[\]{}^$#&~-])' '\${1}' }
+
+# Whether a text names one of these folders of the machine it was written on, in any form that
+# a system or shell gives a path: `home`, and `folders` such as a worktree's. A folder in the
+# home folder is known by the part after that.
+export def names-machine [text: string, home: string, folders: list<string>]: nothing -> bool {
+  let words = $text | one-form
+  let home = $home | one-form | str trim --right --char '/'
+  let without_drive = $home | str replace --regex '^[a-z]:' "" | literally
+  let homes = $"\(/\(users|home\)/($home | path basename | literally)|($without_drive)\)"
+  let tails = $folders | each {|folder|
+    let path = $folder | one-form | str trim --right --char '/'
+    let tail = $path | str replace $"($home)/" ""
+    if $tail != $path { return ((if $tail has "/" { $tail } else { $"~/($tail)" }) | literally) }
+    let on_drive = $path | parse --regex '^(?<drive>[a-z]):(?<rest>.+)$' | get -o 0
+    if $on_drive == null { $path | literally } else { $"\(($on_drive.drive):|/($on_drive.drive)|/mnt/($on_drive.drive)\)($on_drive.rest | literally)" }
+  } | where $it != ""
+  let places = [$homes ...($tails | each {|tail| $"\(?<![\\w-]\)($tail)" })] | str join "|"
+  $words =~ $MACHINE_FOLDERS or $words =~ $"\(($places)\)\(?![\\w-]\)"
+}
+
+# Those of these repos, `<owner>/<name>`, that a text names.
+export def repos-named [text: string, repos: list<string>]: nothing -> list<string> {
+  let words = $text | lowercase
+  $repos | where {|repo| $words =~ $"\(?<![\\w-]\)($repo | lowercase | literally)\(?![\\w-]|\\.\\w\)" }
+}
+
+# A text whose `@name`s call nobody. Those that are surely in code are left, since GitHub links
+# none there: in a fenced block, and in ticks that close on their line. A tick left over may
+# belong to code that goes on below it, so the rest of its paragraph counts as none. So does
+# all of a text with a line of HTML or a block fenced by `~~~`, where ticks may mean nothing.
 def without-mentions []: string -> string {
-  let parts = $in | split row "`"
-  let is_paired = ($parts | length) mod 2 == 1
-  $parts | enumerate | each {|part|
-    if $is_paired and $part.index mod 2 == 1 { $part.item } else {
-      $part.item | str replace --all --regex '(^|\W)@(\w)' "${1}@\u{200b}${2}"
+  let lines = $in | lines
+  let is_simple = $lines | all { $in !~ '^\s*(~~~|<)' }
+  let fences = $lines | where $it has "```"
+  let has_blocks = $is_simple and ($fences | length) mod 2 == 0 and ($fences | enumerate | all {|fence|
+    $fence.item =~ (if $fence.index mod 2 == 0 { '^```\w*$' } else { '^```$' })
+  })
+  mut is_in_block = false
+  mut has_stray_tick = not $is_simple
+  mut done = []
+  for line in $lines {
+    if $has_blocks and $line starts-with "```" {
+      $is_in_block = not $is_in_block
+      $done = $done | append $line
+      continue
     }
-  } | str join "`"
+    if $is_in_block {
+      $done = $done | append $line
+      continue
+    }
+    if $line =~ '^\s*$' { $has_stray_tick = not $is_simple }
+    let left = $line | str replace --all --regex $CODE_SPAN ""
+    if $left has "`" or $line has '\`' { $has_stray_tick = true }
+    let parts = if $has_stray_tick { [$line] } else { $line | str replace --all --regex $CODE_SPAN "\u{1}${0}\u{1}" | split row "\u{1}" }
+    $done = $done | append ($parts | enumerate | each {|part|
+      if $part.index mod 2 == 1 { $part.item } else { $part.item | str replace --all --regex '(?<![A-Za-z0-9])@(?=\w)' "@\u{200b}" }
+    } | str join "")
+  }
+  $done | str join "\n"
 }
 
 # Where an answer is posted and with what text, as {endpoint, words, body}: in the thread of a
@@ -389,9 +511,10 @@ export def reply-post [comment: record, text: string, target: record]: nothing -
 
 # Whether the factory posted these words under a comment already, though no record says so.
 export def is-posted [words: string, comment: record, comments: list<any>, author: string]: nothing -> bool {
+  let posted = clean-body $words
   $comments | any {|other|
     let is_under = $comment.path == null or $other.root == $comment.root
-    $is_under and $other.at > $comment.at and (is-by-factory $other $author) and ($other.body starts-with ($words | str trim))
+    $is_under and $other.at > $comment.at and (is-by-factory $other $author) and (without-stamp $other.body) == $posted
   }
 }
 

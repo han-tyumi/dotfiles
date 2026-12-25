@@ -1324,14 +1324,19 @@ export def request-changes [report: string]: nothing -> any {
 # A worker's answers to these comments on its pull request, under `## Replies`, each {ref,
 # text}. An answer begins on a line that opens with the comment's ref. Only the indented lines
 # below it go on with it, since the answer is posted: any other line, one that opens with
-# another ref included, ends it.
+# another ref included, ends it. An indented line is an answer of its own when it is a list
+# item that opens with one of `refs`.
 export def replies-of [report: string, refs: list<string>]: nothing -> list<any> {
-  let start = '^\s*(?:(?:[-*]|\d+[.)])\s+)?[\[\x60*]*(?<ref>[vrc]\d+)\b[\]\x60*]*\s*(?<mark>[:—–-]?)[\x60*]*\s*(?<words>.*)$'
+  let start = '^(?<indent>\s*)(?<bullet>(?:[-*]|\d+[.)])\s+)?[\[\x60*]*(?<ref>[vrc]\d+)\b[\]\x60*]*\s*(?<mark>[:—–-]?)[\x60*]*\s*(?<words>.*)$'
+  let lines = section-lines $report Replies
+  let indents = $lines | where $it =~ '\S' | parse --regex '^(?<spaces>\s*)' | each { $in.spaces | str length }
+  let indent = if $indents == [] { 0 } else { $indents | math min }
   mut replies = []
   mut is_going_on = false
-  for line in (section-lines $report Replies) {
+  for line in ($lines | str replace --regex $"^\\s{0,($indent)}" "") {
     let found = $line | parse --regex $start | get -o 0
-    if $found != null {
+    let is_own = $found != null and ($found.indent == "" or $found.bullet != "" and $found.mark != "" and $found.ref in $refs)
+    if $is_own {
       $is_going_on = $found.mark != "" and $found.ref in $refs
       if $is_going_on { $replies = $replies | append {ref: $found.ref, lines: [$found.words]} }
     } else if $line =~ '^\S' {
@@ -3485,12 +3490,12 @@ def replies-line [notes: list<any>]: nothing -> any {
 # arguments for `orca`, the body and the fields of its comment, or another `exit` with its
 # `cap` or `reason`.
 #
-# `policy` is what `policy-for` returns. `facts` is {home, bodies, pr, notes}: `bodies` is the
-# folder for body files, `pr` what `read-pr` returns, needed only by the kinds `checks` and
-# `dod`, and `notes` the text of each note that the message hands on: the undelivered ones for
-# the kind `owner`, and for `rereview` those from the pull request since the reviewer's last
-# brief. `others` is what other people wrote on the pull request, each {ref, login, url}, for
-# the kind `owner`.
+# `policy` is what `policy-for` returns. `facts` is {home, bodies, pr, notes, others}: `bodies`
+# is the folder for body files, `pr` what `read-pr` returns, needed only by the kinds `checks`
+# and `dod`, and `notes` the text of each note that the message hands on: the undelivered ones
+# for the kind `owner`, and for `rereview` those from the pull request since the reviewer's
+# last brief. `others` is what other people wrote on the pull request, each {ref, login, url},
+# for the kind `owner`.
 export def followup-plan [state: record, policy: record, to: string, kind: string, facts: record]: nothing -> record {
   let own_role = match $kind {
     "fix" | "polish" | "checks" | "conflict" => "implement"

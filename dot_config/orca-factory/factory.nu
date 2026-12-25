@@ -290,20 +290,42 @@ def read-comments [context: record, state: record, policy: record]: nothing -> a
   if (follows-feedback $state $policy) { read-feedback $context.gh $state.repo $state.pr.number }
 }
 
+# Whether an answer can't go on GitHub, where others may read it: it names a place on this
+# machine, or another repo that is not known to be public. `clones` is what `list-repos` gives.
+def is-private-answer [context: record, state: record, text: string, clones: list<any>]: nothing -> bool {
+  let trees = $state.dispatches | get -o worktree | compact | each { split row "::" | get -o 1 } | compact
+  if (names-machine $text ("~" | path expand) [$context.state ...$clones.path ...$trees]) { return true }
+  repos-named $text ($clones.repo | where $it != ($state.repo | lowercase)) | any {|repo|
+    (try { gh-output $context.gh [api $"repos/($repo)" "--jq" ".private"] | str trim }) != "false"
+  }
+}
+
+# Shows an answer that can't go on GitHub on the job's item.
+def show-withheld [context: record, state: record, comment: record, text: string] {
+  print --stderr $"The answer to ($comment.ref) names something private, so it was put on the item."
+  let text_file = $"($context.state)/bodies/($state.item)-withheld-($comment.ref).md"
+  save-text $context $text_file (
+    $"The worker's answer to this comment is not on GitHub, since it names a folder on this computer or a private repository:\n($comment.url)\n\n($text)"
+  )
+  change-item $context [comment $"($state.item)" "--text-file" $text_file] | ignore
+}
+
 # Posts the answers that are due on a job's pull request, and returns how many it recorded. One
 # that GitHub does not take is told, and tried again at the next look. One whose comment is no
-# longer there is told and recorded as `gone`.
+# longer there is told and recorded as `gone`, and one that names something private is shown on
+# the item and recorded as `withheld`.
 def post-replies [context: record, state: record, comments: list<any>, identity: string]: nothing -> int {
   let refs = refs-of ($state.notes ++ $state.surfaced)
   let reports = $state.reports | where role == "implement" | each {|report|
-    $report | insert replies (replies-of (report-text (report-file $state $report)) $refs)
+    let text = report-text (report-file $state $report)
+    $report | insert replies (if $text != "" { replies-of $text $refs })
   }
   let due = due-replies $state $reports
   if $due == [] { return 0 }
-  let mark = try { agent-stamp git $identity } catch {|problem|
+  let facts = try { {mark: (agent-stamp git $identity), clones: (list-repos $context.orca)} } catch {|problem|
     print --stderr $"No answer was posted on the pull request: ($problem.msg | one-line)"
   }
-  if $mark == null { return 0 }
+  if $facts == null { return 0 }
   mut recorded = 0
   for reply in $due {
     let comment = $comments | where ref == $reply.ref | get -o 0
@@ -313,20 +335,29 @@ def post-replies [context: record, state: record, comments: list<any>, identity:
       $recorded = $recorded + 1
       continue
     }
-    let post = reply-post $comment $reply.text {repo: $state.repo, number: $state.pr.number, mark: $mark}
-    let problem = if not (is-posted $post.words $comment $comments $state.author) {
-      let body_file = $"($context.state)/bodies/($state.item)-reply-($reply.ref).md"
-      save-text $context $body_file $post.body
-      write-as-factory $context $state [api "--method" POST $post.endpoint "-F" $"body=@($body_file)"]
-    }
-    if $problem == null {
-      record-done $context $state.item replied {refs: $reply.ref} $"The answer to ($reply.ref) was posted"
-      $recorded = $recorded + 1
-    } else {
+    let is_withheld = is-private-answer $context $state $reply.text $facts.clones
+    let text = if $is_withheld { $reply.instead } else { $reply.text }
+    let problem = if $text != null { post-reply $context $state {comment: $comment, text: $text, mark: $facts.mark} $comments }
+    if $problem != null {
       print --stderr $"The answer to ($reply.ref) was not posted: ($problem)"
+      continue
     }
+    if $is_withheld { show-withheld $context $state $comment $reply.text }
+    let how = if $is_withheld { {how: withheld} } else { {} }
+    record-done $context $state.item replied ({refs: $reply.ref} | merge $how) $"The answer to ($reply.ref) was posted"
+    $recorded = $recorded + 1
   }
   $recorded
+}
+
+# Posts one answer, {comment, text, mark}, unless it is there already, and returns what went
+# wrong, or null.
+def post-reply [context: record, state: record, reply: record, comments: list<any>]: nothing -> any {
+  let post = reply-post $reply.comment $reply.text {repo: $state.repo, number: $state.pr.number, mark: $reply.mark}
+  if (is-posted $post.words $reply.comment $comments $state.author) { return null }
+  let body_file = $"($context.state)/bodies/($state.item)-reply-($reply.comment.ref).md"
+  save-text $context $body_file $post.body
+  write-as-factory $context $state [api "--method" POST $post.endpoint "-F" $"body=@($body_file)"]
 }
 
 # Runs a `gh` command that writes on a job's pull request, and returns what went wrong, or null.
@@ -347,7 +378,7 @@ def write-as-factory [context: record, state: record, arguments: list<string>]: 
 def take-up-feedback [context: record, state: record, comments: list<any>]: nothing -> bool {
   let fresh = new-feedback $state $comments
   if $fresh.owner != [] {
-    save-note $context $state (feedback-note $fresh.owner $comments $state.login) {refs: ($fresh.owner.ref | str join ",")} | ignore
+    save-note $context $state (feedback-note $fresh.owner $comments $state) {refs: ($fresh.owner.ref | str join ",")} | ignore
     let problem = write-as-factory $context $state (seen-command $fresh.owner)
     if $problem != null { print --stderr $"The comments were not marked as seen: ($problem)" }
   }

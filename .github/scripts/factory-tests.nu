@@ -9584,6 +9584,10 @@ def feedback-cases []: nothing -> list<any> {
         {ref: r12, text: "Renamed.\n\nIt is `items` now:\n  - one"} {ref: c3, text: "Because it sorts."}
         {ref: v4, text: "Done."} {ref: c5, text: "On a line of its own."} {ref: c8, text: "Kept."}
       ]
+      let nested = "## Replies\n  - v4: Both:\n    c3 is a name, too\n    - v2: the old API stays\n    - r12: Renamed.\n  - c5: Kept.\n"
+      assert equal (replies-of $nested [r12 c3 v4 c5]) [
+        {ref: v4, text: "Both:\nc3 is a name, too\n- v2: the old API stays"} {ref: r12, text: "Renamed."} {ref: c5, text: "Kept."}
+      ]
       assert equal (replies-of "FACTORY-REPORT v1\n\n## Next\n- c3: No.\n" [c3]) []
       assert equal (replies-of $report []) []
     }}
@@ -9694,6 +9698,44 @@ def feedback-cases []: nothing -> list<any> {
       assert equal $refused.exit_code 0 $refused.stderr
       assert equal (facts-written $refused) []
       assert ($refused.stderr has "The answer to c31 was not posted: HTTP 403") $refused.stderr
+    }}
+    {name: "feedback: an answer that names something private goes on the item, and GitHub is told that", run: {||
+      let steps = $answering | each { str replace "role=implement row=standard" $"role=implement row=standard ($IN_FOLDER)" }
+      let clones = open --raw ($SCRIPTS | path join fixtures repo-list.json) | from json
+        | update result.repos { append ($in.0 | merge {id: other, gitRemoteIdentity: {canonicalKey: "github.com/octo-dev/vault"}}) }
+      let look = {|answer, answers|
+        let report = job-report implement {Head: $NEW_SHA} | $"($in)\n## Replies\n\n- c31: ($answer)\n- c32: ($answer)\n"
+        let calls = {$reply_call: (reply "{}"), "orca repo list": (reply ($clones | to json))} | merge $answers
+        run-factory $next (followed [...$steps "surfaced refs=c32"] [$OWNER_COMMENT $OTHER_COMMENT] {
+          files: ({"2-implement.md": $report} | merge $note_file), pr: {head: $NEW_SHA}, answers: $calls
+        })
+      }
+      let repo_call = "gh api repos/octo-dev/vault"
+      for case in [
+        {text: "See .scratch/plan.md.", answers: {}}
+        {text: "As in octo-dev/vault.", answers: {$repo_call: (reply "true")}}
+        {text: "As in octo-dev/vault.", answers: {$repo_call: (reply "" 1 "HTTP 502")}}
+      ] {
+        let run = do $look $case.text $case.answers
+        assert equal $run.exit_code 0 $run.stderr
+        assert equal (facts-written $run) ["replied refs=c31 how=withheld" "replied refs=c32 how=withheld"] $run.stderr
+        assert equal (do $replies_posted $run | length) 1
+        let body = open --raw $"($run.folder)/state/bodies/12-reply-c31.md"
+        assert ($body has $"Pushed in ($NEW_SHA). The worker's answer names something that is not public, so it is in Orca.") $body
+        assert not ($body has $case.text) $body
+        let shown = $run.changes | parse "orca bot item comment 12 --text-file {file} --json" | get file | each { open --raw $in }
+        assert equal ($shown | where ($it has $"#issuecomment-31\n\n($case.text)") | length) 1
+        assert equal ($shown | where ($it has $"#issuecomment-32\n\n($case.text)") | length) 1
+        assert ($run.stderr has "The answer to c32 names something private, so it was put on the item.") $run.stderr
+      }
+      let public = do $look "As in octo-dev/vault." {$repo_call: (reply "false")}
+      assert equal (facts-written $public) ["replied refs=c31" "replied refs=c32"] $public.stderr
+      assert equal (do $replies_posted $public | length) 2
+    }}
+    {name: "feedback: a report that cannot be read gives no answer", run: {||
+      let run = run-factory $next (followed $answering [$OWNER_COMMENT] {files: $note_file, pr: {head: $NEW_SHA}})
+      assert equal $run.exit_code 0 $run.stderr
+      assert equal [(do $replies_posted $run) (facts-written $run)] [[] []] $run.stderr
     }}
     {name: "feedback: land asks again for what the owner wrote since, and lists what others wrote", run: {||
       let late = run-factory [land "--item" "12"] ((followed $AGREED [$OWNER_COMMENT]) | insert from_copy true)

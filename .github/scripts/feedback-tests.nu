@@ -8,7 +8,6 @@
 use std/assert
 use ../../dot_config/orca-factory/feedback.nu *
 
-
 const URL = "https://github.com/octo-dev/widgets/pull/7"
 const OLD_SHA = "1111111111111111111111111111111111111111"
 const NEW_SHA = "2222222222222222222222222222222222222222"
@@ -79,6 +78,8 @@ def cases []: nothing -> list<any> {
       let lost = records [(review 2 octo-dev COMMENTED "" [(node 1 octo-dev "Why?" (on-line null | update originalCommit null))])]
       assert equal ($lost | where ref == r1 | first).line "line 9 as of an earlier commit"
       assert equal ($found.state) [null null CHANGES_REQUESTED null COMMENTED]
+      let approved = records [(review 2 octo-dev APPROVED "" [(node 1 octo-dev "Nice." (on-line 1))])] [(node 3 octo-dev "Bye.")]
+      assert equal ($approved.is_approving) [true true false]
       assert equal $found.0.body "Hello.\nThere."
       assert equal ($found.url) [
         $"($URL)#issuecomment-2" $"($URL)#discussion_r3" $"($URL)#pullrequestreview-4" $"($URL)#discussion_r5" $"($URL)#pullrequestreview-6"
@@ -123,7 +124,6 @@ def cases []: nothing -> list<any> {
       assert equal (fresh-refs [] ) {owner: [], others: []}
     }}
     {name: "new-feedback: a bot that found something is shown, one that repeats the checks is not", run: {||
-
       let shown = [github-advanced-security socket-security sonarqubecloud dependabot github-actions coderabbitai]
       let noise = [codecov vercel netlify cloudflare-workers-and-pages changeset-bot cla-assistant]
       let found = records [] ($shown ++ $noise | enumerate | each {|entry| bot-node ($entry.index + 1) $entry.item "About the change." })
@@ -148,6 +148,9 @@ def cases []: nothing -> list<any> {
       for body in $stamped {
         assert equal (fresh-refs (records [] [(node 1 octo-dev $body)])) {owner: [], others: [c1]}
       }
+      for ending in ["\n\n<!-- agent-run: 42 -->" "\n\n[1]: https://example.com/run"] {
+        assert equal (fresh-refs (records [] [(node 1 octo-dev $"($stamped.0)($ending)")])) {owner: [], others: [c1]} $ending
+      }
       let review_stamped = review 2 octo-dev COMMENTED $stamped.0 [(node 1 octo-dev "Rename it." (on-line 1))]
       assert equal (fresh-refs (records [$review_stamped])) {owner: [], others: [r1 v2]}
 
@@ -164,16 +167,22 @@ def cases []: nothing -> list<any> {
       assert not (has-owner-news $JOB (records [] [(node 1 octo-dev "Thanks!") (node 2 passer-by "Rename it.")]))
     }}
     {name: "new-feedback: thanks ask for nothing", run: {||
-      for body in ["Thanks!" "Nice work, thank you so much!" "👍" "🎉" "+1" "ok" "Love it ❤️"] {
+      for body in ["Thanks!" "Nice work, thank you so much!" "👍" "👍🏽" "🎉" "+1" "ok" "Love it ❤️" "❤️‍🔥" ":tada: thanks" "**Great** <3" "Thanks :)"] {
         assert equal (fresh-refs (records [] [(node 1 octo-dev $body)])).owner [] $body
       }
-      for body in ["LGTM" "Looks good to me, thanks!" "👍" "Ship it."] {
+      for body in ["LGTM" "Looks good to me, thanks!" "👍" ":+1:" "Ship it." "LGTM 🚀"] {
         assert equal (fresh-refs (records [(review 1 octo-dev APPROVED $body)])).owner [] $body
+        assert equal (fresh-refs (records [(review 2 octo-dev APPROVED "" [(node 1 octo-dev $body (on-line 1))])])).owner [] $body
       }
-      for body in ["LGTM" "Merge it" "Go ahead" "Great, but rename it" "Looks odd" "Nice name for a bug" "Very" "This" "👎" "?" "Great?" "Thanks 😕"] {
+      for body in [
+        "LGTM" "Merge it" "Go ahead" "Great, but rename it" "Looks odd" "Nice name for a bug" "Very" "This" "?" "Great?"
+        "👎" "Thanks 😕" "🛑" "⚠️" "✋" "😡" "🙁" "🤦‍♂️" "ok :(" "Thanks :/" "ok -_-" ":-1:" "..." ":confused:"
+      ] {
         assert equal (fresh-refs (records [] [(node 1 octo-dev $body)])).owner [c1] $body
       }
-      assert equal (fresh-refs (records [(review 1 octo-dev APPROVED "LGTM, but rename the list first.")])).owner [v1]
+      for body in ["LGTM, but rename the list first." "LGTM ⚠️" "🛑" "👍 :("] {
+        assert equal (fresh-refs (records [(review 1 octo-dev APPROVED $body)])).owner [v1] $body
+      }
     }}
     {name: "new-feedback: a short word counts under someone else's question, and nowhere else", run: {||
       let after = {|before, author| records [
@@ -189,6 +198,28 @@ def cases []: nothing -> list<any> {
       let quoted = records [] [(bot-node 1 octo-bot "> Keep it?\n\nIt is kept.") (node 2 octo-dev "ok")]
       assert equal (fresh-refs $quoted).owner []
     }}
+    {name: "new-feedback: a question stays open until its writer goes on after the owner's words", run: {||
+      let question = bot-node 1 octo-bot "Keep the old name?"
+      let refs = {|comments| (fresh-refs (records [] [$question ...$comments]) {notes: [{refs: c3}]}).owner }
+      assert equal (do $refs [(node 2 passer-by "I use it.") (node 4 octo-dev "ok")]) [c4]
+      assert equal (do $refs [(bot-node 2 codecov "Which file?") (node 4 octo-dev "Great")]) [c4]
+      assert equal (do $refs [(node 3 octo-dev "Which one?") (node 4 octo-dev "ok")]) [c4]
+      assert equal (do $refs [(node 3 octo-dev "Which one?") (node 4 octo-dev "Thanks")]) []
+      assert equal (do $refs [(node 3 octo-dev "Yes.") (bot-node 4 octo-bot "Kept.") (node 5 octo-dev "ok")]) []
+
+      # A question in a thread can be answered in the conversation, and not in another thread.
+      let on_file = {|answers| records [(review 2 octo-bot COMMENTED "" [(bot-node 1 octo-bot "Sort it?" | merge (on-line 1))]) ...$answers.reviews] $answers.comments }
+      assert equal (fresh-refs (do $on_file {reviews: [], comments: [(node 3 octo-dev "Yes")]})).owner [c3]
+      let elsewhere = {reviews: [(review 4 octo-dev COMMENTED "" [(node 3 octo-dev "ok" (on-line 9))])], comments: []}
+      assert equal (fresh-refs (do $on_file $elsewhere)).owner []
+    }}
+    {name: "new-feedback: in an approving review only a plain yes answers a question of the factory's", run: {||
+      let after = {|asked, body| (fresh-refs (records [(review 2 octo-dev APPROVED $body)] [$asked])).owner }
+      let factory = bot-node 1 octo-bot "Keep the old name?"
+      for body in [Yes "ok" "Go ahead!" "LGTM, yes."] { assert equal (do $after $factory $body) [v2] $body }
+      for body in ["LGTM" "👍" "Thanks!"] { assert equal (do $after $factory $body) [] $body }
+      assert equal (do $after (node 1 passer-by "Keep the old name?") ok) []
+    }}
     {name: "feedback-note: each comment under its ref, with the thread before it", run: {||
       let comments = records [
         (review 1 octo-dev COMMENTED "" [(node 2 octo-dev "Why a list?" (on-line 12))])
@@ -196,7 +227,7 @@ def cases []: nothing -> list<any> {
         (review 5 octo-dev CHANGES_REQUESTED "Two things.\n\n- one" [(node 6 octo-dev "Then sort it." (on-line null 2))])
       ]
       let owned = $comments | where ref in [v5 r6]
-      let note = feedback-note $owned $comments octo-dev
+      let note = feedback-note $owned $comments $JOB
       let blocks = $note | split row "\n\n["
       assert equal ($blocks | length) 3
       assert equal $blocks.0 "On the pull request your owner wrote what is quoted here, each comment under its ref."
@@ -207,6 +238,18 @@ def cases []: nothing -> list<any> {
       assert ($lines.2 starts-with 'Before it, by passer-by, who is not your owner: "It is long')
       assert (($lines.2 | str length --grapheme-clusters) < 360)
       assert equal ($lines | last) "> Then sort it."
+    }}
+    {name: "feedback-note: a comment in the conversation stands under the questions still open", run: {||
+      let long = $"('Long ' | fill --width 400 --character x)\nKeep the old name?"
+      let comments = records [] [
+        (node 1 passer-by "First?") (bot-node 2 octo-bot $long) (node 3 passer-by "And sort it?") (node 4 octo-dev "ok")
+      ]
+      let lines = feedback-note ($comments | where ref == c4) $comments $JOB | lines
+      assert equal ($lines | length) 6
+      assert ($lines.3 starts-with "Before it, by the factory, as a worker's answer: \"Long x") $lines.3
+      assert ($lines.3 ends-with "…\", with the question \"Keep the old name?\"") $lines.3
+      assert equal $lines.4 "Before it, by passer-by, who is not your owner: \"And sort it?\""
+      assert equal $lines.5 "> ok"
     }}
     {name: "surfaced-text and others-text: who wrote it, a bot named as one, and what is still open", run: {||
       let comments = records [] [
@@ -240,12 +283,18 @@ def cases []: nothing -> list<any> {
       let due = {|reports| due-replies $state [$first ...$reports] }
 
       assert equal (do $due []) []
+      let private = "The worker's answer names something that is not public, so it is in Orca."
       assert equal (do $due [(do $after {head: $NEW_SHA, replies: [{ref: r1, text: "Renamed."}]})]) [
-        {ref: r1, text: "Renamed."} {ref: c2, text: $"Pushed in ($NEW_SHA), with no separate answer to this comment."}
+        {ref: r1, text: "Renamed.", instead: $"Pushed in ($NEW_SHA). ($private)"}
+        {ref: c2, instead: null, text: $"Pushed in ($NEW_SHA), with no separate answer to this comment."}
       ]
+      assert equal (do $due [(do $after {replies: [{ref: r1, text: "Kept."}]})]).0.instead $private
       let unmoved = do $due [(do $after {})]
       assert equal ($unmoved | get text | uniq) ["Nothing was changed for this comment, and the worker left no reason."]
       assert equal (do $due [(do $after {outcome: blocked})]) []
+      assert equal (do $due [(do $after {replies: null})]) []
+      let partly_read = [(do $after {replies: null}) (do $after {order: 8, replies: [{ref: r1, text: "Renamed."}]})]
+      assert equal (do $due $partly_read | get ref) [r1]
       assert equal (do $due [(do $after {class: "RECLASSIFY-up"})]) []
       assert equal (due-replies ($state | update followups []) [$first (do $after {})]) []
       let answered = $state | update replied [{refs: r1}]
@@ -255,23 +304,36 @@ def cases []: nothing -> list<any> {
       let report = {order: 6, outcome: done, class: ok, head: $NEW_SHA, replies: [{ref: c2, text: "Done."}]}
       let state = $JOB | merge {notes: [{order: 3, refs: c2}]}
       let started = {|retry_of| $state | update dispatches [{role: implement, retry_of: $retry_of, order: 4}] }
-      assert equal (due-replies (do $started none) [$report]) [{ref: c2, text: "Done."}]
+      assert equal (due-replies (do $started none) [$report] | first | select ref text) {ref: c2, text: "Done."}
       assert equal (due-replies (do $started ctx_1) [$report]) []
     }}
-    {name: "due-replies: others get only what the worker wrote for them, and no answer names a path here", run: {||
+    {name: "due-replies: others get only what the worker wrote for them", run: {||
       let report = {order: 6, outcome: done, class: ok, head: $NEW_SHA, replies: [{ref: c1, text: "Good catch, fixed."}]}
       let state = $JOB | merge {surfaced: [{refs: "c1,c2"}]}
-      assert equal (due-replies $state [$report]) [{ref: c1, text: "Good catch, fixed."}]
+      assert equal (due-replies $state [$report]) [{ref: c1, text: "Good catch, fixed.", instead: null}]
+      assert equal (due-replies $state [($report | update replies null)]) []
+    }}
+    {name: "names-machine: a folder of this machine in any form, and no path of a repo or a web address", run: {||
+      let folders = ['C:\Users\dev\orca\workspaces\widgets\f12-job' "C:/Users/dev/.local/state/orca-factory" "D:/work" "C:/Users/dev/v"]
+      let names = {|text| names-machine $text 'C:\Users\dev' $folders }
       for path in [
-        "C:\\Users\\dev\\notes.md" "D:/work" "/home/dev/x" "/Users/dev/x" "/c/Users/dev/x" "/mnt/c/Users/dev" "file=/Users/dev/x"
-        "path:/home/dev/x" "[/tmp/x]" "(/tmp/x)" "/private/tmp/x" "/var/folders/zz/x" "file:///x" "See `~/notes`" "<~/x>" "~\\x"
-        "%TEMP%\\x" "$HOME/x" "${HOME}/x" "$env:TEMP" "AppData\\Roaming\\x" ".scratch/plan.md" ".scratch\\plan.md"
-      ] {
-        let named = $report | update replies [{ref: c1, text: $"It is in ($path)."}]
-        assert equal (due-replies $state [$named]) [] $path
+        "C:\\Users\\dev\\notes.md" "C:\\\\Users\\\\dev" "/c/Users/dev/x" "/mnt/c/Users/dev" "file:///C:/users/dev/x" "/home/dev/x" "(/Users/dev)"
+        "~/orca/workspaces/widgets/f12-job/x.ts" "$HOME/.local/state/orca-factory/notes" "D:\\work\\x" "/d/work/x" "~/v/x"
+        ".scratch/plan.md" "`.scratch\\plan.md`" "/var/folders/zz/x" "//wsl.localhost/Ubuntu/x" "\\\\wsl$\\Ubuntu"
+      ] { assert (do $names $"It is in ($path).") $path }
+      for text in [
+        "GET /users/42" "/users/developers" "~/components" "/tmp/widgets" "x:/y" "$HOME" "src/work/x.ts" "Version v is/was out" "/home"
+        "https://example.com/home/x" "Either/or, a:b" "my.scratch/x" "The state is in .local/state." "C:/Program Files"
+      ] { assert not (do $names $text) $text }
+      assert (names-machine "See /Users/dev/x." /Users/dev [])
+    }}
+    {name: "repos-named: a repo by its whole name, in any case and as an address", run: {||
+      let repos = ["octo-dev/widgets" "octo-dev/secret.lib"]
+      for text in ["As in Octo-Dev/widgets." "https://github.com/octo-dev/widgets/pull/3" "octo-dev/widgets#3"] {
+        assert equal (repos-named $text $repos) ["octo-dev/widgets"] $text
       }
-      for text in ["See src/tmp/x.ts." "https://example.com/home/x" "Either/or, a:b" "50% / 60%" "It is ~5 lines." "The `home` page, at $5."] {
-        assert equal (due-replies $state [($report | update replies [{ref: c1, text: $text}])] | length) 1 $text
+      for text in ["octo-dev/widgets-extra" "octo-dev/widgets.nu" "widgets" "my-octo-dev/widgets" "octo-dev/secretslib"] {
+        assert equal (repos-named $text $repos) [] $text
       }
     }}
     {name: "reply-post: in the thread of a comment on a file, under a quote for any other", run: {||
@@ -294,6 +356,12 @@ def cases []: nothing -> list<any> {
         [text posted];
         ["Ask @someone." "Ask @\u{200b}someone."] ["`@Input` by @a" "`@Input` by @\u{200b}a"]
         ["A stray ` and @a" "A stray ` and @\u{200b}a"] ["me@example.com" "me@example.com"]
+        ["_@a_ and __@b__" "_@\u{200b}a_ and __@\u{200b}b__"] ["``x ` @a`` @b" "``x ` @a`` @\u{200b}b"]
+        ["\\`@a\\`" "\\`@\u{200b}a\\`"] ["| `a | @b` |" "| `a | @\u{200b}b` |"]
+        ["A ` tick\n`@a`\n\n`@b`" "A ` tick\n`@\u{200b}a`\n\n`@b`"]
+        ["```ts\n@a\n```\n@b" "```ts\n@a\n```\n@\u{200b}b"] ["- ```\n  @a\n  ```" "- ```\n  @\u{200b}a\n  ```"]
+        ["```\n@a" "```\n@\u{200b}a"] ["~~~\n```\n~~~\n@a\n```" "~~~\n```\n~~~\n@\u{200b}a\n```"]
+        ["<div>\n\n`@a`" "<div>\n\n`@\u{200b}a`"]
       ]
       for case in $named { assert equal (reply-post $on_file $case.text $target).words $case.posted $case.text }
     }}
@@ -309,6 +377,8 @@ def cases []: nothing -> list<any> {
       let answer = bot-node 4 octo-bot "It is sorted.\n\n🤖 Assisted-by: claude-code:test-model" | merge (on-line 12 2)
       assert equal (do $found $answer) [true false]
       assert equal (do $found ($answer | update body "Something else.")) [false false]
+      assert equal (do $found ($answer | update body "It is sorted. So is the other.\n\n🤖 Assisted-by: claude-code:test-model")) [false false]
+      assert equal (do $found ($answer | update body "It is sorted.")) [true false]
       assert equal (do $found ($answer | update author (account octo-dev))) [false false]
     }}
     {name: "seen-command: one 👀 for each comment, in one call", run: {||
