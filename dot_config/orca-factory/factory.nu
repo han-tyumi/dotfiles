@@ -1350,6 +1350,17 @@ def open-findings-text [state: record, verdict: record]: nothing -> any {
   if $paragraphs != [] { $paragraphs | str join "\n\n" }
 }
 
+# The part of a merge ask that says where the work differs from the request: the list under
+# `## Changed from the request` in the newest finished plan or implementer's report that has
+# one. Null when there is none, or it says that nothing differs.
+def request-changes-text [state: record]: nothing -> any {
+  let differences = $state.reports | where role in [plan implement] and outcome == done | reverse
+  | each {|report| request-changes (report-text (report-file $state $report)) } | compact | get -o 0
+  if ($differences | default []) != [] {
+    $"Differs from the request:\n($differences | short-list ($differences | length) more)"
+  }
+}
+
 # Raises an ask on a job's item, then writes the comment that names it. `ask` is {code,
 # question, options, fields, pr, before, after, report}: the comment's fields, the live pull
 # request or null, the paragraphs that stand before and after the job's own lines, and the
@@ -1524,6 +1535,7 @@ def "main land" [
           fields: {sha: $landing.sha}
           pr: $pr
           before: ([
+            (request-changes-text $job)
             (if ($waived | is-not-empty) { $"Definition of done waived: ($waived | str join ', ')." })
             (if $unchanged != null {
               $"The worker changed nothing for your last note.(if $unchanged_file != null { $' Its report: ($unchanged_file)' })"

@@ -1133,6 +1133,28 @@ def crew-cases []: nothing -> list<any> {
       }
       assert equal (left-open "") []
     }}
+    {name: "left-open: a reason that begins with no change is kept", run: {||
+      for line in ["No changes: the nit is wrong, the name is the repo's own." "Nothing differs: the nit compares the wrong files."] {
+        assert equal (left-open $"## Left open\n- ($line)\n") [$line]
+      }
+    }}
+    {name: "request-changes: the items under the heading that both role files name", run: {||
+      for role in [implement plan] {
+        assert ((open --raw ($SCRIPTS | path join $"../../dot_claude/skills/factory-worker/roles/($role).md")) has "`## Changed from the request`") $role
+      }
+      assert equal (request-changes "## Check\n- one\n## Changed from the request\n\n- No README advice: the fix makes\n  it unneeded.\n- Two: why.\n## Scope\n- three") ["No README advice: the fix makes it unneeded." "Two: why."]
+      for line in ["No report: the digest carries the count." "No findings item: it goes on the health item." "No change: the code does it already." "No changes - the second step is in place." "Nothing else: the flag is not needed." "None of the retries: the client has them." "No changes from the old names: they are public."] {
+        assert equal (request-changes $"## Changed from the request\n- ($line)\n") [$line]
+      }
+    }}
+    {name: "request-changes: a line that says nothing differs, and no list at all", run: {||
+      for line in ["none" "- None." "**None.**" "None: built as asked." "None - built as asked." "n/a" "No." "Nothing changed." "- No changes." "No departures." "No differences." "No difference." "Nothing differs from the request." "No departures from the request." "Nothing changed from the request." "No changes from what was asked." "Nothing is different."] {
+        assert equal (request-changes $"## Changed from the request\n\n($line)\n") [] $line
+      }
+      for report in ["" "## Scope\n- three" "## Changed from the request" "## Changed from the request\n## Scope\n- three" "## Changed from the request\n\n## Scope\n- three"] {
+        assert equal (request-changes $report) null $report
+      }
+    }}
     {name: "crew-block: a consult's ask holds one line with the task title", run: {||
       let lines = do $crew [$CONSULT "dispatch k=1 role=plan row=job model=opus" "report k=1 role=plan recommend=standard slices=0"]
       assert equal $lines ["Nonagon Infinity (plan, job, opus/high), in the sidebar as 'Nonagon Infinity · item 12 plan'"]
@@ -5599,6 +5621,46 @@ def landing-cases []: nothing -> list<any> {
       let both = {"report.md": "## Findings\n\n- nit: a word.\n\n## Left open\n\n- The step: 0.4 is not out yet.\n"}
       assert equal (do $ask $"($PASS) nit=1" $both) ["" "Still open:" "- nit: a word." "" "The worker was not sent these to fix." "" "Left for a reason the reviewer agrees with:" "- The step: 0.4 is not out yet."]
       assert equal (do $ask $"($PASS) should=1" {}) []
+    }}
+    {name: "land: the merge ask begins with where the work differs from the request", run: {||
+      let review = $PASS | str replace "k=2" "k=3" | str replace "C:/work/2-review.md" "<dir>/review.md"
+      let planned = [$JOB $"dispatch k=1 role=plan row=job ($IN_FOLDER)" "report k=1 role=plan outcome=done recommend=standard path=<dir>/plan.md"]
+      let built = [
+        ...$planned
+        $"dispatch k=2 role=implement row=standard ($IN_FOLDER)" $PR "report k=2 role=implement outcome=done head=<sha> path=<dir>/work.md"
+        $"dispatch k=3 role=review row=deep ($IN_FOLDER)" $review
+      ]
+      let followed = {|outcome| [...$built "followup n=1 kind=checks to=implement k=2" $"report k=2 role=implement outcome=($outcome) head=<sha> path=<dir>/later.md"] }
+      let rethought = [
+        ...$built $"dispatch k=4 role=plan row=rethink ($IN_FOLDER)" "report k=4 role=plan outcome=done recommend=standard path=<dir>/rethink.md"
+        $"dispatch k=5 role=implement row=standard ($IN_FOLDER)" "report k=5 role=implement outcome=done head=<sha> path=<dir>/again.md"
+        "followup n=1 kind=rereview to=review k=3" $review
+      ]
+      let section = {|line| $"## Changed from the request\n\n- ($line)\n\n## Scope\n" }
+      let one = do $section "One: why."
+      let two = do $section "Two: why."
+      let none = do $section "none"
+      let shows = {|line| ["Differs from the request:" $"- ($line)" ""] }
+      let eight = $"## Changed from the request\n(1..8 | each {|n| $'- Word ($n): why.' } | str join "\n")\n"
+      let cases = [
+        [name steps files lines];
+        ["the plan's" $built {"plan.md": $one} (do $shows "One: why.")]
+        ["the implementer's over the plan's" $built {"plan.md": $one, "work.md": $two} (do $shows "Two: why.")]
+        ["none left" $built {"plan.md": $one, "work.md": $none} []]
+        ["none named" $built {"plan.md": "## Scope\n", "work.md": "Done.\n"} []]
+        ["a follow-up without a list" (do $followed done) {"work.md": $one, "later.md": "Done.\n"} (do $shows "One: why.")]
+        ["a follow-up with a new list" (do $followed done) {"work.md": $one, "later.md": $two} (do $shows "Two: why.")]
+        ["a follow-up that took the last one back" (do $followed done) {"work.md": $one, "later.md": $none} []]
+        ["a blocked report" (do $followed blocked) {"work.md": $one, "later.md": $two} (do $shows "One: why.")]
+        ["a rethink's over the first implementer's" $rethought {"work.md": $one, "rethink.md": $two, "again.md": "Done.\n"} (do $shows "Two: why.")]
+        ["more than an ask shows" $built {"work.md": $eight} ["Differs from the request:" ...(1..6 | each {|n| $"- Word ($n): why." }) "- and 2 more" ""]]
+      ]
+      for case in $cases {
+        let run = run-land $case.steps {files: $case.files}
+        assert-ended $run 0 {decision: asked}
+        let body = open --raw $"($run.folder)/state/bodies/12-ask.md" | lines | take until {|line| $line starts-with "Done means: " }
+        assert equal $body $case.lines $case.name
+      }
     }}
     {name: "land: the merge ask gives the worker's reasons for what it left", run: {||
       let review = $PASS | str replace "C:/work/2-review.md" "<dir>/review.md"

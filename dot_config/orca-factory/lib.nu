@@ -1291,15 +1291,29 @@ export def findings-of [report: string]: nothing -> list<any> {
   } | flatten | where words !~ '(?i)^(none|n/a)\W*$' | update mark {|finding| $finding.mark | lowercase }
 }
 
-# What a report says was left on purpose: each item under `## Left open`, or each line of
-# its own where nothing is listed. A line that says nothing was left is none.
-export def left-open [report: string]: nothing -> list<string> {
+# The items under a heading of a report, or each line of its own where nothing is listed. A
+# line whose words match `says_nothing` is none.
+def section-items [report: string, heading: string, says_nothing: string]: nothing -> list<string> {
   let item = '^(?:[-*]|\d+[.)])\s+'
-  let says_nothing = '(?i)^(no|none|nothing|n/a)(\s+(findings?|items?|else|more|to|report|is|are|was|were|left|open|remains?))*(\s*[.,;:—–].*|\s+-.*)?$'
-  let own_lines = section-lines $report "Left open" | unwrapped | where $it =~ '^[^\s#]'
+  let own_lines = section-lines $report $heading | unwrapped | where $it =~ '^[^\s#]'
   let listed = $own_lines | where $it =~ $item
   if $listed != [] { $listed } else { $own_lines } | each {|line| $line | str replace --regex $item "" }
   | where {|line| ($line | str replace --all --regex '[*_\x60()]' "" | str trim) !~ $says_nothing }
+}
+
+# What a report says was left on purpose, under `## Left open`.
+export def left-open [report: string]: nothing -> list<string> {
+  section-items $report "Left open" '(?i)^(no|none|nothing|n/a)(\s+(findings?|items?|else|more|to|report|is|are|was|were|left|open|remains?))*(\s*[.,;:—–].*|\s+-.*)?$'
+}
+
+# Where a report says the work differs from what was asked, under `## Changed from the
+# request`: empty when it says that nothing does, null without the heading or with nothing
+# under it. "No <part of the request>: <why>" is a difference.
+export def request-changes [report: string]: nothing -> any {
+  let heading = "Changed from the request"
+  if (section-lines $report $heading | where ($it | str trim) != "") == [] { return null }
+  let nothing_differs = '(none|nothing|no)(\s+(is|are|was|were))?(\s+(changed|changes?|differs?|different|differences?|departures?))?(\s+from\s+[^:;—–]*)?'
+  section-items $report $heading ('(?i)^((none|n/a)\s*[.,;:—–-].*|n/a|' + $nothing_differs + ')\.?$')
 }
 
 # Whether the newest dispatch's worker may still be at work. A link Orca calls `working`

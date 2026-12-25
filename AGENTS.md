@@ -297,9 +297,10 @@ worktrees, and brings you each finished pull request to approve or to merge your
   before you are asked. When a second review in a row asks for changes, or two rounds after
   a pass still leave findings, a fresh planner steps back once: it looks for the cause and
   decides whether the work carries on, restarts another way or needs your choice (your
-  answer then goes to a new planner). The ask lists the findings still open, with the
-  worker's reasons. Merge it yourself and the factory closes the job. For a change, answer
-  the item in your own words: "Request changes" on GitHub takes an approval back but starts
+  answer then goes to a new planner). The ask begins with where the work
+  differs from what was asked, and lists the findings still open, with the worker's reasons.
+  Merge it yourself and the factory closes the job. For a change, answer the item in your
+  own words: "Request changes" on GitHub takes an approval back but starts
   no work. GitHub takes no review of your own pull request, so without the app there is only
   the button and the merge.
 - **The check before the work** — a job that is not small, mechanical or already well
