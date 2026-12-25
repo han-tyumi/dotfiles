@@ -158,12 +158,19 @@ def read-issue [context: record, issue: record]: nothing -> record {
   {state: $view.state, labels: ($view.labels | require-each-fields "a label" [name] | get name)}
 }
 
-# Moves an issue's label from one to the other. Raises with gh's words when it fails.
+# Moves an issue's label from one to the other. Raises with gh's words when it fails. The new
+# label goes on before the old one comes off: one `gh issue edit` that does both takes the
+# old label off even when the repo lacks the new one, and the issue then carries neither.
 def move-label [context: record, issue: record, labels: record] {
-  let command = [issue edit $"($issue.number)" "-R" $issue.repo "--remove-label" $labels.from "--add-label" $labels.to]
-  if $context.dry_run { return (announce [$context.gh ...$command]) }
-  let run = write-with-gh $context $issue.repo $command
-  if $run.exit_code != 0 { error make {msg: $"gh issue edit ($issue.number) -R ($issue.repo) failed: ($run.stderr | one-line)"} }
+  for change in [["--add-label" $labels.to] ["--remove-label" $labels.from]] {
+    let command = [issue edit $"($issue.number)" "-R" $issue.repo ...$change]
+    if $context.dry_run {
+      announce [$context.gh ...$command]
+      continue
+    }
+    let run = write-with-gh $context $issue.repo $command
+    if $run.exit_code != 0 { error make {msg: $"gh issue edit ($issue.number) -R ($issue.repo) ($change | str join ' ') failed: ($run.stderr | one-line)"} }
+  }
 }
 
 # The items that link an issue, open or closed, as `list-linking-rows` gives them.

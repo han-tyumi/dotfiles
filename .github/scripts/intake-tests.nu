@@ -281,7 +281,10 @@ def check-cases []: nothing -> list<any> {
       let run = run-intake [check] {
         issues: [], views: {$own: {state: OPEN, labels: [balrog-claimed]}}, intake: {claims: {$own: (claim-of 3hr)}}
       }
-      assert equal $run.changes ["gh issue edit 5 -R octo-dev/widgets --remove-label balrog-claimed --add-label balrog"]
+      assert equal $run.changes [
+        "gh issue edit 5 -R octo-dev/widgets --add-label balrog"
+        "gh issue edit 5 -R octo-dev/widgets --remove-label balrog-claimed"
+      ]
       assert equal ($run.intake.claims | get $own | get requeues) 1
       assert equal ($run.calls | where {|call| $call starts-with "gh issue view" }) ["gh issue view 5 -R octo-dev/widgets --json labels,state"]
       let young = run-intake [check] {issues: [], views: {$own: {state: OPEN, labels: [balrog-claimed]}}, intake: {claims: {$own: (claim-of 1hr)}}}
@@ -360,7 +363,10 @@ def check-cases []: nothing -> list<any> {
         intake: {claims: {$unread: (claim-of 3hr), $other: (claim-of 3hr)}, consecutive_errors: 1, failing: check}
       }
       assert equal $run.exit_code 1 $run.stderr
-      assert equal $run.changes ["gh issue edit 6 -R octo-dev/widgets --remove-label balrog-claimed --add-label balrog"]
+      assert equal $run.changes [
+        "gh issue edit 6 -R octo-dev/widgets --add-label balrog"
+        "gh issue edit 6 -R octo-dev/widgets --remove-label balrog-claimed"
+      ]
       assert equal [($run.intake.claims | get $unread | get requeues) ($run.intake.claims | get $other | get requeues)] [0 1]
       assert equal [$run.intake.consecutive_errors $run.intake.failing] [2 check]
       assert str contains $run.intake.last_error $"($unread): gh issue view 5 -R octo-dev/widgets failed: HTTP 502"
@@ -413,7 +419,8 @@ def claim-cases []: nothing -> list<any> {
       let body_file = $"($run.state)/handoffs/octo-dev-widgets-5.md"
       assert equal $run.printed [{repo: $REPO, number: 5, body_file: $body_file, sent: true}]
       assert equal $run.changes [
-        "gh issue edit 5 -R octo-dev/widgets --remove-label balrog --add-label balrog-claimed"
+        "gh issue edit 5 -R octo-dev/widgets --add-label balrog-claimed"
+        "gh issue edit 5 -R octo-dev/widgets --remove-label balrog"
         $"orca orchestration send --to bot:Balrog --chat new --type handoff --subject Job: octo-dev/widgets#5 --body-file ($body_file) --json"
       ]
       assert equal (open --raw $body_file) (handoff-body {repo: $REPO, issue: (issue-url 5)})
@@ -442,8 +449,10 @@ def claim-cases []: nothing -> list<any> {
       let run = run-intake [claim "--send"] {issues: [(issue 5) (issue 6)], links: {(issue-url 5): [in-progress]}, jobs: [planned]}
       assert equal ($run.printed | get number) [6]
       assert equal ($run.changes | where {|call| $call starts-with "gh issue edit" }) [
-        "gh issue edit 5 -R octo-dev/widgets --remove-label balrog --add-label balrog-claimed"
-        "gh issue edit 6 -R octo-dev/widgets --remove-label balrog --add-label balrog-claimed"
+        "gh issue edit 5 -R octo-dev/widgets --add-label balrog-claimed"
+        "gh issue edit 5 -R octo-dev/widgets --remove-label balrog"
+        "gh issue edit 6 -R octo-dev/widgets --add-label balrog-claimed"
+        "gh issue edit 6 -R octo-dev/widgets --remove-label balrog"
       ]
       assert equal ($run.intake.claims | columns) [(issue-url 6)]
     }}
@@ -462,8 +471,11 @@ def claim-cases []: nothing -> list<any> {
       assert equal $run.exit_code 1
       assert equal ($run.printed | get number) [6]
       assert equal ($run.intake.claims | columns) [(issue-url 6)]
-      assert str contains $run.intake.last_error "gh issue edit 5 -R octo-dev/widgets failed: label not found"
+      assert str contains $run.intake.last_error "gh issue edit 5 -R octo-dev/widgets --add-label balrog-claimed failed: label not found"
       assert not ($"($run.state)/handoffs/octo-dev-widgets-5.md" | path exists)
+      assert equal ($run.changes | where {|call| $call starts-with "gh issue edit 5 " }) [
+        "gh issue edit 5 -R octo-dev/widgets --add-label balrog-claimed"
+      ]
     }}
     {name: "claim --send: a send Orca refuses keeps the claim, says so and exits 1", run: {||
       let refused = {call: "orca orchestration send", replies: [(declined chat_busy)]}
@@ -487,7 +499,7 @@ def claim-cases []: nothing -> list<any> {
       let run = run-intake [claim "--send" "--dry-run"]
       assert equal [$run.exit_code $run.changes $run.intake] [0 [] null]
       assert equal $run.printed [{repo: $REPO, number: 5, body_file: $"($run.state)/handoffs/octo-dev-widgets-5.md", sent: false, dry_run: true}]
-      assert (($run.stderr | lines | where {|line| $line starts-with "Would run: " } | length) == 2) $run.stderr
+      assert (($run.stderr | lines | where {|line| $line starts-with "Would run: " } | length) == 3) $run.stderr
       assert not ($"($run.state)/handoffs" | path exists)
     }}
     {name: "claim: what the chats left under the state folder goes once it has not changed for 14 days", run: {||
@@ -533,11 +545,22 @@ def claim-cases []: nothing -> list<any> {
       assert equal $failed.exit_code 1
       assert equal [($failed.intake.claims | get (issue-url 5)) $failed.intake.day] [$earlier {date: (today), count: 3}]
     }}
+    {name: "claim: a label that does not come off puts the record back, and the issue is taken the next time", run: {||
+      let refused = {call: "gh issue edit 5 ", replies: [(reply "") (reply "" 1 "no network\n")]}
+      let run = run-intake [claim "--send"] {answers: [$refused]}
+      assert equal [$run.exit_code $run.intake.claims] [1 {}]
+      assert str contains $run.intake.last_error "gh issue edit 5 -R octo-dev/widgets --remove-label balrog failed: no network"
+      let half_moved = {(issue-url 5): {state: OPEN, labels: [balrog balrog-claimed]}}
+      assert equal ((run-intake [claim "--send"] {views: $half_moved, intake: $run.intake}).printed | get number) [5]
+    }}
     {name: "claim: an issue carrying both labels is taken while no live claim names it", run: {||
       let both = {(issue-url 5): {state: OPEN, labels: [balrog-claimed balrog]}}
       let fresh = run-intake [claim "--send"] {views: $both}
       assert equal ($fresh.printed | get number) [5]
-      assert equal ($fresh.changes | first) "gh issue edit 5 -R octo-dev/widgets --remove-label balrog --add-label balrog-claimed"
+      assert equal ($fresh.changes | first 2) [
+        "gh issue edit 5 -R octo-dev/widgets --add-label balrog-claimed"
+        "gh issue edit 5 -R octo-dev/widgets --remove-label balrog"
+      ]
       let after_drop = run-intake [claim "--send"] {views: $both, intake: {claims: {(issue-url 5): (claim-of 9hr {requeues: 2, dropped: true})}}}
       assert equal ($after_drop.intake.claims | get (issue-url 5) | reject claimed_at) {requeues: 0, dropped: false}
       let live = run-intake [claim "--send"] {views: $both, intake: {claims: {(issue-url 5): (claim-of 1hr)}}, jobs: []}
@@ -551,8 +574,10 @@ def claim-cases []: nothing -> list<any> {
       let run = run-intake [claim "--send"] {files: $APP_FILE, issues: [(issue 5) (issue 6)], answers: $answers}
       assert equal ($run.printed | get number | sort) [5 6] $run.stderr
       assert equal (calls-as-app $run.folder | sort) ([5 6] | each {|number|
-        $"token-for-octo-dev/widgets: gh issue edit ($number) -R octo-dev/widgets --remove-label balrog --add-label balrog-claimed"
-      })
+        ["--add-label balrog-claimed" "--remove-label balrog"] | each {|change|
+          $"token-for-octo-dev/widgets: gh issue edit ($number) -R octo-dev/widgets ($change)"
+        }
+      } | flatten)
       let plain = run-intake [claim "--send"]
       assert equal ($plain.calls | where $it starts-with "gh search issues" | length) 1
       assert equal (calls-as-app $plain.folder) []
