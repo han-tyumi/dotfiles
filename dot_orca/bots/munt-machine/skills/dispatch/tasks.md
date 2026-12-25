@@ -17,7 +17,7 @@ Role notes:
 
 - Copy `Done means` and `Source` from the action `next` printed, never from memory (with `redefine`, `Done means` is the text just written to `<dir>/done.md`).
 - Review gets `Pointers: none` always (the script adds the PR and branch).
-- An escalated or retried worker gets what the hint carries (the findings path, the failed check names, the conflict base; a hint `dod title` gives the Goal "Make the pull request title match the brief's `PR title` line", `dod changelog` the Goal "Add the entry the brief's `Changelog` line asks for", and `dod ran` or `dod must` starts a review, which needs no note; a hint `blocked <path>` is the report of a worker that was blocked until my owner said `Resume`: its path goes under Pointers, except for a review).
+- An escalated or retried worker gets what the hint carries (the findings path, the failed check names, the conflict base; a hint `dod title` gives the Goal "Make the pull request title match the brief's `PR title` line", `dod changelog` the Goal "Add the entry the brief's `Changelog` line asks for", and `dod ran` or `dod must` starts a review, which needs no note; a hint `fix <path>` or `polish <path>` gives the Goal "Fix every finding in the review under Pointers; one whose fix would be wrong or can't be made in this pull request yet goes under `## Left open` with its reason"; a hint `blocked <path>` is the report of a worker that was blocked until my owner said `Resume`: its path goes under Pointers, except for a review).
 - A plan for an epic gets "Write one slice file per PR".
 - A job with `previous_pr` gets that URL under Pointers.
 - An implementer that follows a plan or investigate report (the hint is its path) needs nothing for it: the script names that report in the brief.

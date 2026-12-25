@@ -4,7 +4,7 @@
 # on a record built here, an adapter on a saved output from fixtures/, and a subcommand of
 # `factory.nu` against a stand-in for both, in a folder of its own.
 #
-# Usage: nu --no-config-file .github/scripts/factory-tests.nu
+# Usage: nu --no-config-file .github/scripts/factory-tests.nu [--only <regex on case names>]
 
 use std/assert
 use ../../dot_config/orca-factory/lib.nu *
@@ -1049,7 +1049,7 @@ def crew-cases []: nothing -> list<any> {
       let lines = do $crew [...$REVIEWED $"($PASS) next=Trust%20me"]
       assert not ($lines | any {|line| $line has "Trust" })
     }}
-    {name: "first-should: the finding as reviewers mark it", run: {||
+    {name: "findings-of: a finding as reviewers mark it", run: {||
       let cases = [
         [line words];
         ["- should: src/a.js:4 drops the last line." "src/a.js:4 drops the last line."]
@@ -1060,23 +1060,55 @@ def crew-cases []: nothing -> list<any> {
         ["- should (carried over): no test." "no test."]
         ["### should: the status fails" "the status fails"]
         ["should: no test." "no test."]
+        ["- should: no test\n  covers it.\n  `src/a.js:4`" "no test covers it."]
+        ["- should: no test\n  covers it\n  Why: it is so" "no test covers it"]
+        ["- should: the caller\n  should check for null: it crashes." "the caller should check for null: it crashes."]
+        ["- should: no test\n**Where:** src/a.js" "no test"]
       ]
       for case in $cases {
-        let report = [Header "" "## Findings" "" "- nit: a word that should: not count." $case.line "- should: the second" "## Lessons"]
-        assert equal (first-should ($report | str join "\n")) $case.words $case.line
-        assert equal (first-should ($report | str join "\r\n")) $case.words $case.line
+        for mark in [must should nit] {
+          let line = $case.line | str replace should $mark
+          let report = [Header "" "## Findings" "" "- nit: a word that should: not count twice." $line "  Why: it is so." "- should: the second" "## Lessons"]
+          let expected = [[mark words]; [nit "a word that should: not count twice."] [$mark $case.words] [should "the second"]]
+          assert equal (findings-of ($report | str join "\n")) $expected $line
+          assert equal (findings-of ($report | str join "\r\n")) $expected $line
+        }
       }
     }}
-    {name: "first-should: reads the mark that the review role asks for", run: {||
+    {name: "findings-of: reads the marks that the review role asks for", run: {||
       let role = open --raw ($SCRIPTS | path join ../../dot_claude/skills/factory-worker/roles/review.md)
-      let mark = $role | parse --regex '`(?<mark>- should:)`' | get -o 0.mark
-      assert equal (first-should $"## Findings\n($mark) No test covers it.") "No test covers it."
+      let marks = $role | parse --regex '`(?<line>- (?<mark>must|should|nit):)`'
+      assert equal $marks.mark [must should nit]
+      for entry in $marks {
+        assert equal (findings-of $"## Findings\n($entry.line) No test covers it.") [{mark: $entry.mark, words: "No test covers it."}]
+      }
+      assert equal (findings-of "## findings\n- **Should:** One.\n- Nit: Two.\n") [[mark words]; [should "One."] [nit "Two."]]
     }}
-    {name: "first-should: nothing from another section or from prose", run: {||
-      let elsewhere = ["## Checked" "- should: before" "## Findings" "- must: wrong" "- should be renamed" "  Why: it should: not" "## Lessons" "- should: after"]
-      assert equal (first-should ($elsewhere | str join "\n")) null
-      assert equal (first-should "- should: no heading") null
-      assert equal (first-should "") null
+    {name: "findings-of: nothing from another section or from prose", run: {||
+      let elsewhere = ["## Checked" "- should: before" "## Findings" "- should be renamed" "  Why: it should: not" "- nitpicking: no" "- must-fix: no" "- nit-pick: no" "- nit: none" "- must: None." "### Left open" "- nit: after" "## Lessons" "- should: after"]
+      assert equal (findings-of ($elsewhere | str join "\n")) []
+      assert equal (findings-of "- should: no heading") []
+      assert equal (findings-of "") []
+    }}
+    {name: "left-open: the items under the heading that both role files name", run: {||
+      for role in [implement review] {
+        assert ((open --raw ($SCRIPTS | path join $"../../dot_claude/skills/factory-worker/roles/($role).md")) has "`## Left open`") $role
+      }
+      let report = ["## Decisions" "- one" "## Left open" "" "- The step needs 0.4: it is" "  not out yet." "  More of it." "2. The name: STYLE.md asks for it." "## Lessons" "- two"]
+      let expected = ["The step needs 0.4: it is not out yet." "The name: STYLE.md asks for it."]
+      assert equal (left-open ($report | str join "\n")) $expected
+      assert equal (left-open ($report | str join "\r\n")) $expected
+      assert equal (left-open "### Left Open\n\nThe step: 0.4 is\nnot out yet.\n\n### Lessons\ntwo") ["The step: 0.4 is not out yet."]
+      assert equal (left-open "## Left open\n- Nothing tests the flag: it is going away.") ["Nothing tests the flag: it is going away."]
+      for line in ["The retry: its\n  fix would be wrong: the API has no hook." "No test for the retry, since the API has no hook." "no-cache on the page: the host sets it."] {
+        assert equal (left-open $"## Left open\n- ($line)\n") [($line | str replace "\n  " " ")]
+      }
+    }}
+    {name: "left-open: a line that says nothing was left", run: {||
+      for line in ["none" "- None." "- none" "None left open." "Nothing." "Nothing left open: all fixed." "- n/a" "None — every finding is fixed." "None - all fixed." "No findings were left open." "Nothing to report." "None were left." "- **None.**" "_None._" "(none)" "No."] {
+        assert equal (left-open $"## Left open\n\n($line)\n") [] $line
+      }
+      assert equal (left-open "") []
     }}
     {name: "crew-block: a consult's ask holds one line with the task title", run: {||
       let lines = do $crew [$CONSULT "dispatch k=1 role=plan row=job model=opus" "report k=1 role=plan recommend=standard slices=0"]
@@ -1161,7 +1193,14 @@ def transition-cases []: nothing -> list<any> {
   let failed = {pr: {checks: fail, failed_checks: [lint test]}}
   let polish = {action: followup, to: implement, kind: polish}
   let polished = [...$PASSED_WITH_SHOULD "followup n=1 kind=polish to=implement k=1" $DONE]
-  let rereviewed = 1..4 | each {|n| [$"followup n=($n) kind=rereview to=review k=2" ($PASSED_WITH_SHOULD | last)] } | flatten
+  let passed_again = [...$polished "followup n=2 kind=rereview to=review k=2" $"($PASS) should=1"]
+  let polished_again = [...$passed_again "followup n=3 kind=polish to=implement k=1" $DONE]
+  let rereviewed = 1..6 | each {|n| [$"followup n=($n) kind=rereview to=review k=2" ($PASSED_WITH_SHOULD | last)] } | flatten
+  let answered_late = [
+    ...$PASSED ...(1..5 | each {|n| [$"followup n=($n) kind=rereview to=review k=2" $PASS] } | flatten)
+    "followup n=6 kind=rereview to=review k=2" $CHANGES "followup n=7 kind=fix to=implement k=1" $DONE
+  ]
+  let answered_nit = [...$FAULTED $FIXING $DONE "followup n=2 kind=rereview to=review k=2" $"($PASS) nit=1"]
   let four_reruns = 1..4 | each {|n| $"wait n=($n) shape=rerun" }
   [
     [name steps options expected];
@@ -1227,8 +1266,16 @@ def transition-cases []: nothing -> list<any> {
     ["a standard change over 16 files" $IMPLEMENTED {pr: {changed_files: 16}} $review]
     ["a new head after a review" $PASSED {pr: {head: $NEW_SHA}} $rereview]
     ["a new head that raises the review row" $PASSED {pr: {head: $NEW_SHA, protected_hits: ["AGENTS.md"]}} $review]
+    ["the first changes, answered by an implementer started in the lost one's place" [...$FAULTED "dispatch k=3 role=implement row=standard" ($DONE | str replace k=1 k=3)] {} $rereview]
+    ["the first changes, answered when the reviews are spent" $answered_late {} {action: ask, code: budget, cap: reviews}]
+    ["the same, after a round more" [...$answered_late ...(asked budget "Allow one more round" cap=reviews)] {answered: true} $rereview]
+    ["a nit in the pass after an answer that pushed nothing" $answered_nit {} $polish]
+    ["the round for that nit, with nothing pushed" [...$answered_nit "followup n=3 kind=polish to=implement k=1" $DONE] {} {action: land}]
+    ["a should repeated by a definition-of-done round, after its round" [...$polished "followup n=2 kind=dod to=review k=2" ($PASSED_WITH_SHOULD | last)] {} {action: land}]
     ["a block" [...$REVIEWED "report k=2 role=review verdict=block must=1"] {} {action: ask, code: block}]
     ["the first changes" $FAULTED {} {action: followup, to: implement, kind: fix}]
+    ["the first changes, answered with nothing pushed" [...$FAULTED $FIXING $DONE] {} $rereview]
+    ["the first changes, answered with a new head" [...$FAULTED $FIXING $DONE] {pr: {head: $NEW_SHA}} $rereview]
     ["the second changes" $CHANGED_TWICE {} ($escalate | insert hint $REVIEW_REPORT)]
     ["the second changes on the top row" [...$COMPLEX ...($CHANGED_TWICE | skip 3)] {} {action: ask, code: changes}]
     ["the third changes" [...$CHANGED_TWICE "escalation k=3 fail=model" "dispatch k=3 role=implement row=complex" $CHANGES] {} {action: ask, code: changes}]
@@ -1239,11 +1286,19 @@ def transition-cases []: nothing -> list<any> {
     ["failed checks a third time on the top row" [...$COMPLEX ...($PASSED | skip 3) ...$checked_twice] $failed {action: ask, code: checks}]
     ["a pass that left a should" $PASSED_WITH_SHOULD {} $polish]
     ["a pass that left a should, before failed checks" $PASSED_WITH_SHOULD $failed $polish]
-    ["a pass that left only a nit" [...$REVIEWED $"($PASS) should=0 nit=2"] {} {action: land}]
+    ["a pass that left only a nit" [...$REVIEWED $"($PASS) should=0 nit=2"] {} $polish]
+    ["a pass that left nothing" [...$REVIEWED $"($PASS) should=0 nit=0"] {} {action: land}]
     ["the round for a should, with nothing pushed" $polished {} {action: land}]
     ["the round for a should, with a new head" $polished {pr: {head: $NEW_SHA}} $rereview]
-    ["a second pass that left a should" [...$polished "followup n=2 kind=rereview to=review k=2" $"($PASS) should=1"] {} {action: land}]
+    ["a second pass that left a should" $passed_again {} $polish]
+    ["a second pass that left a nit" [...$polished "followup n=2 kind=rereview to=review k=2" $"($PASS) nit=1"] {} $polish]
+    ["the second round, with nothing pushed" $polished_again {} {action: land}]
+    ["the second round, with a new head" $polished_again {pr: {head: $NEW_SHA}} $rereview]
+    ["a third pass that left a should" [...$polished_again "followup n=4 kind=rereview to=review k=2" $"($PASS) should=1"] {} {action: land}]
     ["an implementer started after a pass that left a should" [...$PASSED_WITH_SHOULD "dispatch k=3 role=implement row=standard" ($DONE | str replace k=1 k=3)] {} {action: land}]
+    ["the same, then a new pass that left a should" [...$PASSED_WITH_SHOULD "dispatch k=3 role=implement row=standard" ($DONE | str replace k=1 k=3) "followup n=1 kind=rereview to=review k=2" ($PASSED_WITH_SHOULD | last)] {} $polish]
+    ["a nit that the owner was asked about at this head" [...$REVIEWED $"($PASS) nit=1" {ask: merge}] {} {action: wait-owner}]
+    ["a nit that no review could follow" [...$PASSED_WITH_SHOULD ...($rereviewed | drop 1) $"($PASS) nit=1"] {} {action: land}]
     ["a should whose implementer has ended" $PASSED_WITH_SHOULD {states: {ctx_1: stopped}} {action: land}]
     ["a should that no review could follow" [...$PASSED_WITH_SHOULD ...$rereviewed] {} {action: land}]
     ["a should that the owner approved" [...$PASSED_WITH_SHOULD ...(asked merge Approve $"sha=($SHA)")] {answered: true} {action: land}]
@@ -1277,7 +1332,7 @@ def answer-cases []: nothing -> list<any> {
   let answered = {answered: true}
   let abandoned = {action: close, how: abandoned}
   let waits = ["wait n=1" "wait n=2" "wait n=3" "wait n=4"]
-  let rereviews = 1..4 | each {|n| [$"followup n=($n) kind=rereview to=review k=2" $PASS] } | flatten
+  let rereviews = 1..6 | each {|n| [$"followup n=($n) kind=rereview to=review k=2" $PASS] } | flatten
   let moved = {answered: true, pr: {head: $NEW_SHA}}
   let titled = {answered: true, row: {title_pattern: $TITLE_PATTERN, changelog: "src/parser.ts"}, pr: {title: "Nope"}}
   let at_head = $"sha=($SHA) line="
@@ -1295,7 +1350,7 @@ def answer-cases []: nothing -> list<any> {
     ["Allow one more round" [...$PASSED ...$waits ...(asked budget "Allow one more round" cap=waits)] {answered: true, pr: {checks: pending}} {action: wait}]
     ["the reviews are spent" [...$PASSED ...$rereviews] $moved {action: ask, code: budget, cap: reviews}]
     ["one more review" [...$PASSED ...$rereviews ...(asked budget "Allow one more round" cap=reviews)] $moved {action: followup, to: review, kind: rereview}]
-    ["and no second one" [...$PASSED ...$rereviews ...(asked budget "Allow one more round" cap=reviews) "followup n=5 kind=rereview to=review k=2" $PASS] $moved {action: ask, code: budget, cap: reviews}]
+    ["and no second one" [...$PASSED ...$rereviews ...(asked budget "Allow one more round" cap=reviews) "followup n=7 kind=rereview to=review k=2" $PASS] $moved {action: ask, code: budget, cap: reviews}]
     ["Review it" [...$ROUTINE ...(asked scope "Review it")] {answered: true, pr: {changed_files: 16}} {action: start, role: review}]
     ["Resume" [...$with_you {answer: Resume}] $answered {action: land}]
     ["Try again" [...$PASSED ...(asked merge-refused "Try again")] $answered {action: land}]
@@ -4108,11 +4163,11 @@ def followup-cases []: nothing -> list<any> {
     + "characters; worker_done must carry `--report-path`.")
   let texts = [
     [name to options sent text];
-    ["fix" implement {steps: $FAULTED} "dispatch:ctx_1 --item 12" $"Findings: `($REVIEW_REPORT)`. PR: `($PR_URL)`. Fix every `must`, and a `should` where it is cheap; push, and report with the new head."]
-    ["polish" implement {steps: $PASSED_WITH_SHOULD} "dispatch:ctx_1 --item 12" $"Your change passed its review. Findings: `($REVIEW_REPORT)`. PR: `($PR_URL)`. Fix each `should` before your owner is asked to merge, and change nothing else. Leave one only when it is wrong or its fix costs more than it is worth, and say why under `## Decisions`. Push what you changed, and report with the head as it is then."]
+    ["fix" implement {steps: $FAULTED} "dispatch:ctx_1 --item 12" $"Findings: `($REVIEW_REPORT)`. PR: `($PR_URL)`. Fix every finding: each `must`, `should` and `nit`. Leave a `should` or a `nit` only when its fix would be wrong or can't be made in this pull request yet. Give the reason under `## Left open` in your report and under `## Decisions` in the pull request's description, as for a `must` you believe is wrong: the reviewer judges it. Push what you changed, and report with the head as it is then. A finding left with its reason is no `Outcome: blocked`."]
+    ["polish" implement {steps: $PASSED_WITH_SHOULD} "dispatch:ctx_1 --item 12" $"Your change passed its review. Findings: `($REVIEW_REPORT)`. PR: `($PR_URL)`. Fix every finding before your owner is asked to merge, each `should` and each `nit`, and change nothing else. Leave a `should` or a `nit` only when its fix would be wrong or can't be made in this pull request yet. Give the reason under `## Left open` in your report and under `## Decisions` in the pull request's description. Push what you changed, and report with the head as it is then. A finding left with its reason is no `Outcome: blocked`."]
     ["checks" implement {steps: $PASSED, pr: $failing} "dispatch:ctx_1 --item 12" $"These checks failed on `($PR_URL)`: `test`. Change only what makes them fail, push, and report with the new head. If a check's log cannot be read, or its cause is not in the repo, change nothing and report `Outcome: blocked`, with the reason in `Next`."]
     ["conflict" implement {steps: $PASSED} "dispatch:ctx_1 --item 12" $"`($PR_URL)` conflicts with `main`. Merge `origin/main` into your branch, resolve, push, and report with the new head. Do not rebase."]
-    ["rereview" review {steps: $PASSED} "dispatch:ctx_2 --item 12" $"PR: `($PR_URL)`. Branch: `fix-parser`. The branch moved. Fetch, review the new head against your findings in `($REVIEW_REPORT)`, and report."]
+    ["rereview" review {steps: $PASSED} "dispatch:ctx_2 --item 12" $"PR: `($PR_URL)`. Branch: `fix-parser`. Fetch, review the head as it is now against your findings in `($REVIEW_REPORT)`, and report. For a finding that nothing was pushed for, judge the reason that the description's `## Decisions` gives."]
     ["header" review {steps: $REJECTED} "dispatch:ctx_2 --item 12" $"Your report was rejected: `sha`. `Head` and `Reviewed-sha` are the full 40 characters from `git rev-parse HEAD`. ($send_again)"]
     ["nudge" review {steps: $REVIEWED, states: {ctx_2: working}} "dispatch:ctx_2" "You stopped without worker_done. Continue, then report."]
   ] | each-case "followup: the text of each kind" {|case|
@@ -4131,7 +4186,7 @@ def followup-cases []: nothing -> list<any> {
   }
   let again = asked budget "Allow one more round"
   let checked = ["followup n=1 kind=checks to=implement k=1" $DONE "followup n=2 kind=checks to=implement k=1" $DONE]
-  let rereviewed = 1..4 | each {|n| [$"followup n=($n) kind=rereview to=review k=2" $PASS] } | flatten
+  let rereviewed = 1..6 | each {|n| [$"followup n=($n) kind=rereview to=review k=2" $PASS] } | flatten
   let raisable = [
     [kind to steps cap];
     [fix implement [...$FAULTED $FIXING $DONE] fix]
@@ -4142,7 +4197,7 @@ def followup-cases []: nothing -> list<any> {
   let fixed = [
     [kind to steps cap];
     [dod implement [...$PASSED ...($checked | str replace checks dod)] dod]
-    [polish implement [...$PASSED_WITH_SHOULD "followup n=1 kind=polish to=implement k=1" $DONE] polish]
+    [polish implement [...$PASSED_WITH_SHOULD "followup n=1 kind=polish to=implement k=1" $DONE "followup n=2 kind=rereview to=review k=2" ($PASSED_WITH_SHOULD | last) "followup n=3 kind=polish to=implement k=1" $DONE] polish]
     [header review [...$REJECTED "followup n=1 kind=header to=review k=2" "malformed k=2 reason=sha"] header]
     [nudge review [...$REVIEWED "followup n=1 kind=nudge to=review k=2"] nudge]
   ]
@@ -4390,7 +4445,7 @@ def followup-cases []: nothing -> list<any> {
       assert-ended $run 0 {action: ask, code: script-error}
       assert equal $run.changes []
     }}
-    {name: "next: changes, fix, new head, rereview, a pass with a should, polish, rereview, land", run: {||
+    {name: "next: changes, fix, new head, rereview, a pass with a should, polish, rereview, polish, rereview, land", run: {||
       let moved = {pr: {head: $NEW_SHA}}
       assert-ended (run-factory $NEXT {steps: $FAULTED}) 0 {action: followup, to: implement, kind: fix}
       let fixing = [...$FAULTED ...(facts-written (run-factory (followup fix implement) {steps: $FAULTED}))]
@@ -4408,8 +4463,17 @@ def followup-cases []: nothing -> list<any> {
       let polished = record-of $polishing implement {Head: $polished_sha} $again
       assert-ended (run-factory $NEXT ($again | insert steps $polished)) 0 {action: followup, to: review, kind: rereview}
       let rereviewing = [...$polished ...(facts-written (run-factory (followup rereview review) ($again | insert steps $polished)))]
-      let final = record-of $rereviewing review {Reviewed-sha: $polished_sha} $again
-      assert-ended (run-factory $NEXT ($again | insert steps $final)) 0 {action: land}
+      let passed_again = record-of $rereviewing review {Reviewed-sha: $polished_sha} $again
+      assert-ended (run-factory $NEXT ($again | insert steps $passed_again)) 0 {action: followup, to: implement, kind: polish}
+
+      let final_sha = "4" | fill --width 40 --character "4"
+      let last = {pr: {head: $final_sha}}
+      let second = [...$passed_again ...(facts-written (run-factory (followup polish implement) ($again | insert steps $passed_again)))]
+      let polished_again = record-of $second implement {Head: $final_sha} $last
+      assert-ended (run-factory $NEXT ($last | insert steps $polished_again)) 0 {action: followup, to: review, kind: rereview}
+      let rereviewing_again = [...$polished_again ...(facts-written (run-factory (followup rereview review) ($last | insert steps $polished_again)))]
+      let final = record-of $rereviewing_again review {Reviewed-sha: $final_sha} $last
+      assert-ended (run-factory $NEXT ($last | insert steps $final)) 0 {action: land}
     }}
     {name: "next: changes twice, the escalation, then a deep review", run: {||
       let docs = {pr: {paths: ["docs/a.md"]}}
@@ -5349,24 +5413,66 @@ def landing-cases []: nothing -> list<any> {
         "Approve here, or merge it yourself on GitHub. For a change, answer in your own words." ""
       ] | str join "\n")
     }}
-    {name: "land: the merge ask shows the first `should` of the review it attaches, in one short line", run: {||
+    {name: "land: the merge ask lists each finding still open in the review it attaches, each in one short line", run: {||
       let ask = {|verdict, files|
         let steps = [...$IMPLEMENTED $"dispatch k=2 role=review row=deep ($IN_FOLDER)" ...($verdict | append [] | str replace "C:/work/2-review.md" "<dir>/report.md")]
         let run = run-land $steps {files: $files}
         assert-ended $run 0 {decision: asked}
         open --raw $"($run.folder)/state/bodies/12-ask.md" | lines | skip until {|line| $line starts-with "Findings: " } | skip 1 | drop 2
       }
-      let report = {|finding| {"report.md": $"FACTORY-REPORT v1\n\n## Findings\n\n- nit: a word.\n- should: ($finding)\n- should: the second\n"} }
+      let report = {|finding| {"report.md": $"FACTORY-REPORT v1\n\n## Findings\n\n- should: ($finding)\n  Why: it is so.\n- nit: a word.\n"} }
       let short = "The change goes beyond the request: the owner only asked why."
-      assert equal (do $ask $"($PASS) should=2 nit=1" (do $report $short)) ["" $"The reviewer's first `should`: ($short)"]
+      assert equal (do $ask $"($PASS) should=2 nit=1" (do $report $short)) ["" "Still open:" $"- should: ($short)" "- nit: a word." "- and 1 more in the attached review" "" "The worker was not sent these to fix."]
       let words = 1..60 | each { "word" } | str join " "
-      let cut = 1..40 | each { "word" } | str join " "
-      assert equal (do $ask $"($PASS) should=2" (do $report $words)) ["" $"The reviewer's first `should`: ($cut)…"]
+      let cut = 1..38 | each { "word" } | str join " "
+      assert equal (do $ask $"($PASS) should=1 nit=1" (do $report $words)) ["" "Still open:" $"- should: ($cut)…" "- nit: a word." "" "The worker was not sent these to fix."]
+      let eight = {"report.md": $"## Findings\n\n(1..8 | each {|n| $'- nit: word ($n).' } | str join "\n")\n"}
+      assert equal (do $ask $"($PASS) nit=8" $eight) ["" "Still open:" ...(1..6 | each {|n| $"- nit: word ($n)." }) "- and 2 more in the attached review" "" "The worker was not sent these to fix."]
       let retitled = $"($PASS) should=1" | append ["followup n=1 kind=dod to=implement k=1" $DONE]
-      assert equal (do $ask $retitled (do $report $short)) ["" $"The reviewer's first `should`, from before the title was corrected: ($short)"]
+      assert equal (do $ask $retitled (do $report $short)) ["" "Still open, from before the title was corrected:" $"- should: ($short)" "- nit: a word." "" "The worker was not sent these to fix."]
+      let agreed = {"report.md": "## Findings\n\nnone\n\n## Left open\n\n- The step: 0.4 is not out yet.\n"}
+      assert equal (do $ask $PASS $agreed) ["" "Left for a reason the reviewer agrees with:" "- The step: 0.4 is not out yet."]
       assert equal (do $ask $PASS (do $report $short)) []
-      assert equal (do $ask $"($PASS) should=1" {"report.md": "FACTORY-REPORT v1\n\nOne thing should change.\n"}) []
+      assert equal (do $ask $"($PASS) should=1" {"report.md": "FACTORY-REPORT v1\n\nOne thing should change.\n"}) ["" "Still open: see the findings in the attached review." "" "The worker was not sent these to fix."]
+      let both = {"report.md": "## Findings\n\n- nit: a word.\n\n## Left open\n\n- The step: 0.4 is not out yet.\n"}
+      assert equal (do $ask $"($PASS) nit=1" $both) ["" "Still open:" "- nit: a word." "" "The worker was not sent these to fix." "" "Left for a reason the reviewer agrees with:" "- The step: 0.4 is not out yet."]
       assert equal (do $ask $"($PASS) should=1" {}) []
+    }}
+    {name: "land: the merge ask gives the worker's reasons for what it left", run: {||
+      let review = $PASS | str replace "C:/work/2-review.md" "<dir>/review.md"
+      let round = {|n| [$"followup n=($n) kind=polish to=implement k=1" $"report k=1 role=implement outcome=done head=<sha> path=<dir>/left-($n).md"] }
+      let sent = [
+        $JOB $"dispatch k=1 role=implement row=standard ($IN_FOLDER)" $PR $DONE
+        $"dispatch k=2 role=review row=deep ($IN_FOLDER)" $"($review) should=1" ...(do $round 1)
+      ]
+      let long = 1..60 | each { "word" } | str join " "
+      let cut = 1..40 | each { "word" } | str join " "
+      let findings = "## Findings\n\n- should: The step needs 0.4.\n"
+      let left = "## Left open\n\n- The step: 0.4 is not out yet.\n"
+      let open = ["" "Still open:" "- should: The step needs 0.4."]
+      let because = ["" "Why the worker left them:"]
+      let later = ["followup n=2 kind=checks to=implement k=1" "report k=1 role=implement outcome=done head=<sha> path=<dir>/checks.md"]
+      let twice = [...$sent "followup n=2 kind=rereview to=review k=2" $"($review) should=1" ...(do $round 3)]
+      let no_round = [...$twice "followup n=4 kind=rereview to=review k=2" $"($review) should=1"]
+      let cases = [
+        [name steps files lines];
+        ["a reason" $sent {"left-1.md": $left} [...$open ...$because "- The step: 0.4 is not out yet."]]
+        ["a long reason" $sent {"left-1.md": $"## Left open\n- ($long)\n"} [...$open ...$because $"- ($cut)…"]]
+        ["nothing left" $sent {"left-1.md": "## Left open\n\nNone left open.\n"} $open]
+        ["no report" $sent {} $open]
+        ["a later report about the checks" [...$sent ...$later] {"left-1.md": $left, "checks.md": "## Left open\n- Else: no.\n"} [...$open ...$because "- The step: 0.4 is not out yet."]]
+        ["the second round's reasons only" $twice {"left-1.md": "## Left open\n- Old: no.\n", "left-3.md": $left} [...$open ...$because "- The step: 0.4 is not out yet."]]
+        ["no round left, so no stale reasons" $no_round {"left-1.md": $left, "left-3.md": $left} [...$open "" "The worker's last round came before this review."]]
+        ["a should repeated by a definition-of-done round" [...$sent "followup n=2 kind=dod to=review k=2" $"($review) should=1"] {"left-1.md": $left} [...$open ...$because "- The step: 0.4 is not out yet."]]
+        ["more reasons than an ask shows" $sent {"left-1.md": $"## Left open\n(1..8 | each {|n| $'- Word ($n): no.' } | str join "\n")\n"} [...$open ...$because ...(1..6 | each {|n| $"- Word ($n): no." }) "- and 2 more"]]
+        ["findings that cannot be read" $sent {"review.md": "## Findings\n\nThe step needs 0.4.\n", "left-1.md": $left} ["" "Still open: see the findings in the attached review." ...$because "- The step: 0.4 is not out yet."]]
+      ]
+      for case in $cases {
+        let run = run-land $case.steps {files: ({"review.md": $findings} | merge $case.files)}
+        assert-ended $run 0 {decision: asked}
+        let body = open --raw $"($run.folder)/state/bodies/12-ask.md" | lines | skip until {|line| $line starts-with "Findings: " } | skip 1 | drop 2
+        assert equal $body $case.lines $case.name
+      }
     }}
     {name: "land: the merge ask attaches the review of its head, whatever was reported since", run: {||
       let steps = [
@@ -9303,7 +9409,8 @@ def as-bot-cases []: nothing -> list<any> {
   ]
 }
 
-def main [] {
+# `only` runs the cases whose name matches this regular expression.
+def main [--only: string = ""] {
   let folder = mktemp --tmpdir --directory | path expand
   let policy_file = $folder | path join policy.toml
   shipped-policy-text | save $policy_file
@@ -9317,7 +9424,7 @@ def main [] {
     (stand-in-cases) (refusal-cases) (upkeep-cases) (ownership-cases) (intake-cases) (record-cases) (next-cases) (worker-cases) (look-first-cases) (push-guard-cases) (followup-cases)
     (wait-cases) (second-job-cases) (app-cases) (as-bot-cases) (owner-words-cases) (issue-cases) (definition-cases) (ask-cases) (landing-cases) (closing-cases) (answered-cases) (changed-output-cases) (dry-run-cases) (usage-cases)
     (doctor-cases) (provision-cases) (routing-check-cases) (sweep-cases) (health-cases)
-  ] | flatten
+  ] | flatten | where name =~ $only
   let failures = $cases | par-each --keep-order {|case|
     try { do $case.run; null } catch {|problem| {name: $case.name, problem: ($problem.rendered? | default $problem.msg)} }
   } | compact

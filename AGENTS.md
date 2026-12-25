@@ -293,7 +293,9 @@ worktrees, and brings you each finished pull request to approve or to merge your
 - **Approving a pull request** — a reviewed one waits on its item with an `Approve` button,
   and with the app set up it also asks for your review on GitHub. The button or an approving
   review merges it, at the reviewed commit only: a new commit, a note or further work after
-  it takes the approval back. Merge it yourself and the factory closes the job. For a change,
+  it takes the approval back. A review's findings, small ones too, go back to the worker
+  before you are asked, at most twice after a pass, and the ask lists the ones still open,
+  with the worker's reasons. Merge it yourself and the factory closes the job. For a change,
   answer the item in your own words: "Request changes" on GitHub takes an approval back but
   starts no work. GitHub takes no review of your own pull request, so without the app there
   is only the button and the merge.

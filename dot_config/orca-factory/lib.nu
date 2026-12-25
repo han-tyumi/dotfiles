@@ -38,7 +38,7 @@ const REPO_ONLY_KEYS = [check_command changelog title_pattern lens_extra]
 const REFUSALS = ["Do not merge" "Leave it open" "Stop" "Cancel"]
 
 # Caps that no policy key sets.
-const FIXED_CAPS = {fix: 1, polish: 1, checks: 2, reruns: 4, conflict: 2, escalation: 1, dod: 2, header: 1, nudge: 1}
+const FIXED_CAPS = {fix: 1, polish: 2, checks: 2, reruns: 4, conflict: 2, escalation: 1, dod: 2, header: 1, nudge: 1}
 
 const POLICY_CAPS = {
   dispatches: max_dispatches
@@ -918,7 +918,7 @@ def report-standing [
 # - `refusals`: every answer by the owner that refuses, on an ask of any chat.
 # - `caps`: how often each was used and raised. `header` and `nudge` are counted for the
 #   newest dispatch. A wait that ran checks again counts as one of the `reruns`, not of the
-#   `waits`. An implementer started after a pass that left a `should` counts as its `polish`.
+#   `waits`. An implementer started after a pass that left findings counts as a `polish`.
 export def parse-state [item: record]: nothing -> record {
   let read = read-events $item.events
   let comments = $read.comments
@@ -1006,7 +1006,7 @@ export def parse-state [item: record]: nothing -> record {
   let verdicts = $dispatches | each {|worker| $given | where dispatch == $worker.dispatch } | flatten
   let followup_count = {|followup_kind| $followups | where kind == $followup_kind | length }
   let newest_count = {|followup_kind| $followups | where kind == $followup_kind and k == $newest.k? | length }
-  let unpolished = $verdicts | where {|entry| $entry.verdict == "pass" and ($entry.should? | default 0) > 0 } | get -o 0
+  let unpolished = $verdicts | where {|entry| $entry.verdict == "pass" and (finding-count $entry [should nit]) > 0 } | get -o 0
   let polishers = if $unpolished == null { [] } else { $implements | where order > $unpolished.order }
   let used = {
     dispatches: ($dispatches | length)
@@ -1224,18 +1224,60 @@ export def crew-block [state: record, policy: record]: nothing -> list<string> {
   ] | compact
 }
 
-# The words of the first `should` among the findings of a review report, from the line it
-# begins on, or null when no line there begins with that mark.
-export def first-should [report: string]: nothing -> any {
-  let mark = [
-    '^\s*(?:(?:[-*]|\d+[.)]|###)\s+)?'
-    '(?:[`*]+should:?[`*]+(?:\s*\([^)]*\))?\s*[:—–-]*|should(?:\s*\([^)]*\))?\s*[:—–-]+)'
-    '\s*(?<words>\S.*)$'
-  ] | str join
-  $report | lines
-  | skip until {|line| $line =~ '^##\s+Findings\b' } | skip 1
-  | take until {|line| $line =~ '^##?\s' }
-  | parse --regex $mark | get -o 0.words
+# How many findings with these marks a review left.
+export def finding-count [verdict: any, marks: list<string>]: nothing -> int {
+  $marks | each {|mark| $verdict | get -o $mark | default 0 } | math sum
+}
+
+# The lines under a heading of a report, up to the next heading of its level or above. A
+# `### Left open` ends the findings it stands under.
+def section-lines [report: string, heading: string]: nothing -> list<string> {
+  let start = '(?i)^###?\s+' + $heading + '\b'
+  let section = $report | lines | skip until {|line| $line =~ $start }
+  if $section == [] { return [] }
+  let end = if ($section.0 starts-with "###") { '^#{1,3}\s' } else { '(?i)^(##?\s|###\s+left open\b)' }
+  $section | skip 1 | take until {|line| $line =~ $end }
+}
+
+# A section's lines with each wrapped sentence back on one line. A line goes on from the one
+# before it unless that one is blank or ends a sentence, or it is itself blank, a heading, a
+# list item, a finding's mark or a label such as `Why:`.
+def unwrapped []: list<string> -> list<string> {
+  let own_line = '(?i)^\s*($|#|[-*]\s|\d+[.)]\s|[\x60*]*((must|should|nit)[\x60*]*(\s*\([^)]*\))?|why|fix|where|file|line)[\x60*]*\s*:)'
+  $in | reduce --fold [] {|line, done|
+    let before = $done | last | default "" | str trim --right
+    if $before =~ '^\s*$|[.!?][)"\x27\x60*]*$' or $line =~ $own_line {
+      $done | append $line
+    } else {
+      $done | drop 1 | append $"($before) ($line | str trim)"
+    }
+  }
+}
+
+# The findings of a review report, in its order, each {mark, words}: `must`, `should` or
+# `nit`, and the words of the line that begins with that mark. The mark stands in ticks or
+# asterisks, or bare with a colon or a dash after it.
+export def findings-of [report: string]: nothing -> list<any> {
+  let start = '(?i)^\s*(?:(?:[-*]|\d+[.)]|###)\s+)?'
+  let mark = '(?<mark>must|should|nit)'
+  let words = '\s*(?<words>\S.*)$'
+  let ticked = $start + '[\x60*]+' + $mark + ':?[\x60*]+(?:\s*\([^)]*\))?\s*[:—–-]*' + $words
+  let bare = $start + $mark + '(?:\s*\([^)]*\))?(?:\s*[:—–]+|\s+-+\s)' + $words
+  section-lines $report Findings | unwrapped | each {|line|
+    let found = $line | parse --regex $ticked
+    if $found != [] { $found } else { $line | parse --regex $bare }
+  } | flatten | where words !~ '(?i)^(none|n/a)\W*$' | update mark {|finding| $finding.mark | lowercase }
+}
+
+# What a report says was left on purpose: each item under `## Left open`, or each line of
+# its own where nothing is listed. A line that says nothing was left is none.
+export def left-open [report: string]: nothing -> list<string> {
+  let item = '^(?:[-*]|\d+[.)])\s+'
+  let says_nothing = '(?i)^(no|none|nothing|n/a)(\s+(findings?|items?|else|more|to|report|is|are|was|were|left|open|remains?))*(\s*[.,;:—–].*|\s+-.*)?$'
+  let own_lines = section-lines $report "Left open" | unwrapped | where $it =~ '^[^\s#]'
+  let listed = $own_lines | where $it =~ $item
+  if $listed != [] { $listed } else { $own_lines } | each {|line| $line | str replace --regex $item "" }
+  | where {|line| ($line | str replace --all --regex '[*_\x60()]' "" | str trim) !~ $says_nothing }
 }
 
 # Whether the newest dispatch's worker may still be at work. A link Orca calls `working`
@@ -1487,7 +1529,13 @@ def decide [state: record, pr: any, answered: bool, now: datetime]: nothing -> r
   }
   if $verdict.verdict == "block" { return (ask-action block) }
   if $verdict.verdict == "changes" {
-    if $state.changes == 1 { return (followup-action $state $pr implement fix) }
+    if $state.changes == 1 {
+      # Nothing was pushed in the round for these findings, so the reviewer judges the reasons.
+      let is_answered = not $is_blocked and (round-after $state $verdict fix) != null
+      if not $is_answered { return (followup-action $state $pr implement fix) }
+      if (is-under-cap $state $policy reviews) { return (followup-action $state $pr review rereview) }
+      return (ask-action budget reviews)
+    }
     if $state.changes == 2 and $can_escalate {
       return (start-action $state implement --escalate --hint $verdict.path)
     }
@@ -1526,16 +1574,32 @@ export def wait-cap [pr: record]: nothing -> string {
   if $pr.checks == "unstarted" { "reruns" } else { "waits" }
 }
 
-# Whether the implementer still owes a pass its one round for the `should` findings. It is
-# left out when no review could follow it, when the implementer is gone, and once the owner
-# was asked about this very commit.
+# Whether the implementer still owes a pass a round for the findings it left. A pass gets one
+# round, whether or not anything was pushed in it, and a job at most two. It is left out when
+# no review could follow it, when the implementer is gone, and once the owner was asked about
+# this very commit.
 export def is-polish-due [state: record, policy: record]: nothing -> bool {
   let verdict = newest-verdict $state
-  if $verdict.verdict? != "pass" or ($verdict.should? | default 0) == 0 { return false }
+  if $verdict.verdict? != "pass" or (finding-count $verdict [should nit]) == 0 { return false }
   if not (is-under-cap $state $policy polish) or not (is-under-cap $state $policy reviews) { return false }
   if ($state.asks | any {|ask| $ask.sha? == $verdict.sha }) { return false }
   let implementer = $state.dispatches | where role == "implement" | last
-  $implementer != null and not (is-out-of-reach $implementer)
+  if $implementer == null or (is-out-of-reach $implementer) { return false }
+  (polish-round $state) == null
+}
+
+# The round in which a pass's findings were sent back, or null. A reviewer sent on for a line of
+# its report judges the same commit again, which calls for no other round.
+export def polish-round [state: record]: nothing -> any {
+  let looks = $state.followups | where kind == "rereview" | append ($state.dispatches | where role == "review")
+  round-after $state ($looks | sort-by order | last) polish
+}
+
+# The round in which a review's findings were sent back: the first follow-up of this kind after
+# `since`, or the start of an implementer in place of one that was lost. Null when they never were.
+export def round-after [state: record, since: record, kind: string]: nothing -> any {
+  $state.followups | where kind == $kind | append ($state.dispatches | where role == "implement")
+  | where order > $since.order | sort-by order | get -o 0
 }
 
 # The verdict of the newest reviewer, or null. An older reviewer's must not stand in for one
@@ -3315,8 +3379,8 @@ export def followup-plan [state: record, policy: record, to: string, kind: strin
   let is_rereview = $kind == "rereview"
   let lenses = if $is_rereview { [] } else { expected-lenses $state $worker }
   let text = match $kind {
-    "fix" => $"Findings: `($verdict.path)`. PR: `($state.pr.url)`. Fix every `must`, and a `should` where it is cheap; push, and report with the new head."
-    "polish" => $"Your change passed its review. Findings: `($verdict.path)`. PR: `($state.pr.url)`. Fix each `should` before your owner is asked to merge, and change nothing else. Leave one only when it is wrong or its fix costs more than it is worth, and say why under `## Decisions`. Push what you changed, and report with the head as it is then."
+    "fix" => $"Findings: `($verdict.path)`. PR: `($state.pr.url)`. Fix every finding: each `must`, `should` and `nit`. Leave a `should` or a `nit` only when its fix would be wrong or can't be made in this pull request yet. Give the reason under `## Left open` in your report and under `## Decisions` in the pull request's description, as for a `must` you believe is wrong: the reviewer judges it. Push what you changed, and report with the head as it is then. A finding left with its reason is no `Outcome: blocked`."
+    "polish" => $"Your change passed its review. Findings: `($verdict.path)`. PR: `($state.pr.url)`. Fix every finding before your owner is asked to merge, each `should` and each `nit`, and change nothing else. Leave a `should` or a `nit` only when its fix would be wrong or can't be made in this pull request yet. Give the reason under `## Left open` in your report and under `## Decisions` in the pull request's description. Push what you changed, and report with the head as it is then. A finding left with its reason is no `Outcome: blocked`."
     "checks" => $"These checks failed on `($state.pr.url)`: `($failed_checks | str join ', ' | str replace --all --regex '\s+' ' ')`. Change only what makes them fail, push, and report with the new head. If a check's log cannot be read, or its cause is not in the repo, change nothing and report `Outcome: blocked`, with the reason in `Next`."
     "dod" => (match $missed.line {
       "changelog" => $"This change needs an entry in `($policy.changelog)`. Add it, push, and report with the new head."
@@ -3330,7 +3394,7 @@ export def followup-plan [state: record, policy: record, to: string, kind: strin
       (if $to == "implement" and $verdict.verdict? == "changes" { $"Open findings: `($verdict.path)`." })
       (if $to == "implement" { "Do it, push, and report with the new head." } else { "Answer in a new report file, and report." })
     ] | compact | str join "\n\n")
-    "rereview" => $"PR: `($state.pr.url)`. Branch: `($state.pr.branch)`. The branch moved. Fetch, review the new head against your findings in `($verdict.path)`, and report."
+    "rereview" => $"PR: `($state.pr.url)`. Branch: `($state.pr.branch)`. Fetch, review the head as it is now against your findings in `($verdict.path)`, and report. For a finding that nothing was pushed for, judge the reason that the description's `## Decisions` gives."
     "header" => ([
       $"Your report was rejected: `($rejected.reason)`."
       (header-text $rejected.reason $lenses ($state | select repo author))

@@ -67,6 +67,10 @@ const CLOCK_DIFFERENCE = 5min
 # How much of a reviewer's finding a merge ask shows, in characters.
 const FINDING_LENGTH = 200
 
+# How many lines of each of its lists a merge ask shows.
+const FINDINGS_SHOWN = 6
+const IN_REVIEW = "more in the attached review"
+
 # What a report path may hold, once its backslashes are forward slashes: letters, digits,
 # `/`, `:`, `.`, `_`, `-` and spaces.
 const REPORT_PATH = '^[\p{L}\p{N}/:._ -]+$'
@@ -1297,17 +1301,50 @@ def next-line [file: string]: nothing -> any {
   try { (parse-report (open --raw $file | into string) []).next } catch { null }
 }
 
-# The line of a merge ask that gives the first `should` of the review behind it, or null when
-# there is none or its report cannot be read. A title that was put right moves no head, so the
-# review can still complain of the old one.
-def finding-line [state: record, verdict: record]: nothing -> any {
-  let file = report-file $state $verdict
-  if $verdict.should == 0 or $file == null { return null }
-  let words = try { first-should (open --raw $file | into string) } catch { null }
-  if $words == null { return null }
-  let is_retitled = $state.followups | any {|sent| $sent.kind == "dod" and $sent.to == "implement" and $sent.order > $verdict.order }
+# The text of a report, or an empty one when there is no file or it cannot be read.
+def report-text [file: any]: nothing -> string {
+  if $file == null { return "" }
+  try { open --raw $file | into string } catch { "" }
+}
+
+# The first lines of a list for an ask, each shortened. The last line counts what is left out
+# of `total`, in the words of `rest`.
+def short-list [total: int, rest: string]: list<string> -> string {
+  let shown = $in | first $FINDINGS_SHOWN | each {|line| $"- ($line | shortened $FINDING_LENGTH)" }
+  let more = $total - ($shown | length)
+  $shown | append (if $more > 0 { $"- and ($more) ($rest)" }) | str join "\n"
+}
+
+# The part of a merge ask that gives the findings still open in the review behind it, why the
+# worker left them, and what the review agreed to leave. Null when the review names none. A
+# title that was put right moves no head, so the review can still complain of the old one.
+def open-findings-text [state: record, verdict: record]: nothing -> any {
+  let review = report-text (report-file $state $verdict)
+  let counted = finding-count $verdict [must should nit]
+  let findings = if $counted > 0 { findings-of $review } else { [] }
+  let has_unread = $counted > 0 and $findings == [] and $review != ""
+  let agreed = left-open $review
+  let round = polish-round $state
+  let answer = if $round != null {
+    $state.reports | where role == "implement" and order > $round.order | get -o 0
+  }
+  let reasons = if $counted > 0 and $answer != null { left-open (report-text (report-file $state $answer)) } else { [] }
+  let is_retitled = $state.followups | any {|followup| $followup.kind == "dod" and $followup.to == "implement" and $followup.order > $verdict.order }
   let age = if $is_retitled { ", from before the title was corrected" }
-  $"The reviewer's first `should`($age): ($words | shortened $FINDING_LENGTH)"
+  let still_open = $findings | each {|finding| $"($finding.mark): ($finding.words)" }
+  let paragraphs = [
+    (if $still_open != [] {
+      $"Still open($age):\n($still_open | short-list ([$counted ($still_open | length)] | math max) $IN_REVIEW)"
+    } else if $has_unread {
+      $"Still open($age): see the findings in the attached review."
+    })
+    (if $round == null and ($still_open != [] or $has_unread) {
+      if $state.caps.polish.used > 0 { "The worker's last round came before this review." } else { "The worker was not sent these to fix." }
+    })
+    (if $reasons != [] { $"Why the worker left them:\n($reasons | short-list ($reasons | length) more)" })
+    (if $agreed != [] { $"Left for a reason the reviewer agrees with:\n($agreed | short-list ($agreed | length) $IN_REVIEW)" })
+  ] | compact
+  if $paragraphs != [] { $paragraphs | str join "\n\n" }
 }
 
 # Raises an ask on a job's item, then writes the comment that names it. `ask` is {code,
@@ -1491,7 +1528,7 @@ def "main land" [
           ] | compact | str join "\n\n")
           after: ([
             (crew-block $job $rows | str join "\n")
-            (finding-line $job $verdict)
+            (open-findings-text $job $verdict)
             $"($places), or merge it yourself on GitHub. For a change, answer in your own words."
           ] | compact | str join "\n\n")
           report: $verdict
