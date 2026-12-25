@@ -69,6 +69,11 @@ events = "off"
 maintenance = "report"
 auto_admit = []
 request_comments = "none"
+
+# What is written on a job's pull request on GitHub: "off" reads nothing, and "on" sends the
+# owner's reviews and comments to the worker, answers them there, and shows everyone else's on
+# the job's item. It takes the GitHub App, and does nothing for a job opened without it.
+pr_feedback = "off"
 lenses_off = []
 protected = [".github/**", "**/AGENTS.md", "**/CLAUDE.md", "**/.claude/**", "**/.agents/**", "**/.mcp.json"]
 

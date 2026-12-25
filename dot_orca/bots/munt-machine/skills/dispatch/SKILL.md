@@ -68,7 +68,7 @@ Other wakes (first matching row):
 | Woke by | Do |
 |---|---|
 | Handoff mail whose payload names Balrog as `from` and whose body starts `FACTORY-FOLLOWUP` (Home passed on words my owner added); or mail headed `From: ORCA:ITEMS` with the subject `Your owner commented` whose comment answers no open ask (that subject on mail from a worker or a chat is the last row) | Write the words (of a follow-up: everything below its first line) to `<dir>/note.md`, `nu ~/.config/orca-factory/factory.nu note --item <item> --text-file "<dir>/note.md"`, then The loop. Never reply |
-| Handoff mail whose payload names Balrog as `from` and whose body starts `FACTORY-NUDGE` (my sweep run found this job quiet, or its pull request approved, merged or closed on GitHub) | Never reply. The loop; when the mail's second line is `Do: ask-stalled`, add `--stalled` to its first `next` |
+| Handoff mail whose payload names Balrog as `from` and whose body starts `FACTORY-NUDGE` (my sweep run found this job quiet, or its pull request on GitHub approved, merged, closed or commented on) | Never reply. The loop; when the mail's second line is `Do: ask-stalled`, add `--stalled` to its first `next` |
 | A worker's question, or a worker's `Blocked:` escalation | `escalate` skill |
 | Orca says a worker stopped, failed, is gone or waits on a prompt or limit (not a `worker_done`). Its "Worker stopped without reporting" escalation is one of these and comes only once | `escalate` skill, in the turn it arrives |
 | A chat message while the item is Needs you | Do not record it as an answer. Reply "Answer on the item." |

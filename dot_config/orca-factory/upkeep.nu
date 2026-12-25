@@ -56,11 +56,6 @@ const EMPTY_DIGEST = {last_run: null, last_error: null, consecutive_errors: 0, d
 # The standing item the digest is posted on.
 const DIGEST_TITLE = "Factory digest"
 
-# The line that ends an issue the factory opens on Windows, before the agent's identity, and
-# what that identity must look like: `<harness>:<model>`.
-const ASSISTED_BY = "🤖 Assisted-by: "
-const IDENTITY_PATTERN = '^[a-z0-9-]+:[A-Za-z0-9._\[\]-]+$'
-
 # Runs a subcommand's work. An error ends the script with the error's text.
 def run-command [work: closure] {
   try { do $work } catch {|problem|
@@ -297,20 +292,10 @@ def factory-issues [context: record, facts: record]: nothing -> list<any> {
   $issues
 }
 
-# The line that ends an issue the factory opens: on Windows `Assisted-by` with what
-# `agent-identity` prints, run with Git's bash; elsewhere none. Raises unless the script
-# exits 0 and prints one line of the form `<harness>:<model>`.
+# The line that ends an issue the factory opens, after a blank one, or nothing where none is due.
 def attribution [context: record]: nothing -> string {
-  if $nu.os-info.name != "windows" { return "" }
-  let exec_path = run-ext $context.git ["--exec-path"]
-  if $exec_path.exit_code != 0 { error make {msg: $"git --exec-path failed: ($exec_path.stderr | one-line)"} }
-  let bash = find-bash $exec_path.stdout
-  let run = run-ext $bash [$context.identity]
-  let printed = $run.stdout | str trim --right --char "\n" | str trim --right --char "\r" | lines
-  if $run.exit_code != 0 or ($printed | length) != 1 or not ($printed.0 =~ $IDENTITY_PATTERN) {
-    error make {msg: $"($context.identity) printed no one identity of the form harness:model, so no issue is opened"}
-  }
-  $"\n($ASSISTED_BY)($printed.0)\n"
+  let stamp = agent-stamp $context.git $context.identity
+  if $stamp == "" { "" } else { $"\n($stamp)\n" }
 }
 
 # Opens the issue of a finding and returns its URL. `facts` is {issue, label, tail}: the

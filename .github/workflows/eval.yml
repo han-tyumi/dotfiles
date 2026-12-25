@@ -61,6 +61,7 @@ jobs:
           nu=$(nix build --no-link --print-out-paths --inputs-from ./dot_config/nix-darwin nixpkgs#nushell)
           bash .github/scripts/nu-parse.sh "$nu/bin/nu"
           "$nu/bin/nu" --no-config-file .github/scripts/factory-tests.nu
+          "$nu/bin/nu" --no-config-file .github/scripts/feedback-tests.nu
           "$nu/bin/nu" --no-config-file .github/scripts/intake-tests.nu
           "$nu/bin/nu" --no-config-file .github/scripts/upkeep-tests.nu
 
@@ -228,6 +229,8 @@ jobs:
           $ErrorActionPreference = 'Stop'
           nu --no-config-file .github/scripts/factory-tests.nu
           if ($LASTEXITCODE) { throw "factory-tests.nu failed" }
+          nu --no-config-file .github/scripts/feedback-tests.nu
+          if ($LASTEXITCODE) { throw "feedback-tests.nu failed" }
           nu --no-config-file .github/scripts/intake-tests.nu
           if ($LASTEXITCODE) { throw "intake-tests.nu failed" }
           nu --no-config-file .github/scripts/upkeep-tests.nu

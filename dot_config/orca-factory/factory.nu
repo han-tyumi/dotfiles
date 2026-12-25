@@ -28,6 +28,7 @@
 #   13  the part that was asked for is not built
 
 use lib.nu *
+use feedback.nu *
 
 # `land` and `close` take no other policy than this one.
 const OWN_POLICY = path self policy.toml
@@ -282,6 +283,98 @@ def read-pr-standing [context: record, url: string]: nothing -> record {
   let view = gh-output $context.gh [pr view $url "--json" "state,headRefOid,reviews"] | from json
     | require-fields "the pull request" [state headRefOid reviews]
   {state: $view.state, head: $view.headRefOid, reviews: (review-records $view.reviews)}
+}
+
+# What people wrote on a job's pull request, or null under a policy that does not follow it.
+def read-comments [context: record, state: record, policy: record]: nothing -> any {
+  if (follows-feedback $state $policy) { read-feedback $context.gh $state.repo $state.pr.number }
+}
+
+# Posts the answers that are due on a job's pull request, and returns how many it recorded. One
+# that GitHub does not take is told, and tried again at the next look. One whose comment is no
+# longer there is told and recorded as `gone`.
+def post-replies [context: record, state: record, comments: list<any>, identity: string]: nothing -> int {
+  let refs = refs-of ($state.notes ++ $state.surfaced)
+  let reports = $state.reports | where role == "implement" | each {|report|
+    $report | insert replies (replies-of (report-text (report-file $state $report)) $refs)
+  }
+  let due = due-replies $state $reports
+  if $due == [] { return 0 }
+  let mark = try { agent-stamp git $identity } catch {|problem|
+    print --stderr $"No answer was posted on the pull request: ($problem.msg | one-line)"
+  }
+  if $mark == null { return 0 }
+  mut recorded = 0
+  for reply in $due {
+    let comment = $comments | where ref == $reply.ref | get -o 0
+    if $comment == null {
+      print --stderr $"The answer to ($reply.ref) was not posted: its comment is not there any more, or not among the newest."
+      record-done $context $state.item replied {refs: $reply.ref, how: gone} $"The comment ($reply.ref) is gone"
+      $recorded = $recorded + 1
+      continue
+    }
+    let post = reply-post $comment $reply.text {repo: $state.repo, number: $state.pr.number, mark: $mark}
+    let problem = if not (is-posted $post.words $comment $comments $state.author) {
+      let body_file = $"($context.state)/bodies/($state.item)-reply-($reply.ref).md"
+      save-text $context $body_file $post.body
+      write-as-factory $context $state [api "--method" POST $post.endpoint "-F" $"body=@($body_file)"]
+    }
+    if $problem == null {
+      record-done $context $state.item replied {refs: $reply.ref} $"The answer to ($reply.ref) was posted"
+      $recorded = $recorded + 1
+    } else {
+      print --stderr $"The answer to ($reply.ref) was not posted: ($problem)"
+    }
+  }
+  $recorded
+}
+
+# Runs a `gh` command that writes on a job's pull request, and returns what went wrong, or null.
+def write-as-factory [context: record, state: record, arguments: list<string>]: nothing -> any {
+  if $context.dry_run {
+    announce [$context.gh ...$arguments]
+    return null
+  }
+  try {
+    let run = write-with-gh {gh: $context.gh, state: $context.state} $state.repo $arguments --author $state.author
+    if $run.exit_code != 0 { $run.stderr | one-line }
+  } catch {|failure| $failure.msg | one-line }
+}
+
+# Takes up what is new on a job's pull request: the owner's words become a note for the
+# worker, each marked as seen there, and everyone else's are shown on the item. Returns whether
+# there was any.
+def take-up-feedback [context: record, state: record, comments: list<any>]: nothing -> bool {
+  let fresh = new-feedback $state $comments
+  if $fresh.owner != [] {
+    save-note $context $state (feedback-note $fresh.owner $comments $state.login) {refs: ($fresh.owner.ref | str join ",")} | ignore
+    let problem = write-as-factory $context $state (seen-command $fresh.owner)
+    if $problem != null { print --stderr $"The comments were not marked as seen: ($problem)" }
+  }
+  if $fresh.others != [] {
+    let refs = $fresh.others.ref | str join ","
+    let text_file = $"($context.state)/bodies/($state.item)-surfaced-(file-stamp).md"
+    save-text $context $text_file (surfaced-text $fresh.others $state.login)
+    change-item $context [comment $"($state.item)" "--text-file" $text_file] | ignore
+    record-done $context $state.item surfaced {refs: $refs} "The comments were shown on the item"
+  }
+  $fresh.owner != [] or $fresh.others != []
+}
+
+# A job after what people wrote on its pull request was taken up, and the answers that are due
+# were posted. Once the pull request is merged or closed, only the answers are. What GitHub
+# does not give or take there never stops the job. `facts` is {policy, identity}.
+def follow-pull-request [context: record, state: record, pr: any, facts: record]: nothing -> record {
+  let is_open = $pr.state? == "OPEN"
+  let has_taken = refs-of ($state.notes ++ $state.surfaced) | is-not-empty
+  if $pr == null or not ($is_open or $has_taken) { return $state }
+  let comments = try { read-comments $context $state $facts.policy } catch {|problem|
+    print --stderr $"The comments on the pull request were not read: ($problem.msg | one-line)"
+  }
+  if $comments == null { return $state }
+  let recorded = post-replies $context $state $comments $facts.identity
+  let has_news = $is_open and (take-up-feedback $context $state $comments)
+  if $recorded > 0 or $has_news { read-own-job $context $state.item } else { $state }
 }
 
 def main [] {
@@ -850,6 +943,7 @@ def "main next" [
   --item: int
   --answered
   --stalled
+  --identity: path = "~/.local/bin/agent-identity"  # The script that prints the agent's identity.
   --orca: path = "orca", --gh: path = "gh", --state: path, --policy: path, --dry-run
 ] {
   require-flags {item: $item}
@@ -882,6 +976,9 @@ def "main next" [
       try { if $job.pr != null { read-pr $gh $job.pr.url $rows } }
     } else {
       read-live-pr $context $job $rows
+    }
+    let job = if $is_refused { $job } else {
+      follow-pull-request $context $job $pr {policy: $rows, identity: ($identity | path expand | slashed)}
     }
     let action = next-action ($job | merge $facts) $pr $answered $stalled (date now)
     if $action.action not-in [classify start] or ($job.description | is-empty) {
@@ -997,6 +1094,7 @@ def "main start" [
           $note in $job.undelivered_notes or ($note.path | default "" | path exists)
         })
       })
+      others: (if $retry_of == null and $role == "implement" { read-others $context $job $place.policy })
       done_means: (if $done_means_file != null { open --raw $done_means_file | into string })
       retried_task: $retried_task
       usage: (refresh-usage $orca (read-usage $usage $now) $now)
@@ -1066,6 +1164,13 @@ def "main start" [
   }
 }
 
+# What others wrote on a job's pull request and the owner was shown, or null when it is not read.
+def read-others [context: record, state: record, policy: record]: nothing -> any {
+  if $state.surfaced == [] { return null }
+  let refs = refs-of $state.surfaced
+  try { read-comments $context $state $policy | default [] | where {|comment| $comment.ref in $refs } } catch { null }
+}
+
 # Sends a job's worker on with a message of the script's.
 def "main followup" [
   --item: int
@@ -1083,7 +1188,11 @@ def "main followup" [
       home: ("~" | path expand | slashed)
       bodies: $"($context.state)/bodies"
       pr: (if $kind in [checks dod] and $job.pr != null { read-pr $gh $job.pr.url $place.policy })
-      notes: (if $kind == "owner" { read-notes $job.undelivered_notes })
+      notes: (match $kind {
+        "owner" => (read-notes $job.undelivered_notes)
+        "rereview" => (read-notes ($job.notes | where refs? != null and order > ($job.review_brief.order? | default (-1))))
+      })
+      others: (if $kind == "owner" { read-others $context $job $place.policy })
     }
     require-plan $plan
 
@@ -1119,12 +1228,17 @@ def "main note" [
     } | get -o 0
     if $saved != null { return (show $context ($saved | select n path)) }
 
-    let n = ($job.notes | length) + 1
-    let fact = {n: $n, path: $"($context.state)/notes/($item)-($n).md"}
-    save-text $context $fact.path $words
-    record-done $context $item note $fact $"Note ($n) was saved in ($fact.path)"
-    show $context $fact
+    show $context (save-note $context $job $words {})
   }
+}
+
+# Saves the owner's words as the job's next note, with these fields besides.
+def save-note [context: record, state: record, words: string, fields: record]: nothing -> record {
+  let n = ($state.notes | length) + 1
+  let fact = {n: $n, path: $"($context.state)/notes/($state.item)-($n).md"}
+  save-text $context $fact.path $words
+  record-done $context $state.item note ($fact | merge $fields) $"Note ($n) was saved in ($fact.path)"
+  $fact
 }
 
 def reminder-name [item: int]: nothing -> string { $"Checks item ($item)" }
@@ -1521,6 +1635,16 @@ def "main land" [
     } else {
       land-decision $job $pr {policy: $rows}
     }
+    let look = if $landing.decision in [merge raise] {
+      try { {comments: (read-comments $context $job $rows)} } catch {|problem| {problem: ($problem.msg | one-line)} }
+    }
+    let refusal = if $look.problem? != null {
+      $"the comments on the pull request were not read \(($look.problem)\): run `next` again"
+    } else if $look.comments? != null and (has-owner-news $job $look.comments) {
+      "your owner wrote on the pull request since: run `next` again"
+    }
+    if $refusal != null { stop 6 {refused: $refusal} $refusal }
+    let comments = $look.comments?
     match $landing.decision {
       "refuse" => { stop 6 {refused: $landing.reason} $landing.reason }
       "merge" => { show $context (merge-pr $context $job $rows $pr $landing.sha) }
@@ -1530,6 +1654,7 @@ def "main land" [
         let unchanged_file = report-file $job $unchanged
         let verdict = $job.verdicts | where sha == $landing.sha | last
         let places = if $job.author == $job.login { "Approve here" } else { "Approve here or on GitHub" }
+        let change = if $comments == null { "answer" } else { "comment on it there, or answer here" }
         raise-ask $context $job (ask-form $job merge {sha: $landing.sha} | merge {
           code: merge
           fields: {sha: $landing.sha}
@@ -1544,11 +1669,12 @@ def "main land" [
           after: ([
             (crew-block $job $rows | str join "\n")
             (open-findings-text $job $verdict)
-            $"($places), or merge it yourself on GitHub. For a change, answer in your own words."
+            (if $comments != null { others-text $job $comments })
+            $"($places), or merge it yourself on GitHub. For a change, ($change) in your own words."
           ] | compact | str join "\n\n")
           report: $verdict
         })
-        let notes = request-owner-review $context $job
+        let notes = if $landing.is_repeat { [] } else { request-owner-review $context $job }
         show $context ({decision: asked} | merge (if $notes == [] { {} } else { {notes: $notes} }))
       }
       _ => { show $context {decision: $landing.decision} }
@@ -1783,7 +1909,7 @@ def stalled-lines [context: record, usage: any]: nothing -> list<any> {
 }
 
 # What `stalled-reason` needs besides the item, read once a pass: {bot, chats, home, work,
-# weekly_hold, now}.
+# weekly_hold, now, policy}.
 def stall-facts [context: record, usage: any]: nothing -> record {
   let policy = load-policy $context.policy
   let bot = $policy.factory.bot
@@ -1792,7 +1918,20 @@ def stall-facts [context: record, usage: any]: nothing -> record {
   let chats = orca-json $context.orca [bot chats "--bot" $bot]
   {
     bot: $bot, chats: (chat-ids $chats), home: (home-chat-id $chats), work: (list-work $context.orca $bot)
-    weekly_hold: $weekly_hold, now: $now
+    weekly_hold: $weekly_hold, now: $now, policy: $policy
+  }
+}
+
+# Whether anything on a job's pull request waits to be taken up. Not when it cannot be read,
+# which is told.
+def has-new-comments [context: record, state: record, policy: record]: nothing -> bool {
+  let rows = policy-for $policy $state.repo {login: $state.login, path: null, os: $nu.os-info.name}
+  try {
+    let comments = read-comments $context $state $rows
+    $comments != null and (new-feedback $state $comments | values | any {|fresh| $fresh != [] })
+  } catch {|problem|
+    print --stderr $"The comments on the pull request of item ($state.item) were not read: ($problem.msg | one-line)"
+    false
   }
 }
 
@@ -1801,7 +1940,10 @@ def item-lines [context: record, facts: record, number: int]: nothing -> list<an
   let job = job-record (read-item $context.orca $number)
   let state = $job.state
   if not (is-job-item $state) { return [] }
-  let pr = if $state.pr != null { try { read-pr-standing $context $state.pr.url } catch { null } }
+  let standing = if $state.pr != null { try { read-pr-standing $context $state.pr.url } catch { null } }
+  let pr = if $standing != null {
+    $standing | insert has_feedback ($standing.state == "OPEN" and (has-new-comments $context $state $facts.policy))
+  }
   let reason = stalled-reason $job ($facts | insert pr $pr)
   let line = {item: $number, title: $state.title}
   let reasons = if $reason != null { [($line | merge $reason)] } else { [] }

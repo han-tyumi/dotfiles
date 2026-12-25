@@ -926,7 +926,7 @@ def detect-cases []: nothing -> list<any> {
       for script in $scripts {
         let run = run-detect [detect "--apply" "--kind" ci-red] ((red-options) | insert identity_script $script)
         assert equal [$run.exit_code $run.changes] [1 []] $script
-        assert str contains $run.detector.last_error "printed no one identity of the form harness:model, so no issue is opened"
+        assert str contains $run.detector.last_error "printed no one identity of the form harness:model, so nothing is written on GitHub"
       }
       let ended = run-detect [detect "--apply" "--kind" ci-red] ((red-options) | insert identity_script "#!/bin/sh\nprintf 'claude-code:claude-opus-5-5[1m]\\n'\n")
       assert equal [$ended.exit_code ($ended.bodies.0.text | lines | last)] [0 "🤖 Assisted-by: claude-code:claude-opus-5-5[1m]"]
