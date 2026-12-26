@@ -306,7 +306,7 @@ worktrees, and brings you each finished pull request to approve or to merge your
   own words, or on GitHub in a repo that has `pr_feedback` on (below); in any other,
   "Request changes" there takes an approval back but starts no work. GitHub takes no review
   of your own pull request, so without the app there is only the button and the merge.
-- **Reviewing on GitHub** — with `pr_feedback = "on"` in a repo's row, and the app set up,
+- **Reviewing on GitHub** — with `pr_feedback = "on"` in a repo's row or its owner's, and the app set up,
   what you write on the factory's pull request there goes to the worker as your words: a
   review, a comment on a line or one in the conversation. A 👀 shows that it was taken up,
   and goes away once it is answered. The worker makes the change or answers the question, and
