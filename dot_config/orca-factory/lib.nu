@@ -10,6 +10,9 @@
 const UPKEEP_KINDS = [ci-red pins security]
 const IMPLEMENT_ROWS = [trivial routine standard complex]
 const REVIEW_ROWS = [light deep risk]
+
+# How many files a trivial or routine job's pull request may change and still be a small one.
+const SMALL_JOB_FILE_LIMIT = 15
 const LENS_KEYS = [approach docs verify security deps workflow ui]
 export const OWNER_REQUEST = "owner request"
 const OWN_AS_BOT = path self as-bot
@@ -396,6 +399,14 @@ export def review-row [
   } else {
     "light"
   }
+}
+
+# The review row a job's pull request asks for. A small job whose change is wide is reviewed
+# like a standard one.
+def job-review-row [state: record, pr: record]: nothing -> string {
+  let is_wide = ($pr.changed_files? | default 0) > $SMALL_JOB_FILE_LIMIT
+  let row = if $is_wide and $state.classified_row in [trivial routine] { "standard" } else { $state.classified_row }
+  review-row $row ($state.escalated or $state.rethought) (reported-risk $state) $pr.protected_hits $pr.tags $state.kind
 }
 
 # What a brief's closing block tells a worker on this model and effort, or null.
@@ -1472,7 +1483,7 @@ def answer-action [state: record, pr: any]: nothing -> any {
     "Build it" if $ask.code == "consult" => null
     "Land anyway" if $ask.code == "dod" => null
     _ if (is-answered-done $ask) => {action: close, how: answered}
-    "Approve" | "Allow one more round" | "Review it" | "Resume" | "Try again" => null
+    "Approve" | "Allow one more round" | "Resume" | "Try again" => null
     _ if $label in $REFUSALS => {action: close, how: abandoned}
     "Create the issues" if $ask.code == "epic" => {action: epic-create}
     "I will look" | "I will merge it" => (ask-action with-you)
@@ -1617,10 +1628,6 @@ def decide [state: record, pr: any, answered: bool, now: datetime]: nothing -> r
 
   let verdict = newest-verdict $state
   if $report.role == "implement" and $verdict == null {
-    let is_reviewed_anyway = $state.asks | any {|ask| $ask.code == "scope" and $ask.answer.text? == "Review it" }
-    if $state.implement_row in [trivial routine] and ($pr.changed_files? | default 0) > 15 and not $is_reviewed_anyway {
-      return (ask-action scope)
-    }
     return (start-action $state review)
   }
   if $verdict == null or $pr == null { return (ask-action script-error) }
@@ -1671,7 +1678,7 @@ def decide [state: record, pr: any, answered: bool, now: datetime]: nothing -> r
 # The next look at a pull request that was reviewed before: by the same reviewer, or by a new
 # one when the job now asks for a higher review row.
 def rereview-action [state: record, pr: record, policy: record]: nothing -> record {
-  let wanted = review-row $state.classified_row ($state.escalated or $state.rethought) (reported-risk $state) $pr.protected_hits $pr.tags $state.kind
+  let wanted = job-review-row $state $pr
   let given = $state.dispatches | where role == "review" | last | get row
   if (row-rank $wanted) > (row-rank $given) { return (start-action $state review) }
   if (is-under-cap $state $policy reviews) { return (followup-action $state $pr review rereview) }
@@ -3683,7 +3690,7 @@ export def start-plan [state: record, policy: record, flags: record, facts: reco
     if $row_above == null { return {exit: 2, reason: $"There is no row above ($state.implement_row)."} }
     $row_above
   } else if $role == "review" {
-    review-row $state.classified_row ($state.escalated or $state.rethought) (reported-risk $state) $facts.pr.protected_hits $facts.pr.tags $state.kind
+    job-review-row $state $facts.pr
   } else {
     $flags.row?
   }

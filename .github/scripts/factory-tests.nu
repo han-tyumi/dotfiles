@@ -1293,6 +1293,7 @@ def transition-cases []: nothing -> list<any> {
   let words_after_rounds = [
     ...$passed_thrice $NOTE "followup n=5 kind=owner to=implement k=1" $DONE "followup n=6 kind=rereview to=review k=2" $left_should
   ]
+  let light_routine = [...$ROUTINE "dispatch k=2 role=review row=light" $PASS]
   let changed_after_words = [
     ...$FAULTED $FIXING $NOTE $DONE "followup n=2 kind=owner to=implement k=1" $DONE
     "followup n=3 kind=rereview to=review k=2" $CHANGES
@@ -1364,9 +1365,9 @@ def transition-cases []: nothing -> list<any> {
     ["that planner, blocked until the owner's words" [...$outgrown_planning "report k=2 role=plan outcome=blocked" ...(asked blocked "Only the parser") $NOTE] {} {action: start, role: plan, row: job}]
     ["a second RECLASSIFY" [...$IMPLEMENTING $RECLASSIFIED "dispatch k=2 role=implement row=complex" "report k=2 role=implement class=RECLASSIFY%20standard"] {} {action: ask, code: blocked}]
     ["a finished change" $IMPLEMENTED {} $review]
-    ["a routine change over 16 files" $ROUTINE {pr: {changed_files: 16}} {action: ask, code: scope}]
-    ["a routine change over 15 files" $ROUTINE {pr: {changed_files: 15}} $review]
-    ["a standard change over 16 files" $IMPLEMENTED {pr: {changed_files: 16}} $review]
+    ["a routine change over 16 files" $ROUTINE {pr: {changed_files: 16}} $review]
+    ["a light review of 16 files, at a new head" $light_routine {pr: {head: $NEW_SHA, changed_files: 16}} $review]
+    ["a light review of 15 files, at a new head" $light_routine {pr: {head: $NEW_SHA, changed_files: 15}} $rereview]
     ["a new head after a review" $PASSED {pr: {head: $NEW_SHA}} $rereview]
     ["a new head that raises the review row" $PASSED {pr: {head: $NEW_SHA, protected_hits: ["AGENTS.md"]}} $review]
     ["the first changes, answered by an implementer started in the lost one's place" [...$FAULTED "dispatch k=3 role=implement row=standard" ($DONE | str replace k=1 k=3)] {} $rereview]
@@ -1496,7 +1497,6 @@ def answer-cases []: nothing -> list<any> {
     ["the reviews are spent" [...$PASSED ...$rereviews] $moved {action: ask, code: budget, cap: reviews}]
     ["one more review" [...$PASSED ...$rereviews ...(asked budget "Allow one more round" cap=reviews)] $moved {action: followup, to: review, kind: rereview}]
     ["and no second one" [...$PASSED ...$rereviews ...(asked budget "Allow one more round" cap=reviews) "followup n=7 kind=rereview to=review k=2" $PASS] $moved {action: ask, code: budget, cap: reviews}]
-    ["Review it" [...$ROUTINE ...(asked scope "Review it")] {answered: true, pr: {changed_files: 16}} {action: start, role: review}]
     ["Resume" [...$with_you {answer: Resume}] $answered {action: land}]
     ["Try again" [...$PASSED ...(asked merge-refused "Try again")] $answered {action: land}]
     ["Land anyway" [...$PASSED ...(asked dod "Land anyway" $"($at_head)title")] $titled {action: land}]
@@ -1804,6 +1804,11 @@ def start-cases []: nothing -> list<any> {
       let risky = [...($IMPLEMENTED | first 3) $"($DONE) risk=auth"]
       assert equal (plan-of $risky {role: review}).row risk
       assert equal (plan-of $IMPLEMENTED {role: review} {pr: {protected_hits: ["AGENTS.md"]}}).row risk
+      assert equal (plan-of $ROUTINE {role: review} {pr: {changed_files: 15}}).row light
+      assert equal (plan-of $ROUTINE {role: review} {pr: {changed_files: 16}}).row deep
+      assert equal (plan-of $ROUTINE {role: review} {pr: {changed_files: 16, protected_hits: ["AGENTS.md"]}}).row risk
+      assert equal (plan-of $ROUTINE {role: review} {pr: {changed_files: 16, tags: (path-tags ["docs/a.md"] (repo-policy))}}).row light
+      assert equal (plan-of $IMPLEMENTED {role: review} {pr: {changed_files: 16}}).row deep
       assert equal (plan-of $IMPLEMENTED {role: review} {pr: {paths: ["docs/a.md"]}}).row light
     }}
     {name: "start-plan: a Fable row runs on its fallback while the gate holds", run: {||
@@ -5397,7 +5402,6 @@ def ask-cases []: nothing -> list<any> {
     ["changes" $FAULTED [] " fail=none" "PR #7 still has review findings after the fix rounds." $i_will_look]
     ["checks" $PASSED [] "" "CI still fails on PR #7." $i_will_look]
     ["conflict" $PASSED [] "" "PR #7 keeps conflicting with main." $i_will_look]
-    ["scope" $IMPLEMENTED [] "" "PR #7 touches 16 files for a small job. Review it anyway?" ["Review it" Stop]]
     ["blocked" [$JOB $"dispatch k=1 role=implement row=standard ($IN_FOLDER)" $"($BLOCKED) path=<dir>/report.md"] [] " fail=none" $"The implement worker is blocked: Which…" $i_will_look]
     ["malformed" $IMPLEMENTING [] "" "A worker's report on item 12 cannot be read." $i_will_look]
     ["start-failed" [$JOB] [] "" "A worker did not start on item 12. Retry?" [Retry Stop]]
@@ -5407,7 +5411,6 @@ def ask-cases []: nothing -> list<any> {
   ] | each-case "ask" {|case|
     let run = run-factory [ask "--item" "12" "--code" $case.name ...$case.flags] {
       steps: $case.steps, files: {"report.md": $blocked_report}
-      pr: {changed_files: 16, paths: (1..16 | each {|number| $"src/($number).ts" })}
     }
     assert-ended $run 0 {asked: true, code: $case.name}
     let report = if $case.name == "blocked" { [$"--file ($run.folder)/report.md"] } else { [] }
@@ -5504,11 +5507,11 @@ def ask-cases []: nothing -> list<any> {
         assert equal $run.changes []
       }
     }}
-    {name: "ask: only the number of files needs GitHub", run: {||
+    {name: "ask: only a missed definition of done needs GitHub", run: {||
       let answers = {"gh pr view": (reply "{}" 1 "no network")}
       assert-ended (run-factory [ask "--item" "12" "--code" script-error] {steps: $PASSED, answers: $answers}) 0 {asked: true}
-      let scope = run-factory [ask "--item" "12" "--code" scope] {steps: $PASSED, answers: $answers}
-      assert-holds $scope {exit_code: 1, stdout: "", changes: []}
+      let missed = run-factory [ask "--item" "12" "--code" dod] {steps: $PASSED, answers: $answers}
+      assert-holds $missed {exit_code: 1, stdout: "", changes: []}
     }}
     {name: "ask: a pull request is never marked ready", run: {||
       let run = run-factory [ask "--item" "12" "--code" with-you] {steps: $PASSED, pr: {draft: true}}
@@ -5540,7 +5543,7 @@ def merges-of [run: record]: nothing -> list<string> { $run.calls | where $it st
 
 def landing-cases []: nothing -> list<any> {
   let typed = [
-    merge merge-refused budget block changes checks conflict dod scope blocked malformed start-failed lost-contact
+    merge merge-refused budget block changes checks conflict dod blocked malformed start-failed lost-contact
     script-error with-you consult stalled epic
   ] | each {|code| {name: $code} } | each-case "words typed on an ask reach the lead and merge nothing" {|case|
     let steps = [...$PASSED ...(asked $case.name "Merge it tomorrow")]

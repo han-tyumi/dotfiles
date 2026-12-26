@@ -21,7 +21,6 @@ description: "Decide whether something is critical, raise a Needs-you ask, answe
 3. A `block` verdict, a spent budget, a definition of done that two fixes did not meet (`dod`), a failed worker start, a worker that lost contact. `next` returns these as `ask` actions. A consult's answer also arrives as an ask (`consult`); it is that job's result, not an escalation, and `next` raises it.
 4. Missing access: a credential, sign-in or permission.
 5. A worker asks to change a protected path the request did not name.
-6. A trivial or routine job whose PR touches more than 15 files (`next` detects it).
 
 Everything else: decide, and when the decision is not obvious record it: `orca bot item comment <item> --text 'DECISION: <one line>'`.
 

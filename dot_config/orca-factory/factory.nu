@@ -1402,7 +1402,7 @@ def "main wait" [
 }
 
 # The question and the options of a standard ask, the recommended option first. `details` is
-# {bot, cap, files, next, sha, lines}: what only some questions name.
+# {bot, cap, next, sha, lines}: what only some questions name.
 def ask-form [state: record, code: string, details: record]: nothing -> record {
   let item = $state.item
   let pr = $"PR #($state.pr.number?)"
@@ -1426,10 +1426,6 @@ def ask-form [state: record, code: string, details: record]: nothing -> record {
     "dod" => {
       question: (waiver-question $state.pr.number $details.sha $details.lines)
       options: ["I will look" "Land anyway" Stop]
-    }
-    "scope" => {
-      question: $"($pr) touches ($details.files) files for a small job. Review it anyway?"
-      options: ["Review it" Stop]
     }
     "blocked" => {
       question: (if (is-oversized-plan $state ($state.reports | last)) {
@@ -1572,13 +1568,13 @@ def "main ask" [
     let context = open-context {orca: $orca, gh: $gh, state: $state, policy: $policy, dry_run: $dry_run}
     let job = read-own-item $context $item
     if $job.closed { misuse $"Item ($item) is closed." }
-    if $job.pr == null and $code in [merge-refused block changes checks conflict dod scope] {
+    if $job.pr == null and $code in [merge-refused block changes checks conflict dod] {
       misuse $"The ask ($code) needs a recorded pull request."
     }
     let report = $job.reports | last
     if $report == null and $code == "blocked" { misuse "The ask blocked needs a report." }
 
-    # Only two questions need the live pull request. Every other ask goes out without it when
+    # Only one question needs the live pull request. Every other ask goes out without it when
     # GitHub cannot be read.
     let live = try {
       if $job.pr != null {
@@ -1586,7 +1582,7 @@ def "main ask" [
         {policy: $rows, pr: (read-pr $gh $job.pr.url $rows)}
       }
     } catch {|problem|
-      if $code in [dod scope] { error make {msg: $problem.msg} }
+      if $code == "dod" { error make {msg: $problem.msg} }
     }
     let pr = $live.pr?
     let missed = if $code == "dod" { lines-to-waive $job $pr $live.policy } else { [] }
@@ -1603,7 +1599,7 @@ def "main ask" [
       "blocked" | "changes" => {fail: (fail-type $job $code $report.role)}
       _ => ({})
     }
-    let details = {bot: (load-policy $context.policy).factory.bot, cap: $cap, files: $pr.changed_files?, next: $next, sha: $pr.head?, lines: $missed}
+    let details = {bot: (load-policy $context.policy).factory.bot, cap: $cap, next: $next, sha: $pr.head?, lines: $missed}
     let doubts = if $code == "script-error" { doubted-records $job } else { [] }
     raise-ask $context $job (ask-form $job $code $details | merge {
       code: $code
