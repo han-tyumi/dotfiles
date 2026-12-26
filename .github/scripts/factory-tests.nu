@@ -1240,6 +1240,7 @@ def transition-cases []: nothing -> list<any> {
   let checked_twice = [
     "followup n=1 kind=checks to=implement k=1" $DONE "followup n=2 kind=checks to=implement k=1" $DONE
   ]
+  let conflicts = {|count| 1..$count | each {|n| [$"followup n=($n) kind=conflict to=implement k=1" $DONE] } | flatten }
   let failed = {pr: {checks: fail, failed_checks: [lint test]}}
   let polish = {action: followup, to: implement, kind: polish}
   let polished = [...$PASSED_WITH_SHOULD "followup n=1 kind=polish to=implement k=1" $DONE]
@@ -1413,7 +1414,8 @@ def transition-cases []: nothing -> list<any> {
     ["the second changes after a rethink" [...$changed_after "followup n=4 kind=fix to=implement k=4" ($DONE | str replace k=1 k=4) "followup n=5 kind=rereview to=review k=2" $CHANGES] {} {action: ask, code: changes}]
     ["a pass that left a should after a rethink" [...($changed_after | drop 1) ($PASSED_WITH_SHOULD | last)] {} $polish]
     ["a conflict" $PASSED {pr: {mergeable: CONFLICTING}} {action: followup, to: implement, kind: conflict}]
-    ["the third conflict" [...$PASSED ...($checked_twice | str replace checks conflict)] {pr: {mergeable: CONFLICTING}} {action: ask, code: conflict}]
+    ["the fourth conflict" [...$PASSED ...(do $conflicts 3)] {pr: {mergeable: CONFLICTING}} {action: followup, to: implement, kind: conflict}]
+    ["the fifth conflict" [...$PASSED ...(do $conflicts 4)] {pr: {mergeable: CONFLICTING}} {action: ask, code: conflict}]
     ["failed checks" $PASSED $failed {action: followup, to: implement, kind: checks}]
     ["failed checks a third time" [...$PASSED ...$checked_twice] $failed ($escalate | insert hint "lint, test")]
     ["failed checks a third time on the top row" [...$COMPLEX ...($PASSED | skip 3) ...$checked_twice] $failed {action: ask, code: checks}]
@@ -4382,7 +4384,7 @@ def followup-cases []: nothing -> list<any> {
     [kind to steps cap];
     [fix implement [...$CHANGED_TWICE ...(3..4 | each {|n| [$"followup n=($n) kind=fix to=implement k=1" $DONE] } | flatten)] fix]
     [checks implement [...$PASSED ...$checked] checks]
-    [conflict implement [...$PASSED ...($checked | str replace checks conflict)] conflict]
+    [conflict implement [...$PASSED ...(1..4 | each {|n| [$"followup n=($n) kind=conflict to=implement k=1" $DONE] } | flatten)] conflict]
     [rereview review [...$PASSED ...$rereviewed] reviews]
   ]
   let fixed = [
@@ -5834,6 +5836,23 @@ def landing-cases []: nothing -> list<any> {
       assert-ended $run 0 {decision: refused, reason: "X Head branch was modified. Review it again."}
       let silent = run-land $AGREED {answers: {"gh pr merge": (reply "" 1)}}
       assert-ended $silent 0 {decision: refused, reason: "gh pr merge exited 1"}
+    }}
+    {name: "land: a merge refused because the base changed sends the lead back to `next`", run: {||
+      let view = $"gh pr view ($PR_URL) --json mergeable"
+      let merge = {"gh pr merge": (reply "" 1 "X Pull request is not mergeable.\n")}
+      for word in [CONFLICTING UNKNOWN] {
+        let run = run-land $AGREED {answers: ($merge | insert $view (reply ({mergeable: $word} | to json)))}
+        assert-ended $run 6 {refused: "the base may have changed: run `next` again. GitHub said: X Pull request is not mergeable."}
+        assert equal ($run.changes | length) 1
+      }
+      let modified = "GraphQL: Base branch was modified. Review and try the merge again."
+      let moved = run-land $AGREED {answers: {"gh pr merge": (reply "" 1 $modified), $view: (reply '{"mergeable":"MERGEABLE"}')}}
+      assert-ended $moved 6 {refused: $"the base may have changed: run `next` again. GitHub said: ($modified)"}
+      assert-ended (run-factory $NEXT {steps: $AGREED, pr: {mergeable: CONFLICTING}}) 0 {action: followup, to: implement, kind: conflict}
+      for answer in [(reply '{"mergeable":"MERGEABLE"}') (reply "" 1)] {
+        let run = run-land $AGREED {answers: ($merge | insert $view $answer)}
+        assert-ended $run 0 {decision: refused, reason: "X Pull request is not mergeable."}
+      }
     }}
     {name: "land: a merge that GitHub does not show is refused", run: {||
       let run = run-land $AGREED {answers: {$VIEW_STATE: (reply '{"state":"OPEN"}')}}

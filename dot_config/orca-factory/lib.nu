@@ -41,8 +41,9 @@ const REPO_ONLY_KEYS = [check_command changelog title_pattern lens_extra]
 # The owner's answers that refuse a merge the owner agreed to before.
 const REFUSALS = ["Do not merge" "Leave it open" "Stop" "Cancel"]
 
-# Caps that no policy key sets.
-const FIXED_CAPS = {fix: 3, polish: 2, checks: 2, reruns: 4, conflict: 2, escalation: 1, dod: 2, header: 1, nudge: 1}
+# Caps that no policy key sets. Each merge of another job in the same repo can cost a job a
+# conflict round.
+const FIXED_CAPS = {fix: 3, polish: 2, checks: 2, reruns: 4, conflict: 4, escalation: 1, dod: 2, header: 1, nudge: 1}
 
 const POLICY_CAPS = {
   dispatches: max_dispatches

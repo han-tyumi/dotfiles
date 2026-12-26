@@ -1615,6 +1615,15 @@ def "main ask" [
   }
 }
 
+# Whether GitHub says, or may still find, that a pull request conflicts with its base. It
+# works that out anew after each merge into the base.
+def may-conflict [context: record, url: string]: nothing -> bool {
+  try {
+    let view = gh-output $context.gh [pr view $url "--json" mergeable] | from json
+    $view.mergeable in [CONFLICTING UNKNOWN]
+  } catch { false }
+}
+
 # Merges the pull request at the reviewed commit, and returns what `land` prints.
 def merge-pr [context: record, state: record, policy: record, pr: record, sha: string]: nothing -> record {
   require-login $context $state
@@ -1633,6 +1642,10 @@ def merge-pr [context: record, state: record, policy: record, pr: record, sha: s
   }
   let run = run-ext $context.gh $arguments
   if $run.exit_code != 0 {
+    if $run.stderr has "Base branch was modified" or (may-conflict $context $pr.url) {
+      let words = $"the base may have changed: run `next` again. GitHub said: ($run.stderr | one-line)"
+      stop 6 {refused: $words} $words
+    }
     return {decision: refused, reason: ($run.stderr | one-line | default --empty $"gh pr merge exited ($run.exit_code)")}
   }
   let state_word = read-pr-state $context $pr.url
