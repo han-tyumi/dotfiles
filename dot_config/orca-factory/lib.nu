@@ -928,7 +928,8 @@ def report-standing [
 # - `caps`: how often each was used and raised. `header` and `nudge` are counted for the
 #   newest dispatch. A wait that ran checks again counts as one of the `reruns`, not of the
 #   `waits`. An implementer started after a pass that left findings counts as a `polish`,
-#   unless it carries out a rethink: one started between a rethink and the next verdict.
+#   unless it carries out a rethink: one started between a rethink and the next verdict. The
+#   polishes are counted from the owner's newest words on: what those ask for is new work.
 export def parse-state [item: record]: nothing -> record {
   let read = read-events $item.events
   let comments = $read.comments
@@ -1022,7 +1023,9 @@ export def parse-state [item: record]: nothing -> record {
   let verdicts = $dispatches | each {|worker| $given | where dispatch == $worker.dispatch } | flatten
   let followup_count = {|followup_kind| $followups | where kind == $followup_kind | length }
   let newest_count = {|followup_kind| $followups | where kind == $followup_kind and k == $newest.k? | length }
-  let unpolished = $rounds | where {|entry| $entry.verdict == "pass" and (finding-count $entry [should nit]) > 0 } | get -o 0
+  let since_words = {|events| $events | where order > (last-words $notes) }
+  let unpolished = do $since_words $rounds
+    | where {|entry| $entry.verdict == "pass" and (finding-count $entry [should nit]) > 0 } | get -o 0
   let judged_rethink = if $rethink != null { $rounds | where order > $rethink.order | get -o 0.order }
   let polishers = if $unpolished == null { [] } else {
     $implements | where order > $unpolished.order | where {|worker|
@@ -1036,7 +1039,7 @@ export def parse-state [item: record]: nothing -> record {
     waits: ($waits | where shape? != "rerun" | length)
     reruns: ($waits | where shape? == "rerun" | length)
     fix: (do $followup_count fix)
-    polish: ((do $followup_count polish) + ($polishers | length))
+    polish: ((do $since_words $followups | where kind == polish | length) + ($polishers | length))
     checks: (do $followup_count checks)
     conflict: (do $followup_count conflict)
     consult: (if $kind == "consult" { do $followup_count owner } else { 0 })
@@ -1106,6 +1109,9 @@ export def parse-state [item: record]: nothing -> record {
     } | reduce --fold {} {|entry, caps| $caps | insert $entry.cap ($entry | reject cap) })
   }
 }
+
+# The place of the owner's newest words among an item's events, -1 without any.
+def last-words [notes: list<any>]: nothing -> int { $notes | get order | append (-1) | math max }
 
 # Whether a job may spend one more of a cap, or `--more` more. Only the caps the owner can
 # raise count the owner's extra rounds.
@@ -1625,8 +1631,9 @@ def decide [state: record, pr: any, answered: bool, now: datetime]: nothing -> r
     # Nothing was pushed in the round for these findings, so the reviewer judges the reasons.
     let is_answered = not $is_blocked and (round-after $state $verdict fix) != null
     if $is_answered { return (rereview-action $state $pr $policy) }
-    # The count starts anew at a pass and at a rethink.
-    let since = $state.rounds | where verdict == "pass" | get order | append ($state.rethink.order? | default (-1)) | math max
+    # The count starts anew at a pass, at a rethink and at the owner's words.
+    let since = $state.rounds | where verdict == "pass" | get order
+      | append [($state.rethink.order? | default (-1)) (last-words $state.notes)] | math max
     let refusals = $state.rounds | where verdict == "changes" and order > $since | length
     if $refusals <= 1 { return (followup-action $state $pr implement fix) }
     if (has-rethink-left $state $policy) { return (start-action $state plan --row rethink) }
@@ -3490,12 +3497,12 @@ def replies-line [notes: list<any>]: nothing -> any {
 # arguments for `orca`, the body and the fields of its comment, or another `exit` with its
 # `cap` or `reason`.
 #
-# `policy` is what `policy-for` returns. `facts` is {home, bodies, pr, notes, others}: `bodies`
+# `policy` is what `policy-for` returns. `facts` is {home, bodies, pr, notes, answers, others}: `bodies`
 # is the folder for body files, `pr` what `read-pr` returns, needed only by the kinds `checks`
 # and `dod`, and `notes` the text of each note that the message hands on: the undelivered ones
 # for the kind `owner`, and for `rereview` those from the pull request since the reviewer's
-# last brief. `others` is what other people wrote on the pull request, each {ref, login, url},
-# for the kind `owner`.
+# last brief. `answers` is what `answers-text` returns for the latter. `others` is what other
+# people wrote on the pull request, each {ref, login, url}, for the kind `owner`.
 export def followup-plan [state: record, policy: record, to: string, kind: string, facts: record]: nothing -> record {
   let own_role = match $kind {
     "fix" | "polish" | "checks" | "conflict" => "implement"
@@ -3567,6 +3574,7 @@ export def followup-plan [state: record, policy: record, to: string, kind: strin
       (if $facts.notes != [] {
         $"Your owner added this for the implementer since your last brief. It is part of the request: check that the head does it.\n($facts.notes | str trim | str join "\n\n")"
       })
+      $facts.answers?
     ] | compact | str join "\n\n")
     "header" => ([
       $"Your report was rejected: `($rejected.reason)`."
@@ -3623,11 +3631,12 @@ export def followup-plan [state: record, policy: record, to: string, kind: strin
 #
 # `policy` is what `policy-for` returns. `flags` is {role, row, escalate, retry_of,
 # fallback}. `facts` is {repo_id, default_branch, login, home, briefs, pr, task, request,
-# notes, others, done_means, retried_task, usage, now}: `briefs` is the folder for brief files,
-# `pr` what `read-pr` returns or null, `task` the task file's text, `request` the owner's
-# request, `notes` the text of each note, `others` what other people wrote on the pull request
-# or null, `done_means` the text of a new done-means or null, `retried_task` the id of the Task
-# that `retry_of` ran, and `usage` the reading `usage-gate` takes.
+# notes, answers, others, done_means, retried_task, usage, now}: `briefs` is the folder for
+# brief files, `pr` what `read-pr` returns or null, `task` the task file's text, `request` the
+# owner's request, `notes` the text of each note, `answers` what `answers-text` returns for a
+# reviewer, `others` what other people wrote on the pull request or null, `done_means` the text
+# of a new done-means or null, `retried_task` the id of the Task that `retry_of` ran, and
+# `usage` the reading `usage-gate` takes.
 #
 # An escalation starts an implementer one row above the last one. A retry gives the newest
 # worker's Task to another worker, in the same worktree and an implementer's one row up, and
@@ -3762,6 +3771,7 @@ export def start-plan [state: record, policy: record, flags: record, facts: reco
       $"Owner request:\n($facts.request | str trim)"
     })
     (if ($facts.notes | is-not-empty) { ["Your owner added:" ($facts.notes | str trim | str join "\n\n")] | str join "\n" })
+    (if $role == "review" { $facts.answers? })
     (if $role == "implement" { others-line ($facts.others? | default []) })
     (if $role == "implement" and ($facts.notes | is-not-empty) { replies-line $state.notes })
     (if $finishing != null { $"Finishing work\n($finishing)" })

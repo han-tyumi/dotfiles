@@ -299,8 +299,9 @@ worktrees, and brings you each finished pull request to approve or to merge your
   before you are asked. When a second review in a row asks for changes, or two rounds after
   a pass still leave findings, a fresh planner steps back once: it looks for the cause and
   decides whether the work carries on, restarts another way or needs your choice (your
-  answer then goes to a new planner). The ask begins with where the work
-  differs from what was asked, and lists the findings still open, with the worker's reasons.
+  answer then goes to a new planner). Both counts start anew when you add something. The ask
+  begins with where the work differs from what was asked, and lists the findings still open,
+  with the worker's reasons.
   Merge it yourself and the factory closes the job. For a change, answer the item in your
   own words, or on GitHub in a repo that has `pr_feedback` on (below); in any other,
   "Request changes" there takes an approval back but starts no work. GitHub takes no review

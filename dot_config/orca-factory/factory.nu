@@ -310,17 +310,27 @@ def show-withheld [context: record, state: record, comment: record, text: string
   change-item $context [comment $"($state.item)" "--text-file" $text_file] | ignore
 }
 
+# The implementer's reports that count, each with `replies`: its answers to the comments under
+# these refs, or null for a report that cannot be read.
+def read-replies [state: record, refs: list<string>]: nothing -> list<any> {
+  $state.reports | where role == "implement" | each {|report|
+    let text = report-text (report-file $state $report)
+    $report | insert replies (if $text != "" { replies-of $text $refs })
+  }
+}
+
+# What a reviewer is told of the answers to the comments that these notes hold, or null.
+def read-answers [state: record, notes: list<any>]: nothing -> any {
+  let refs = refs-of $notes
+  if $refs != [] { answers-text $notes (read-replies $state $refs) }
+}
+
 # Posts the answers that are due on a job's pull request, and returns how many it recorded. One
 # that GitHub does not take is told, and tried again at the next look. One whose comment is no
 # longer there is told and recorded as `gone`, and one that names something private is shown on
 # the item and recorded as `withheld`. The owner's comments lose their 👀 once answered.
 def post-replies [context: record, state: record, comments: list<any>, identity: string]: nothing -> int {
-  let refs = refs-of ($state.notes ++ $state.surfaced)
-  let reports = $state.reports | where role == "implement" | each {|report|
-    let text = report-text (report-file $state $report)
-    $report | insert replies (if $text != "" { replies-of $text $refs })
-  }
-  let due = due-replies $state $reports
+  let due = due-replies $state (read-replies $state (refs-of ($state.notes ++ $state.surfaced)))
   if $due == [] { return 0 }
   let facts = try { {mark: (agent-stamp git $identity), clones: (list-repos $context.orca)} } catch {|problem|
     print --stderr $"No answer was posted on the pull request: ($problem.msg | one-line)"
@@ -1133,6 +1143,7 @@ def "main start" [
           $note in $job.undelivered_notes or ($note.path | default "" | path exists)
         })
       })
+      answers: (if $retry_of == null and $role == "review" { read-answers $job $job.notes })
       others: (if $retry_of == null and $role == "implement" { read-others $context $job $place.policy })
       done_means: (if $done_means_file != null { open --raw $done_means_file | into string })
       retried_task: $retried_task
@@ -1223,14 +1234,16 @@ def "main followup" [
     let context = open-context {orca: $orca, gh: $gh, state: $state, policy: $policy, dry_run: $dry_run}
     let job = read-own-job $context $item
     let place = read-open-repo $context $job
+    let words_since_review = $job.notes | where refs? != null and order > ($job.review_brief.order? | default (-1))
     let plan = followup-plan $job $place.policy $to $kind {
       home: ("~" | path expand | slashed)
       bodies: $"($context.state)/bodies"
       pr: (if $kind in [checks dod] and $job.pr != null { read-pr $gh $job.pr.url $place.policy })
       notes: (match $kind {
         "owner" => (read-notes $job.undelivered_notes)
-        "rereview" => (read-notes ($job.notes | where refs? != null and order > ($job.review_brief.order? | default (-1))))
+        "rereview" => (read-notes $words_since_review)
       })
+      answers: (if $kind == "rereview" { read-answers $job $words_since_review })
       others: (if $kind == "owner" { read-others $context $job $place.policy })
     }
     require-plan $plan
