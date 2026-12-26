@@ -388,6 +388,9 @@ def cases []: nothing -> list<any> {
         'query=mutation { m0: addReaction(input: {subjectId: "N_1", content: EYES}) { clientMutationId } '
         + 'm1: addReaction(input: {subjectId: "N_2", content: EYES}) { clientMutationId } }'
       )
+      assert equal (seen-command (records [] [(node 1 octo-dev "One.")]) --undo | last) (
+        'query=mutation { m0: removeReaction(input: {subjectId: "N_1", content: EYES}) { clientMutationId } }'
+      )
     }}
   ]
 }

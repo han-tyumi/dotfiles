@@ -9673,10 +9673,17 @@ def feedback-cases []: nothing -> list<any> {
       let body = open --raw $body_file
       assert ($body has "\n\nIt is `items` now.") $body
       assert equal ($body has "\n\n🤖 Assisted-by: claude-code:test-model") ($nu.os-info.name == "windows")
-      assert equal (calls-as-app $run.folder | length) 1
+      let as_app = calls-as-app $run.folder
+      assert equal ($as_app | length) 2
+      assert ($as_app.1 has 'removeReaction(input: {subjectId: "N_31", content: EYES})') $as_app.1
+
+      let still_marked = run-factory $next ($options | update answers { upsert $REACTION (reply "" 1 "HTTP 403") })
+      assert equal [$still_marked.exit_code (facts-written $still_marked)] [0 ["replied refs=c31"]] $still_marked.stderr
+      assert ($still_marked.stderr has "The 👀 was not taken off the answered comments: HTTP 403") $still_marked.stderr
 
       let again = run-factory $next ($options | update steps { append "replied refs=c31" })
       assert equal (do $replies_posted $again) []
+      assert equal (calls-as-app $again.folder) []
 
       # An answer that was posted and not recorded, as when the script was stopped between the two.
       let own = {number: 40, login: octo-bot, is_bot: true, body: ($body | str trim)}
@@ -9698,6 +9705,7 @@ def feedback-cases []: nothing -> list<any> {
       assert equal $refused.exit_code 0 $refused.stderr
       assert equal (facts-written $refused) []
       assert ($refused.stderr has "The answer to c31 was not posted: HTTP 403") $refused.stderr
+      assert not ($refused.calls | any { $in has removeReaction }) ($refused.calls | str join "\n")
     }}
     {name: "feedback: an answer that names something private goes on the item, and GitHub is told that", run: {||
       let steps = $answering | each { str replace "role=implement row=standard" $"role=implement row=standard ($IN_FOLDER)" }
@@ -9726,6 +9734,9 @@ def feedback-cases []: nothing -> list<any> {
         let shown = $run.changes | parse "orca bot item comment 12 --text-file {file} --json" | get file | each { open --raw $in }
         assert equal ($shown | where ($it has $"#issuecomment-31\n\n($case.text)") | length) 1
         assert equal ($shown | where ($it has $"#issuecomment-32\n\n($case.text)") | length) 1
+        let unmarked = calls-as-app $run.folder | where $it has removeReaction
+        assert equal ($unmarked | length) 1
+        assert (($unmarked.0 has '"N_31"') and not ($unmarked.0 has '"N_32"')) $unmarked.0
         assert ($run.stderr has "The answer to c32 names something private, so it was put on the item.") $run.stderr
       }
       let public = do $look "As in octo-dev/vault." {$repo_call: (reply "false")}

@@ -518,10 +518,12 @@ export def is-posted [words: string, comment: record, comments: list<any>, autho
   }
 }
 
-# The arguments for `gh` that mark comments as seen, with an 👀 on each.
-export def seen-command [comments: list<any>]: nothing -> list<string> {
+# The arguments for `gh` that mark comments as seen, with an 👀 on each, or with `--undo` take
+# that mark off.
+export def seen-command [comments: list<any>, --undo]: nothing -> list<string> {
+  let mutation = if $undo { "removeReaction" } else { "addReaction" }
   let marks = $comments | enumerate | each {|entry|
-    $"m($entry.index): addReaction\(input: {subjectId: ($entry.item.id | to json), content: EYES}\) { clientMutationId }"
+    $"m($entry.index): ($mutation)\(input: {subjectId: ($entry.item.id | to json), content: EYES}\) { clientMutationId }"
   }
   [api graphql "-f" $"query=mutation { ($marks | str join ' ') }"]
 }

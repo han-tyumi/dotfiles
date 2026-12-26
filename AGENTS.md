@@ -307,9 +307,9 @@ worktrees, and brings you each finished pull request to approve or to merge your
   of your own pull request, so without the app there is only the button and the merge.
 - **Reviewing on GitHub** — with `pr_feedback = "on"` in a repo's row, and the app set up,
   what you write on the factory's pull request there goes to the worker as your words: a
-  review, a comment on a line or one in the conversation. A 👀 shows that it was taken up.
-  The worker makes the change or answers the question, and the factory posts the answer
-  under your comment. An answer that names a folder of the machine or a private repo is shown
+  review, a comment on a line or one in the conversation. A 👀 shows that it was taken up,
+  and goes away once it is answered. The worker makes the change or answers the question, and
+  the factory posts the answer under your comment. An answer that names a folder of the machine or a private repo is shown
   on the item instead. Your words take an approval back, also those in an approving review
   unless they are only thanks or an "LGTM"; "merge it" in a comment is no approval. After a
   question of the factory's a short "yes" or "ok" is an answer, in an approving review too. What

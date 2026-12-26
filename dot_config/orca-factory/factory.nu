@@ -313,7 +313,7 @@ def show-withheld [context: record, state: record, comment: record, text: string
 # Posts the answers that are due on a job's pull request, and returns how many it recorded. One
 # that GitHub does not take is told, and tried again at the next look. One whose comment is no
 # longer there is told and recorded as `gone`, and one that names something private is shown on
-# the item and recorded as `withheld`.
+# the item and recorded as `withheld`. The owner's comments lose their 👀 once answered.
 def post-replies [context: record, state: record, comments: list<any>, identity: string]: nothing -> int {
   let refs = refs-of ($state.notes ++ $state.surfaced)
   let reports = $state.reports | where role == "implement" | each {|report|
@@ -327,6 +327,7 @@ def post-replies [context: record, state: record, comments: list<any>, identity:
   }
   if $facts == null { return 0 }
   mut recorded = 0
+  mut answered = []
   for reply in $due {
     let comment = $comments | where ref == $reply.ref | get -o 0
     if $comment == null {
@@ -346,6 +347,13 @@ def post-replies [context: record, state: record, comments: list<any>, identity:
     let how = if $is_withheld { {how: withheld} } else { {} }
     record-done $context $state.item replied ({refs: $reply.ref} | merge $how) $"The answer to ($reply.ref) was posted"
     $recorded = $recorded + 1
+    $answered = $answered | append $comment
+  }
+  let marked = refs-of $state.notes
+  let seen = $answered | where ref in $marked
+  if $seen != [] {
+    let problem = write-as-factory $context $state (seen-command $seen --undo)
+    if $problem != null { print --stderr $"The 👀 was not taken off the answered comments: ($problem)" }
   }
   $recorded
 }
