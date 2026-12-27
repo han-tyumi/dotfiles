@@ -270,7 +270,7 @@ def cases []: nothing -> list<any> {
         "- Jan 5, 09:07 · **Worked on the findings** (Sonnet): 1 thing left open with a reason"
         "- Jan 5, 09:09 · **Review 2** (Opus): passed, nothing found"
         "- Jan 5, 09:11 · **Ready for the owner**"
-        "" "Times are UTC. This comment is updated as the job goes on. It only counts the findings, which the owner reads in Orca."
+        "" "Times are UTC. This comment is updated as the job goes on, and posted again when the work is ready. It only counts the findings, which the owner reads in Orca."
         "" "🤖 Assisted-by: claude-code:test-model"
       ] | str join "\n")
     }}

@@ -325,7 +325,8 @@ worktrees, and brings you each finished pull request to approve or to merge your
   outside one waits for the hourly sweep.
 - **What happened on a job** — every ask for a merge begins with it: each step, the model that took it,
   what a review found and when you acted. Where `pr_feedback` is on and the app is set up, the
-  app keeps the same steps in one comment on its pull request, which it updates as the job goes on. That
+  app keeps the same steps in one comment on its pull request, which it updates as the job goes on and
+  posts again, as the newest comment there, each time the work is ready for you. That
   one holds no words of a worker's or of yours: it only counts a review's findings, and the
   findings themselves stay in Orca. A copy of each recorded report stays in
   `~/.local/state/orca-factory/reports/<item>/` after the job's worktrees are gone.

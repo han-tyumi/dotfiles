@@ -9262,10 +9262,11 @@ def health-cases []: nothing -> list<any> {
     {name: "sweep --apply: a failing doctor again keeps the first doctor.json's at; a passing one removes it unless asked", run: {||
       let first = $DOCTOR_FILE | update "state/health/doctor.json" { from json | update asked false | to json }
       let due = {from_copy: true, states: {ctx_1: working}}
+      let started = date now
       let failing = run-sweep "--apply" $IMPLEMENTING ($due | insert files ($first | merge {"doctor.nu": (do $doctor 1), "state/sweep.json": null}))
       assert equal ($failing.stdout | lines | each { from json }) [{done: doctor, passed: false, file: written}] $failing.stderr
       assert equal (health-file-in $failing doctor.json) {code: health, lines: ["23e. the lead pair is gone"], at: "2026-01-05T11:00:00+00:00", asked: false}
-      assert (((open $"($failing.folder)/state/sweep.json").health_at | into datetime) > ((date now) - 1min))
+      assert (((open $"($failing.folder)/state/sweep.json").health_at | into datetime) > ($started - 1sec))
       let passing = run-sweep "--apply" $IMPLEMENTING ($due | insert files ($first | merge {"doctor.nu": (do $doctor 0), "state/sweep.json": null}))
       assert equal ($passing.stdout | lines | each { from json }) [{done: doctor, passed: true, file: removed}] $passing.stderr
       assert equal (health-file-in $passing doctor.json) null
@@ -9600,12 +9601,15 @@ def history-cases []: nothing -> list<any> {
   let read = "gh api repos/octo-dev/widgets/issues/7/comments"
   let post = "gh api --method POST repos/octo-dev/widgets/issues/7/comments"
   let edit = "gh api --method PATCH repos/octo-dev/widgets/issues/comments/"
-  let answers = {$read: (reply ""), $post: (reply "{}"), $edit: (reply "{}")}
+  let remove = "gh api --method DELETE repos/octo-dev/widgets/issues/comments/"
+  let answers = {$read: (reply ""), $post: (reply "{}"), $edit: (reply "{}"), $remove: (reply "")}
+  let shown = {|...texts| {$read: (reply ([{id: 50, body: "Kept."} ...($texts | enumerate | each {|text| {id: (51 + $text.index), body: $text.item} })] | each { to json --raw } | str join "\n"))} }
+  let old = "<!-- factory:history -->\nOld."
   let reviewed = [...$IMPLEMENTED $"dispatch k=2 role=review row=deep ($IN_FOLDER)" "report k=2 role=review path=<dir>/review.md verdict=pass nit=1"]
   let run_on = {|arguments, steps, options|
     run-factory $arguments (followed $steps [] ($options | merge {answers: ($answers | merge ($options.answers? | default {}))}))
   }
-  let writes = {|run| $run.calls | where {|call| ($call starts-with $post) or ($call starts-with $edit) } }
+  let writes = {|run| $run.calls | where {|call| [$post $edit $remove] | any {|start| $call starts-with $start } } }
   let body_of = {|run| open --raw $"($run.folder)/state/bodies/12-history.md" }
   let review = {|...findings| {"review.md": $"## Findings\n\n($findings | each {|finding| $'- nit: ($finding)' } | str join "\n")\n"} }
   [
@@ -9621,16 +9625,36 @@ def history-cases []: nothing -> list<any> {
       assert ($body has "(Sonnet): passed, 1 nit") $body
       assert not ($body has "typo") $body
 
-      let shown = {|...texts| {$read: (reply ([{id: 50, body: "Kept."} ...($texts | enumerate | each {|text| {id: (51 + $text.index), body: $text.item} })] | each { to json --raw } | str join "\n"))} }
-      let old = "<!-- factory:history -->\nOld."
-      let changed = do $run_on $next $reviewed {files: $files, answers: (do $shown $old $body $old)}
-      assert equal (do $writes $changed) (["51" "53"] | each {|id| $"($edit)($id) -F body=@($changed.folder)/state/bodies/12-history.md" })
+      let changed = do $run_on $next $reviewed {files: $files, answers: (do $shown $old)}
+      assert equal (do $writes $changed) [$"($edit)51 -F body=@($changed.folder)/state/bodies/12-history.md"]
+      let left_over = do $run_on $next $reviewed {files: $files, answers: (do $shown $old $body)}
+      assert equal (do $writes $left_over) [$"($remove)51"]
+      let several = do $run_on $next $reviewed {files: $files, answers: (do $shown $old $body $old)}
+      assert equal (do $writes $several) [
+        $"($edit)53 -F body=@($several.folder)/state/bodies/12-history.md" $"($remove)51" $"($remove)52"
+      ]
 
       let unmarked = $body | str replace --regex '\n+🤖 .*$' ""
       for same in [$body ($body | str replace --all "\n" "\r\n") $"($unmarked)\n\n🤖 Assisted-by: claude-code:other-model"] {
         let run = do $run_on $next $reviewed {files: $files, answers: (do $shown $same)}
         assert equal [$run.exit_code (do $writes $run)] [0 []] $run.stderr
       }
+    }}
+    {name: "history: when the work is ready it is posted again, and the old one goes after that", run: {||
+      let land = [land "--item" "12" "--identity" "<dir>/identity"]
+      let ready = do $run_on $land $PASSED {from_copy: true, answers: (do $shown $old)}
+      assert-ended $ready 0 {decision: asked}
+      let posted = $"($post) -F body=@($ready.folder)/state/bodies/12-history.md"
+      assert equal (do $writes $ready) [$posted $"($remove)51"] $ready.stderr
+
+      let refused = do $run_on $land $PASSED {from_copy: true, answers: (do $shown $old | insert $post (reply "" 1 "HTTP 403"))}
+      assert-ended $refused 0 {decision: asked}
+      assert equal (do $writes $refused | length) 1 $refused.stderr
+      assert ($refused.stderr has "The history on the pull request was not updated: ") $refused.stderr
+
+      let repeated = do $run_on $land [...$PASSED $MERGE_ASK "surfaced refs=c32"] {from_copy: true, answers: (do $shown $old)}
+      assert-ended $repeated 0 {decision: asked}
+      assert equal (do $writes $repeated) [$"($edit)51 -F body=@($repeated.folder)/state/bodies/12-history.md"] $repeated.stderr
     }}
     {name: "history: a comment that cannot be read or written stops nothing", run: {||
       for call in [$read $post] {

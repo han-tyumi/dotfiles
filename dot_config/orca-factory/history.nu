@@ -318,7 +318,7 @@ export def history-comment [state: record, reports: list<any>, mark: string]: no
     let outcome = [$step.outcome (left-words $step)] | compact | str join ", "
     $"- ($time) · **($step.public_title | default $step.title)**($crew)(if $outcome != '' { $': ($outcome)' })"
   }
-  let end = "Times are UTC. This comment is updated as the job goes on. It only counts the findings, which the owner reads in Orca."
+  let end = "Times are UTC. This comment is updated as the job goes on, and posted again when the work is ready. It only counts the findings, which the owner reads in Orca."
   [$HISTORY_MARK "### What happened" "" ...$lines "" $end ...(if $mark == "" { [] } else { ["" $mark] })] | str join "\n"
 }
 

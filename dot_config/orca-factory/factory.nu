@@ -1556,11 +1556,12 @@ def told-history [state: record]: nothing -> any {
 }
 
 # Writes what happened on a job into the factory's one comment on its pull request, which is
-# posted when it is not there yet and left alone when nothing changed. It stands only where the
-# factory follows what is written on its pull requests. `policy` is the repo's, or null to read
-# it here. A comment that cannot be written is told and stops nothing: the next step writes it
-# whole.
-def refresh-history [context: record, item: int, policy: any, identity: string] {
+# posted when it is not there yet and left alone when nothing changed. GitHub tells nobody of an
+# edit, so with `--anew` a changed one is posted again, as the newest comment there, and the one
+# before it goes. It stands only where the factory follows what is written on its pull requests.
+# `policy` is the repo's, or null to read it here. A comment that cannot be written is told and
+# stops nothing: the next step writes it whole, and removes an older one that is still there.
+def refresh-history [context: record, item: int, policy: any, identity: string, --anew] {
   if $context.dry_run or ($policy != null and $policy.pr_feedback? != "on") { return }
   try {
     let state = parse-state (read-item $context.orca $item) | insert kept_reports $"($context.state)/reports/($item)"
@@ -1574,14 +1575,21 @@ def refresh-history [context: record, item: int, policy: any, identity: string] 
       api $"($comments)?per_page=100" "--paginate" "--jq"
       $".[] | select\(.user.login == \"($login)[bot]\"\) | {id, body}"
     ] | lines | each { from json } | where (is-history $it.body)
-    let targets = if $own == [] { [["POST" $comments]] } else {
-      $own | where not (same-text $it.body $body) | each {|comment| ["PATCH" $"repos/($state.repo)/issues/comments/($comment.id)"] }
-    }
-    if $targets == [] { return }
+    let newest = $own | last
+    let endpoint_of = {|comment| $"repos/($state.repo)/issues/comments/($comment.id)" }
     let body_file = $"($context.state)/bodies/($item)-history.md"
-    save-text $context $body_file $body
-    for target in $targets {
-      let problem = write-as-factory $context $state [api "--method" ...$target "-F" $"body=@($body_file)"]
+    let content = ["-F" $"body=@($body_file)"]
+    let is_current = $newest != null and (same-text $newest.body $body)
+    let is_posted = not $is_current and ($newest == null or $anew)
+    let written = if $is_current { [] } else if $is_posted { [["POST" $comments ...$content]] } else {
+      [["PATCH" (do $endpoint_of $newest) ...$content]]
+    }
+    let outdated = if $is_posted { $own } else { $own | drop 1 }
+    if $written != [] { save-text $context $body_file $body }
+
+    # The old comment goes last, so that a failure leaves two of them rather than none.
+    for request in ($written ++ ($outdated | each {|comment| ["DELETE" (do $endpoint_of $comment)] })) {
+      let problem = write-as-factory $context $state [api "--method" ...$request]
       if $problem != null { error make {msg: $problem} }
     }
   } catch {|problem|
@@ -1815,7 +1823,7 @@ def "main land" [
           report: $verdict
         })
         let notes = if $landing.is_repeat { [] } else { request-owner-review $context $job }
-        refresh-history $context $item $rows $identity
+        refresh-history $context $item $rows $identity --anew=(not $landing.is_repeat)
         show $context ({decision: asked} | merge (if $notes == [] { {} } else { {notes: $notes} }))
       }
       _ => { show $context {decision: $landing.decision} }
