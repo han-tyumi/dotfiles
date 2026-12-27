@@ -92,6 +92,11 @@ def cases []: nothing -> list<any> {
       assert equal ($found | select ref login) [{ref: c4, login: "a deleted account"}]
       assert equal (records []) []
     }}
+    {name: "feedback-records: the factory's own history is no comment, and a person's text with its mark is", run: {||
+      let body = "<!-- factory:history -->\n### What happened"
+      let found = records [] [(bot-node 1 octo-bot $body) (node 2 octo-dev $body) (bot-node 3 octo-bot "Pushed.")]
+      assert equal ($found.ref) [c2 c3]
+    }}
     {name: "feedback-records: an answer without the pull request is an error", run: {||
       for answer in [null {} {data: {repository: null}} {data: {repository: {pullRequest: null}}}] {
         assert error { feedback-records $answer }

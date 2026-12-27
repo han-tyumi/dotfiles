@@ -62,6 +62,7 @@ jobs:
           bash .github/scripts/nu-parse.sh "$nu/bin/nu"
           "$nu/bin/nu" --no-config-file .github/scripts/factory-tests.nu
           "$nu/bin/nu" --no-config-file .github/scripts/feedback-tests.nu
+          "$nu/bin/nu" --no-config-file .github/scripts/history-tests.nu
           "$nu/bin/nu" --no-config-file .github/scripts/intake-tests.nu
           "$nu/bin/nu" --no-config-file .github/scripts/upkeep-tests.nu
 
@@ -231,6 +232,8 @@ jobs:
           if ($LASTEXITCODE) { throw "factory-tests.nu failed" }
           nu --no-config-file .github/scripts/feedback-tests.nu
           if ($LASTEXITCODE) { throw "feedback-tests.nu failed" }
+          nu --no-config-file .github/scripts/history-tests.nu
+          if ($LASTEXITCODE) { throw "history-tests.nu failed" }
           nu --no-config-file .github/scripts/intake-tests.nu
           if ($LASTEXITCODE) { throw "intake-tests.nu failed" }
           nu --no-config-file .github/scripts/upkeep-tests.nu

@@ -247,11 +247,11 @@ worktrees, and brings you each finished pull request to approve or to merge your
 - **The scripts** — `dot_config/orca-factory/` → `~/.config/orca-factory/`:
   `factory.nu` (jobs), `intake.nu`, `upkeep.nu` (detectors, the digest, the hold),
   `provision.nu` (the bot's automations; run by hand), `doctor.nu` (read-only checks),
-  `lib.nu`, `feedback.nu` (what people write on a pull request, below), `as-bot` (the
-  factory's own GitHub identity, below), `guard-push` (the push guard below), the rendered
-  `policy.toml` and `routing.md`. Their state is under `~/.local/state/orca-factory/`. Both
-  CI jobs run `.github/scripts/*-tests.nu`, and the Windows job checks the rendered
-  policy's rows.
+  `lib.nu`, `feedback.nu` (what people write on a pull request, below), `history.nu` (what
+  happened on a job, below), `as-bot` (the factory's own GitHub identity, below),
+  `guard-push` (the push guard below), the rendered `policy.toml` and `routing.md`. Their
+  state is under `~/.local/state/orca-factory/`. Both CI jobs run
+  `.github/scripts/*-tests.nu`, and the Windows job checks the rendered policy's rows.
 - **Who writes what** — chezmoi alone writes `SOUL.md`, `skills/`, the bot's two
   settings files, the worker skill and `~/.config/orca-factory` (except
   `repos.local.toml`); the bot writes `MEMORY.md` and `memory/`; Orca writes the
@@ -300,8 +300,8 @@ worktrees, and brings you each finished pull request to approve or to merge your
   a pass still leave findings, a fresh planner steps back once: it looks for the cause and
   decides whether the work carries on, restarts another way or needs your choice (your
   answer then goes to a new planner). Both counts start anew when you add something. The ask
-  begins with where the work differs from what was asked, and lists the findings still open,
-  with the worker's reasons.
+  begins with what happened on the job, then says where the work differs from what was asked,
+  and lists the findings still open, with the worker's reasons.
   Merge it yourself and the factory closes the job. For a change, answer the item in your
   own words, or on GitHub in a repo that has `pr_feedback` on (below); in any other,
   "Request changes" there takes an approval back but starts no work. GitHub takes no review
@@ -323,6 +323,12 @@ worktrees, and brings you each finished pull request to approve or to merge your
   and neither is anything written after the merge. Turning the key on takes up every earlier
   comment on the jobs that are open. A submitted review is picked up as below; a comment
   outside one waits for the hourly sweep.
+- **What happened on a job** — every ask for a merge begins with it: each step, who took it,
+  what a review found and when you acted. Where `pr_feedback` is on and the app is set up, the
+  app keeps the same steps in one comment on its pull request, which it updates as the job goes on. That
+  one holds no words of a worker's or of yours: it only counts a review's findings, and the
+  findings themselves stay in Orca. A copy of each recorded report stays in
+  `~/.local/state/orca-factory/reports/<item>/` after the job's worktrees are gone.
 - **The check before the work** — a job that is not small, mechanical or already well
   specified starts with a planner that asks whether the problem is real, whether the request
   names its cause and what the simplest correct fix is. A bug with no known cause starts with

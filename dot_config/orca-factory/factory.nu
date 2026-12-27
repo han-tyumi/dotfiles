@@ -29,6 +29,7 @@
 
 use lib.nu *
 use feedback.nu *
+use history.nu *
 
 # `land` and `close` take no other policy than this one.
 const OWN_POLICY = path self policy.toml
@@ -82,17 +83,6 @@ const HANDOFF_NAME = '^\d{8}-\d{6}-[0-9a-f]{4}$'
 def slashed []: string -> string { str replace --all '\' '/' }
 
 def one-line []: string -> string { str trim | str replace --all --regex '\s*\n\s*' ' ' }
-
-def first-characters [count: int]: string -> string { split chars | first $count | str join }
-
-# A text of at most this many characters, cut after a whole word and then ended by an
-# ellipsis.
-def shortened [count: int]: string -> string {
-  let text = $in
-  if ($text | split chars | length) <= $count { return $text }
-  let words = $text | first-characters $count | str replace --regex '\s+\S*$' '' | first-characters ($count - 1)
-  $"($words | str replace --regex '[\s,;:]+$' '')…"
-}
 
 # Ends the script with an object on stdout and one line on stderr.
 def stop [exit_code: int, printed: record, words: string] {
@@ -218,7 +208,7 @@ def read-own-item [context: record, item: int]: nothing -> record {
     let words = $"item ($item) belongs to another chat"
     stop 12 {refused: $words} $words
   }
-  $state
+  $state | insert kept_reports $"($context.state)/reports/($item)"
 }
 
 def read-own-job [context: record, item: int]: nothing -> record {
@@ -968,7 +958,7 @@ def "main record" [
       "implement" => [head]
       "review" => [verdict sha ran must should nit]
     }
-    record-fact $context $item report ({
+    let fields = {
       k: $given.k
       f: $follow_up
       role: $given.role
@@ -982,7 +972,9 @@ def "main record" [
       dispatch: $worker.dispatch
       model: $worker.model
       effort: $worker.effort
-    } | merge ($given | select ...$role_fields))
+    } | merge ($given | select ...$role_fields)
+    keep-report $context $job $fields
+    record-fact $context $item report $fields
     show $context {recorded: true}
   }
 }
@@ -1030,6 +1022,7 @@ def "main next" [
       follow-pull-request $context $job $pr {policy: $rows, identity: ($identity | path expand | slashed)}
     }
     let action = next-action ($job | merge $facts) $pr $answered $stalled (date now)
+    refresh-history $context $item $rows $identity
     if $action.action not-in [classify start] or ($job.description | is-empty) {
       return (show $context $action)
     }
@@ -1106,6 +1099,7 @@ def "main start" [
   --fallback
   --done-means-file: path
   --usage: path
+  --identity: path = "~/.local/bin/agent-identity"  # The script that prints the agent's identity.
   --orca: path = "orca", --gh: path = "gh", --state: path, --policy: path, --dry-run
 ] {
   if $retry_of != null and ($task_file != null or $row != null or $escalate) {
@@ -1210,6 +1204,7 @@ def "main start" [
     }
     if not $is_up { stop 6 $shown $"The worker ($dispatch) is not ready: ($state_word)." }
     if $job.status != "in-progress" { change-item $context [set $"($item)" "--status" in-progress] | ignore }
+    refresh-history $context $item $place.policy $identity
     show $context $shown
   }
 }
@@ -1226,6 +1221,7 @@ def "main followup" [
   --item: int
   --to: string
   --kind: string
+  --identity: path = "~/.local/bin/agent-identity"  # The script that prints the agent's identity.
   --orca: path = "orca", --gh: path = "gh", --state: path, --policy: path, --dry-run
 ] {
   require-flags {item: $item, to: $to, kind: $kind}
@@ -1256,6 +1252,7 @@ def "main followup" [
     let fact = $plan.comment | update receipt ($mail.result.delivery? | default mail)
     record-done $context $item followup $fact $"The follow-up ($fact.n) was sent"
     if $job.status != "in-progress" { change-item $context [set $"($item)" "--status" in-progress] | ignore }
+    refresh-history $context $item $place.policy $identity
     show $context ($fact | select n kind to k receipt)
   }
 }
@@ -1373,6 +1370,7 @@ def rerun-unstarted [context: record, state: record, pr: record]: nothing -> lis
 # this chat. Checks that no runner took are started again first.
 def "main wait" [
   --item: int
+  --identity: path = "~/.local/bin/agent-identity"  # The script that prints the agent's identity.
   --orca: path = "orca", --gh: path = "gh", --state: path, --policy: path, --dry-run
 ] {
   require-flags {item: $item}
@@ -1397,6 +1395,7 @@ def "main wait" [
       } catch {|refusal| $" The item is still Waiting: ($refusal.msg)" }
       error make {msg: $"($problem.msg)($left)"}
     }
+    refresh-history $context $item $rows $identity
     show $context ($made | update notes {|entry| $refused ++ $entry.notes })
   }
 }
@@ -1451,18 +1450,40 @@ def ask-form [state: record, code: string, details: record]: nothing -> record {
   }
 }
 
-# The file of one of a job's reports, or null when it is not there. What Orca holds of a report
-# does not name its file, so the comment's path is trusted only inside the worktree of the
-# worker that wrote it.
+# Where a job's report is kept once it is recorded: a worktree goes with its job, and its
+# reports with it. The name ends with a mark of the file it is a copy of, since one round can
+# bring two reports.
+def kept-report [state: record, report: record]: nothing -> string {
+  let commit = $report.sha? | default $report.head? | default none | first-characters 7
+  let origin = $report.path | slashed | hash md5 | first-characters 6
+  $"($state.kept_reports)/($report.k)-($report.role)-f($report.f)-($commit)-($origin).md"
+}
+
+# Keeps a copy of a report that is about to be recorded. The job goes on without one.
+def keep-report [context: record, state: record, report: record] {
+  if $context.dry_run { return }
+  try {
+    mkdir $state.kept_reports
+    cp --force $report.path (kept-report $state $report)
+  } catch {|problem| print --stderr $"The report was not kept: ($problem.msg | one-line)" }
+}
+
+# The file of one of a job's reports, or null when it is not there: the kept copy, else the one
+# its worker wrote. What Orca holds of a report does not name its file, so the comment's path
+# is trusted only inside the worktree of that worker.
 def report-file [state: record, report: any]: nothing -> any {
+  if $report == null { return null }
+  let kept = kept-report $state $report
+  if ($kept | path exists) { return $kept }
   let worker = $state.dispatches | where dispatch == $report.dispatch? | get -o 0
   let tree = $worker.worktree? | default none | split row "::" | get -o 1
   let is_own_file = $tree != null and ($report.path | path expand | slashed) starts-with $"($tree | slashed)/"
   if $is_own_file and ($report.path | path exists) { $report.path }
 }
 
-# The `Next` line of a report, or null when the file cannot be read.
-def next-line [file: string]: nothing -> any {
+# The `Next` line of a report, or null when there is no file or it cannot be read.
+def next-line [file: any]: nothing -> any {
+  if $file == null { return null }
   try { (parse-report (open --raw $file | into string) []).next } catch { null }
 }
 
@@ -1523,6 +1544,64 @@ def request-changes-text [state: record]: nothing -> any {
   }
 }
 
+# A job's reports, each with its `text`, which is empty when the file is gone.
+def reports-with-text [state: record]: nothing -> list<any> {
+  $state.reports | each {|report| $report | insert text (report-text (report-file $state $report)) }
+}
+
+# What happened on a job, for the top of an ask, or null when it cannot be told: an ask that
+# waits for its owner matters more than its history.
+def told-history [state: record]: nothing -> any {
+  try { what-happened $state (reports-with-text $state) } catch {|problem|
+    print --stderr $"What happened on the job cannot be told: ($problem.msg | one-line)"
+  }
+}
+
+# Writes what happened on a job into the factory's one comment on its pull request, which is
+# posted when it is not there yet and left alone when nothing changed. It stands only where the
+# factory follows what is written on its pull requests. `policy` is the repo's, or null to read
+# it here. A comment that cannot be written is told and stops nothing: the next step writes it
+# whole.
+def refresh-history [context: record, item: int, policy: any, identity: string] {
+  if $context.dry_run or ($policy != null and $policy.pr_feedback? != "on") { return }
+  try {
+    let state = parse-state (read-item $context.orca $item) | insert kept_reports $"($context.state)/reports/($item)"
+    if $state.chat_id != $context.chat { return }
+    let rules = if $policy != null { $policy } else { (read-repo $context $state.repo $state.login).policy }
+    if not (follows-feedback ($state | update closed false) $rules) { return }
+    let body = history-comment $state (reports-with-text $state) {
+      policy: $rules, mark: (agent-stamp git ($identity | path expand | slashed))
+    }
+    let login = $state.author | str replace --regex '^app/' ""
+    let comments = $"repos/($state.repo)/issues/($state.pr.number)/comments"
+    let own = gh-output $context.gh [
+      api $"($comments)?per_page=100" "--paginate" "--jq"
+      $".[] | select\(.user.login == \"($login)[bot]\"\) | {id, body}"
+    ] | lines | each { from json } | where (is-history $it.body)
+    let targets = if $own == [] { [["POST" $comments]] } else {
+      $own | where not (same-text $it.body $body) | each {|comment| ["PATCH" $"repos/($state.repo)/issues/comments/($comment.id)"] }
+    }
+    if $targets == [] { return }
+    let body_file = $"($context.state)/bodies/($item)-history.md"
+    save-text $context $body_file $body
+    for target in $targets {
+      let problem = write-as-factory $context $state [api "--method" ...$target "-F" $"body=@($body_file)"]
+      if $problem != null { error make {msg: $problem} }
+    }
+  } catch {|problem|
+    print --stderr $"The history on the pull request was not updated: ($problem.msg | one-line)"
+  }
+}
+
+# Whether two comments read the same: GitHub may give back other line ends than it was sent, and
+# off Windows the line that names the agent is only added on the way there.
+def same-text [posted: string, body: string]: nothing -> bool {
+  let words = [$posted $body] | each {|text|
+    $text | str replace --all "\r\n" "\n" | str replace --regex '\n+[^\n]*Assisted-by: [^\n]*\s*$' "" | str trim
+  }
+  $words.0 == $words.1
+}
+
 # Raises an ask on a job's item, then writes the comment that names it. `ask` is {code,
 # question, options, fields, pr, before, after, report}: the comment's fields, the live pull
 # request or null, the paragraphs that stand before and after the job's own lines, and the
@@ -1557,6 +1636,7 @@ def "main ask" [
   --code: string
   --cap: string
   --comment-file: path
+  --identity: path = "~/.local/bin/agent-identity"  # The script that prints the agent's identity.
   --orca: path = "orca", --gh: path = "gh", --state: path, --policy: path, --dry-run
 ] {
   if $code in $UNBUILT_ASKS { refuse-unbuilt $"factory.nu ask --code ($code)" }
@@ -1591,7 +1671,7 @@ def "main ask" [
       stop 6 {refused: $words} $words
     }
     let next = if $code == "blocked" {
-      next-line $report.path | default "see its report." | shortened 80
+      next-line (report-file $job $report) | default "see its report." | shortened 80
     }
     let fields = match $code {
       "budget" => {cap: $cap}
@@ -1611,6 +1691,7 @@ def "main ask" [
       after: (if $comment_file != null { open --raw $comment_file | into string | str trim })
       report: ($job.reports | last)
     })
+    if $job.pr != null { refresh-history $context $item $live.policy? $identity }
     show $context {asked: true, code: $code}
   }
 }
@@ -1677,6 +1758,7 @@ def request-owner-review [context: record, state: record]: nothing -> list<strin
 # Merges a job's pull request when its owner approved it, or asks.
 def "main land" [
   --item: int
+  --identity: path = "~/.local/bin/agent-identity"  # The script that prints the agent's identity.
   --orca: path = "orca", --gh: path = "gh", --state: path, --dry-run
 ] {
   require-flags {item: $item}
@@ -1721,6 +1803,7 @@ def "main land" [
           fields: {sha: $landing.sha}
           pr: $pr
           before: ([
+            (told-history $job)
             (request-changes-text $job)
             (if ($waived | is-not-empty) { $"Definition of done waived: ($waived | str join ', ')." })
             (if $unchanged != null {
@@ -1736,6 +1819,7 @@ def "main land" [
           report: $verdict
         })
         let notes = if $landing.is_repeat { [] } else { request-owner-review $context $job }
+        refresh-history $context $item $rows $identity
         show $context ({decision: asked} | merge (if $notes == [] { {} } else { {notes: $notes} }))
       }
       _ => { show $context {decision: $landing.decision} }
@@ -1776,8 +1860,13 @@ def delete-review-branch [context: record, state: record]: nothing -> any {
   if $deleted.exit_code != 0 { $"The branch ($branch) was not deleted: ($deleted.stderr | one-line)" }
 }
 
-# Removes the worktrees the job made, never by force, and returns what was left behind.
+# Removes the worktrees the job made, never by force, and returns what was left behind. A report
+# that has no kept copy yet gets one first.
 def remove-worktrees [context: record, state: record]: nothing -> list<string> {
+  for report in $state.reports {
+    let file = report-file $state $report
+    if $file != null and $file != (kept-report $state $report) { keep-report $context $state $report }
+  }
   mut notes = []
   for dispatch in ($state.dispatches | where created == yes | uniq-by worktree) {
     let removal = change-orca $context [worktree rm "--worktree" $dispatch.worktree "--delete-branch" "--json"]
@@ -1905,6 +1994,7 @@ def "main close" [
   --merged
   --abandoned
   --answered
+  --identity: path = "~/.local/bin/agent-identity"  # The script that prints the agent's identity.
   --orca: path = "orca", --gh: path = "gh", --state: path, --dry-run
 ] {
   require-flags {item: $item}
@@ -1932,7 +2022,7 @@ def "main close" [
       # `record` attached every other report. This one would go with its worktree.
       let report = $job.reports | last
       let report_file = report-file $job $report
-      let next = if $report != null { next-line $report.path }
+      let next = next-line $report_file
       let no_change = if $report.role? == "investigate" and $report.fix == "no" {
         $"No change made: ($next | default 'see the report on the item.')"
       }
@@ -1950,6 +2040,7 @@ def "main close" [
       abandon-job $context $job $ground
     }
     record-fact $context $item closed {how: $ways.0}
+    if $job.pr != null { refresh-history $context $item null $identity }
     show $context {closed: true, notes: ($notes ++ (undelivered-words $job))}
   }
 }
@@ -2257,7 +2348,7 @@ def check-health [context: record, facts: record]: nothing -> record {
 
 # Tells Home, once in a run, that a health file waits while the `Factory health` item has
 # no open ask. Run from Home it sends nothing and runs plain `health` itself. Returns the
-# line `sweep` prints, or null when there is nothing to tell. `facts` is {bot, usage}.
+# line `sweep` prints, or null when there is nothing to tell. `facts` is {bot, usage, identity}.
 def tell-home [context: record, facts: record]: nothing -> any {
   if not (is-health-waiting $context $facts.bot) { return null }
   if (is-home $context $facts.bot) {
@@ -2297,6 +2388,7 @@ def "main sweep" [
   --check
   --jobs
   --usage: path
+  --identity: path = "~/.local/bin/agent-identity"  # The script that prints the agent's identity.
   --orca: path = "orca", --gh: path = "gh", --state: path, --policy: path, --dry-run
 ] {
   if $apply == $check { misuse "Give one of --apply and --check." }
@@ -2377,7 +2469,7 @@ def "main sweep" [
       let line = try {
         match $step.part {
           "doctor" => (check-health $context {usage: $usage, first: $first, now: $now})
-          "mail" => (tell-home $context {bot: $bot, usage: $usage})
+          "mail" => (tell-home $context {bot: $bot, usage: $usage, identity: $identity})
           _ => (apply-detect $context {kind: $step.part, usage: $usage, now: $now})
         }
       } catch {|problem| {done: failed, part: $step.part, error: ($problem.msg | one-line)} }
@@ -2425,7 +2517,7 @@ def health-item [context: record, facts: record]: nothing -> int {
 
 # Plain `health`: with no open ask on the `Factory health` item it settles each file whose
 # ask is gone, then raises the ask of the oldest file not yet asked. `facts` is {bot, usage,
-# item}.
+# item, identity}.
 def health-pass [context: record, facts: record]: nothing -> record {
   let state = parse-state (read-item $context.orca $facts.item)
   if $state.question != null { return {raised: false, reason: "ask open"} }
@@ -2492,8 +2584,8 @@ def is-health-listed [context: record, usage: any, item: int]: nothing -> bool {
 }
 
 # Takes a job item over and closes it as abandoned, as `close --abandoned` does, on the
-# owner's word. `facts` is {bot, item, ground}: the ground the item is cancelled on. Returns
-# the notes.
+# owner's word. `facts` is {bot, item, ground, identity}: the ground the item is cancelled on,
+# and the script that prints the agent's identity. Returns the notes.
 def cancel-job [context: record, facts: record]: nothing -> list<string> {
   let item = $facts.item
   let job = parse-state (read-item $context.orca $item)
@@ -2502,6 +2594,7 @@ def cancel-job [context: record, facts: record]: nothing -> list<string> {
   }
   let notes = abandon-job $context $job $facts.ground
   record-fact $context $item closed {how: abandoned}
+  if $job.pr != null { refresh-history $context $item null $facts.identity }
   $notes
 }
 
@@ -2545,7 +2638,7 @@ def settle-health-of [context: record, facts: record] {
 # Does what the owner's answer to a health ask asks for, short of raising the next ask, and
 # returns {done, notes}: `done` is `acknowledged`, `moved-on`, `parked`, `cancelled` or
 # `asked-again`. The file is set not asked before a job is parked or cancelled, so a run that
-# fails there leaves the ask to be raised again. `facts` is {bot, usage, item}.
+# fails there leaves the ask to be raised again. `facts` is {bot, usage, item, identity}.
 def carry-out [context: record, facts: record, ask: record]: nothing -> record {
   let file = $"($context.state)/health/($ask.key).json"
   let held = try { open --raw $file | from json } catch { null }
@@ -2573,7 +2666,7 @@ def carry-out [context: record, facts: record, ask: record]: nothing -> record {
     }
     _ => {
       save-health $context $file ($held | upsert asked false)
-      let notes = cancel-job $context {bot: $facts.bot, item: $ask.about, ground: (cancel-ground $ask.about)}
+      let notes = cancel-job $context {bot: $facts.bot, item: $ask.about, ground: (cancel-ground $ask.about), identity: $facts.identity}
       remove-file $context $file
       {done: cancelled, notes: $notes}
     }
@@ -2603,6 +2696,7 @@ def "main health" [
   --answered
   --cancel: int
   --usage: path
+  --identity: path = "~/.local/bin/agent-identity"  # The script that prints the agent's identity.
   --orca: path = "orca", --gh: path = "gh", --state: path, --policy: path, --dry-run
 ] {
   if ([$setup $answered ($cancel != null)] | where {|given| $given } | length) > 1 {
@@ -2614,13 +2708,13 @@ def "main health" [
     if not (is-home $context $bot) {
       stop 6 {refused: "not the Home chat"} "health runs in the Home chat only."
     }
-    if $cancel != null { return (show $context (cancel-orphan $context {bot: $bot, item: $cancel})) }
+    if $cancel != null { return (show $context (cancel-orphan $context {bot: $bot, item: $cancel, identity: $identity})) }
     let rows = list-open-rows $context.orca $bot
     if $setup {
       show $context {made: (make-standing $context $rows | each {|entry| $entry.title })}
       return
     }
-    let facts = {bot: $bot, usage: $usage, item: (health-item $context {bot: $bot, rows: $rows})}
+    let facts = {bot: $bot, usage: $usage, item: (health-item $context {bot: $bot, rows: $rows}), identity: $identity}
     show $context (if $answered { health-answered $context $facts } else { health-pass $context $facts })
   }
 }

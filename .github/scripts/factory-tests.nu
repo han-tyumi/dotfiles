@@ -2718,6 +2718,7 @@ def item-page [item: record]: nothing -> record {
       doneMeans: $item.done_means
       description: $item.description
       createdAt: (if $item.created_at? != null { ($item.created_at | into int) // 1_000_000 })
+      closedAt: (if $item.closed_at? != null { ($item.closed_at | into int) // 1_000_000 })
       chat: {id: $item.chat_id}
       question: (if $item.question != null { {eventId: $item.question} })
       wait: null
@@ -2833,6 +2834,7 @@ def run-factory [arguments: list<string>, options: record = {}]: nothing -> reco
   let script = if ($options.from_copy? | default false) {
     cp ($FACTORY | path dirname | path join lib.nu) $folder
     cp ($FACTORY | path dirname | path join feedback.nu) $folder
+    cp ($FACTORY | path dirname | path join history.nu) $folder
     if "upkeep.nu" not-in ($options.files? | default {}) { cp ($FACTORY | path dirname | path join upkeep.nu) $folder }
     let original = open --raw $FACTORY
     let text = $original | str replace "const START_WAIT = 10sec" "const START_WAIT = 0sec"
@@ -5534,6 +5536,9 @@ const NEXT_ANSWERED = [next "--item" "12" "--answered"]
 const VIEW_STATE = "gh pr view https://github.com/octo-dev/widgets/pull/7 --json state"
 const MERGED = {$VIEW_STATE: {stdout: '{"state":"MERGED"}', stderr: "", exit_code: 0}}
 
+# What an ask says below what happened on its job.
+def below-history [text: string]: nothing -> string { $text | split row --number 3 "\n\n" | last }
+
 def run-land [steps: list<any>, options: record = {}]: nothing -> record {
   let answers = $options.answers? | default {}
   let rest = $MERGED | transpose call replies | where call not-in ($answers | columns)
@@ -5618,7 +5623,13 @@ def landing-cases []: nothing -> list<any> {
         $"orca bot item set 12 --status needs-you --comment-file ($run.folder)/state/bodies/12-ask.md"
         $"--file ($run.folder)/report.md --ask PR #7 at 1111111 is ready. Approve it? --option Approve --option Do not merge --recommended 1 --json"
       ] | str join " ")
-      assert equal (open --raw $"($run.folder)/state/bodies/12-ask.md") ([
+      let text = open --raw $"($run.folder)/state/bodies/12-ask.md"
+      let history = $text | split row "\n\n" | first 2
+      assert equal $history.0 "**What happened**"
+      assert equal ($history.1 | lines | str replace --regex '^- .*?[AP]M: ' "") [
+        "Built it (Sonnet)" "Opened pull request #7" "Review 1 (Sonnet): passed, nothing found"
+      ]
+      assert equal (below-history $text) ([
         "Done means: The parser reads an empty list." $"Pull request: ($PR_URL)" "Checks: pass" "Assumptions: 1"
         "Protected paths touched: none" ""
         "The Altered Beast (implement, standard, sonnet/high), The Lord of Lightning (review, deep, sonnet/high)"
@@ -5651,7 +5662,7 @@ def landing-cases []: nothing -> list<any> {
       assert equal (do $ask $"($PASS) nit=1" $both) ["" "Still open:" "- nit: a word." "" "The worker was not sent these to fix." "" "Left for a reason the reviewer agrees with:" "- The step: 0.4 is not out yet."]
       assert equal (do $ask $"($PASS) should=1" {}) []
     }}
-    {name: "land: the merge ask begins with where the work differs from the request", run: {||
+    {name: "land: below what happened, the merge ask begins with where the work differs from the request", run: {||
       let review = $PASS | str replace "k=2" "k=3" | str replace "C:/work/2-review.md" "<dir>/review.md"
       let planned = [$JOB $"dispatch k=1 role=plan row=job ($IN_FOLDER)" "report k=1 role=plan outcome=done recommend=standard path=<dir>/plan.md"]
       let built = [
@@ -5687,7 +5698,7 @@ def landing-cases []: nothing -> list<any> {
       for case in $cases {
         let run = run-land $case.steps {files: $case.files}
         assert-ended $run 0 {decision: asked}
-        let body = open --raw $"($run.folder)/state/bodies/12-ask.md" | lines | take until {|line| $line starts-with "Done means: " }
+        let body = below-history (open --raw $"($run.folder)/state/bodies/12-ask.md") | lines | take until {|line| $line starts-with "Done means: " }
         assert equal $body $case.lines $case.name
       }
     }}
@@ -5760,7 +5771,7 @@ def landing-cases []: nothing -> list<any> {
       let start_of = {|steps, options|
         let run = run-land $steps ({files: {"again.md": "The example is there.\n"}} | merge $options)
         assert-ended $run 0 {decision: asked}
-        {folder: $run.folder, text: (open --raw $"($run.folder)/state/bodies/12-ask.md")}
+        {folder: $run.folder, text: (below-history (open --raw $"($run.folder)/state/bodies/12-ask.md"))}
       }
       let same = do $start_of [...$passed ...$words $report] {}
       assert ($same.text starts-with $"($unchanged) Its report: ($same.folder)/again.md\n\nDone means: ")
@@ -5783,11 +5794,11 @@ def landing-cases []: nothing -> list<any> {
         assert not ((do $start_of $case.steps $case.options).text has $unchanged)
       }
     }}
-    {name: "land: a waived line is the first thing the merge ask says", run: {||
+    {name: "land: below what happened, a waived line is the first thing the merge ask says", run: {||
       let waived = [...$PASSED ...(asked dod "Land anyway" $"sha=($SHA) line=title")]
       let run = run-land $waived {row: {title_pattern: $TITLE_PATTERN}, pr: {title: Nope}}
       assert-ended $run 0 {decision: asked}
-      assert ((open --raw $"($run.folder)/state/bodies/12-ask.md") starts-with "Definition of done waived: title.\n\nDone means: ")
+      assert ((below-history (open --raw $"($run.folder)/state/bodies/12-ask.md")) starts-with "Definition of done waived: title.\n\nDone means: ")
     }}
     {name: "land: the owner's Approve merges the reviewed commit", run: {||
       let run = run-land $AGREED
@@ -9588,6 +9599,152 @@ def followed [steps: list<any>, comments: list<any>, options: record = {}]: noth
   }
 }
 
+# What happened on a job: the reports that are kept for it and the comment that tells it on the
+# pull request.
+def history-cases []: nothing -> list<any> {
+  let next = [...$NEXT "--identity" "<dir>/identity"]
+  let read = "gh api repos/octo-dev/widgets/issues/7/comments"
+  let post = "gh api --method POST repos/octo-dev/widgets/issues/7/comments"
+  let edit = "gh api --method PATCH repos/octo-dev/widgets/issues/comments/"
+  let answers = {$read: (reply ""), $post: (reply "{}"), $edit: (reply "{}")}
+  let reviewed = [...$IMPLEMENTED $"dispatch k=2 role=review row=deep ($IN_FOLDER)" "report k=2 role=review path=<dir>/review.md verdict=pass nit=1"]
+  let run_on = {|arguments, steps, options|
+    run-factory $arguments (followed $steps [] ($options | merge {answers: ($answers | merge ($options.answers? | default {}))}))
+  }
+  let writes = {|run| $run.calls | where {|call| ($call starts-with $post) or ($call starts-with $edit) } }
+  let body_of = {|run| open --raw $"($run.folder)/state/bodies/12-history.md" }
+  let review = {|...findings| {"review.md": $"## Findings\n\n($findings | each {|finding| $'- nit: ($finding)' } | str join "\n")\n"} }
+  [
+    {name: "history: it is posted on the pull request as the app, and changed there when more happened", run: {||
+      let files = do $review "A typo."
+      let first = do $run_on $next $reviewed {files: $files}
+      assert equal $first.exit_code 0 $first.stderr
+      let body_file = $"($first.folder)/state/bodies/12-history.md"
+      assert equal (calls-as-app $first.folder) [$"token-for-octo-dev/widgets: ($post) -F body=@($body_file)"]
+      let body = do $body_of $first
+      assert ($body starts-with "<!-- factory:history -->\n### What happened\n\n- Jan 5, ") $body
+      assert ($body has "**Opened pull request #7**") $body
+      assert ($body has "The Lord of Lightning, Sonnet: passed, 1 nit") $body
+      assert not ($body has "typo") $body
+
+      let shown = {|...texts| {$read: (reply ([{id: 50, body: "Kept."} ...($texts | enumerate | each {|text| {id: (51 + $text.index), body: $text.item} })] | each { to json --raw } | str join "\n"))} }
+      let old = "<!-- factory:history -->\nOld."
+      let changed = do $run_on $next $reviewed {files: $files, answers: (do $shown $old $body $old)}
+      assert equal (do $writes $changed) (["51" "53"] | each {|id| $"($edit)($id) -F body=@($changed.folder)/state/bodies/12-history.md" })
+
+      let unmarked = $body | str replace --regex '\n+🤖 .*$' ""
+      for same in [$body ($body | str replace --all "\n" "\r\n") $"($unmarked)\n\n🤖 Assisted-by: claude-code:other-model"] {
+        let run = do $run_on $next $reviewed {files: $files, answers: (do $shown $same)}
+        assert equal [$run.exit_code (do $writes $run)] [0 []] $run.stderr
+      }
+    }}
+    {name: "history: a comment that cannot be read or written stops nothing", run: {||
+      for call in [$read $post] {
+        let run = do $run_on $next $reviewed {answers: {$call: (reply "" 1 "HTTP 403")}}
+        assert equal $run.exit_code 0 $run.stderr
+        assert ($run.printed.action? != null) $run.stdout
+        assert ($run.stderr has "The history on the pull request was not updated: ") $run.stderr
+        assert equal (do $writes $run | length) (if $call == $post { 1 } else { 0 }) $run.stderr
+      }
+    }}
+    {name: "history: nothing is posted with the policy off, for a job of the owner's, without a pull request or on a dry run", run: {||
+      let options = followed $reviewed [] {answers: $answers}
+      for case in [
+        [arguments options];
+        [$next ($options | update row {})]
+        [$next ($options | merge {steps: $reviewed, pr: {}})]
+        [$next ($options | update steps ([$JOB] | as-app-job))]
+        [[...$next "--dry-run"] $options]
+      ] {
+        let run = run-factory $case.arguments $case.options
+        assert equal [$run.exit_code (do $writes $run)] [0 []] $run.stderr
+      }
+    }}
+    {name: "history: an ask and the end of a job are told on the pull request too", run: {||
+      let asked = do $run_on [land "--item" "12" "--identity" "<dir>/identity"] $PASSED {from_copy: true}
+      assert-ended $asked 0 {decision: asked}
+      assert equal (do $writes $asked | length) 1 $asked.stderr
+
+      let raised = do $run_on [ask "--item" "12" "--code" budget "--cap" "reviews" "--identity" "<dir>/identity"] $PASSED {}
+      assert equal $raised.exit_code 0 $raised.stderr
+      assert equal (do $writes $raised | length) 1 $raised.stderr
+
+      let approved = [...$PASSED $MERGE_ASK {answer: Approve}] | as-app-job
+      let ended = item-page (build-item [...$approved "closed how=merged"] --extra {status: done, closed_at: 2026-01-05T09:30:00Z})
+      let closed = do $run_on [close "--item" "12" "--merged" "--identity" "<dir>/identity"] $approved {
+        from_copy: true, answers: ($MERGED | insert "orca bot item show 12" [(item-page (build-item $approved)) $ended])
+      }
+      assert equal $closed.exit_code 0 $closed.stderr
+      assert equal (do $writes $closed | length) 1 $closed.stderr
+      assert ((do $body_of $closed) has "**Merged**") (do $body_of $closed)
+
+      let listed = reply (open --raw ($SCRIPTS | path join fixtures repo-list.json))
+      let unlisted = do $run_on [close "--item" "12" "--merged" "--identity" "<dir>/identity"] $approved {
+        from_copy: true, answers: ($MERGED | insert "orca bot item show 12" [(item-page (build-item $approved)) $ended] | insert "orca repo list" [$listed (reply "" 1 "no list")])
+      }
+      assert equal [$unlisted.exit_code $unlisted.printed.closed?] [0 true] $unlisted.stderr
+      assert ($unlisted.stderr has "The history on the pull request was not updated: ") $unlisted.stderr
+    }}
+    {name: "history: a wait for the checks and a cancelled job are told too", run: {||
+      let waited = do $run_on [...$WAIT "--identity" "<dir>/identity"] $PASSED {pr: {checks: pending}}
+      assert-ended $waited 0 {n: 1}
+      assert equal (do $writes $waited | length) 1 $waited.stderr
+
+      let gone = [...$PASSED ...(asked block "I will look")] | as-app-job
+      let taken = {chat_id: $HOME_CHAT}
+      let pages = [
+        (item-page (build-item $gone --extra {chat_id: "chat-gone"}))
+        (item-page (build-item $gone --extra {chat_id: "chat-gone"}))
+        (item-page (build-item [...$gone "closed how=abandoned"] --extra ($taken | merge {status: canceled, closed_at: 2026-01-05T09:30:00Z})))
+      ]
+      let options = followed $gone [] {extra: {chat_id: "chat-gone"}, answers: ($answers | insert "orca bot item show 12" $pages)}
+      let cancelled = run-health ["--cancel" "12" "--identity" "<dir>/identity"] $options
+      assert-ended $cancelled 0 {cancelled: true}
+      assert equal (do $writes $cancelled | length) 1 $cancelled.stderr
+      assert ((do $body_of $cancelled) has "**Stopped**") (do $body_of $cancelled)
+    }}
+    {name: "history: a report without a copy gets one before its worktree is removed", run: {||
+      let tree = mktemp --tmpdir-path $env.CASE_FOLDERS --directory | str replace --all '\' '/'
+      let report = "## Findings\n\n- nit: A typo.\n"
+      $report | save $"($tree)/review.md"
+      let steps = [
+        ...$IMPLEMENTED $"dispatch k=2 role=review row=deep worktree=id:tree-2::($tree) created=yes"
+        $"report k=2 role=review path=($tree)/review.md verdict=pass nit=1" $MERGE_ASK {answer: Approve}
+      ]
+      let closed = run-close merged {steps: $steps, answers: $MERGED}
+      assert equal $closed.exit_code 0 $closed.stderr
+      let kept = glob $"($closed.folder)/state/reports/12/2-review-*"
+      assert equal ($kept | each {|file| open --raw $file }) [$report] $closed.stderr
+    }}
+    {name: "history: an item that went to another chat meanwhile is left to it", run: {||
+      let steps = $reviewed | as-app-job
+      let pages = [(item-page (build-item $steps)) (item-page (build-item $steps --extra {chat_id: "another-chat"}))]
+      let run = do $run_on $next $reviewed {answers: {"orca bot item show 12": $pages}}
+      assert equal [$run.exit_code (do $writes $run)] [0 []] $run.stderr
+      assert ($run.printed.action? != null) $run.stdout
+    }}
+    {name: "history: a recorded report is kept, and read once its worktree is gone", run: {||
+      let report = job-report implement
+      let recorded = run-factory $RECORD {steps: $IMPLEMENTING, files: {"report.md": $report}}
+      assert equal $recorded.exit_code 0 $recorded.stderr
+      let kept = glob $"($recorded.folder)/state/reports/12/*"
+      let name = "1-implement-f0-1111111-" + ($"($recorded.folder)/report.md" | hash md5 | str substring 0..5) + ".md"
+      assert equal ($kept | path basename) [$name]
+      assert equal (open --raw $kept.0) $report
+
+      let kept_name = "2-review-f0-1111111-" + ("C:/work/2-review.md" | hash md5 | str substring 0..5) + ".md"
+      let gone = run-land $PASSED {files: {$"state/reports/12/($kept_name)": "## Findings\n\n- nit: A typo.\n"}}
+      assert ((open --raw $"($gone.folder)/state/bodies/12-ask.md") has "  - nit: A typo.") $gone.stderr
+
+      let dry = run-factory [...$RECORD "--dry-run"] {steps: $IMPLEMENTING, files: {"report.md": $report}}
+      assert not ($"($dry.folder)/state/reports" | path exists) $dry.stderr
+      let unkept = run-factory $RECORD {steps: $IMPLEMENTING, files: {"report.md": $report, "state/reports": "A file."}}
+      assert equal $unkept.exit_code 0 $unkept.stderr
+      assert ($unkept.stderr has "The report was not kept: ") $unkept.stderr
+    }}
+  ]
+}
+
 # What people write on the factory's pull request on GitHub.
 def feedback-cases []: nothing -> list<any> {
   let next = [...$NEXT "--identity" "<dir>/identity"]
@@ -10053,7 +10210,7 @@ def main [--only: string = ""] {
     (forgery-cases) (fail-type-cases) (dod-cases) (crew-cases) (transition-cases) (answer-cases) (resume-cases) (early-wake-cases) (combined-cases) (start-cases)
     (brief-header-cases) (land-cases) (adapter-cases)
     (stand-in-cases) (refusal-cases) (upkeep-cases) (ownership-cases) (intake-cases) (record-cases) (next-cases) (worker-cases) (look-first-cases) (push-guard-cases) (followup-cases)
-    (wait-cases) (second-job-cases) (app-cases) (feedback-cases) (as-bot-cases) (owner-words-cases) (issue-cases) (definition-cases) (ask-cases) (landing-cases) (closing-cases) (answered-cases) (changed-output-cases) (dry-run-cases) (usage-cases)
+    (wait-cases) (second-job-cases) (app-cases) (history-cases) (feedback-cases) (as-bot-cases) (owner-words-cases) (issue-cases) (definition-cases) (ask-cases) (landing-cases) (closing-cases) (answered-cases) (changed-output-cases) (dry-run-cases) (usage-cases)
     (doctor-cases) (provision-cases) (routing-check-cases) (sweep-cases) (health-cases)
   ] | flatten | where name =~ $only
   let failures = $cases | par-each --keep-order {|case|

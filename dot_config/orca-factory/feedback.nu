@@ -6,6 +6,7 @@
 # the owner's, `surfaced` for everyone else's, and `replied` for those that were answered.
 
 use lib.nu *
+use history.nu is-history
 
 # Apps, without `[bot]`, that only report what a pull request's checks show already: coverage,
 # previews, sizes, signed agreements and release notes. Any other bot may have found something,
@@ -120,8 +121,8 @@ export def unread-text [answer: any]: nothing -> any {
 # review's for a `v` and null for the others, `line` the line a comment is on in words, and
 # `root` the ref of the comment that begins its thread, itself for the first. `is_approving`
 # tells that it is an approving review or came with one, and `is_stamped` that an agent wrote
-# it: its text says so, or that of the review it came with. What GitHub hides, and a review
-# that is not submitted yet, are left out.
+# it: its text says so, or that of the review it came with. What GitHub hides, a review that is
+# not submitted yet and the factory's own history of the job are left out.
 export def feedback-records [answer: any]: nothing -> list<any> {
   let page = $answer.data?.repository?.pullRequest? | require-fields "the pull request's comments" [url reviews comments]
   let reviews = $page.reviews.nodes | require-each-fields "a review" [id fullDatabaseId body author state submittedAt comments]
@@ -146,7 +147,9 @@ export def feedback-records [answer: any]: nothing -> list<any> {
       })
     }
   }
-  for comment in ($page.comments.nodes | require-each-fields "a comment" [id fullDatabaseId body author createdAt]) {
+  let conversation = $page.comments.nodes | require-each-fields "a comment" [id fullDatabaseId body author createdAt]
+    | where not ($it.author?.__typename? == "Bot" and (is-history $it.body))
+  for comment in $conversation {
     $records = $records | append (comment-record $comment c {
       at: $comment.createdAt, url: $"($page.url)#issuecomment-($comment.fullDatabaseId)"
     })

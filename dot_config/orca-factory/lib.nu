@@ -742,6 +742,18 @@ def comment-fields [text: string]: nothing -> record {
   }
 }
 
+# The first characters of a text.
+export def first-characters [count: int]: string -> string { split chars | first $count | str join }
+
+# A text of at most this many characters, cut after a whole word and then ended by an
+# ellipsis.
+export def shortened [count: int]: string -> string {
+  let text = $in
+  if ($text | split chars | length) <= $count { return $text }
+  let words = $text | first-characters $count | str replace --regex '\s+\S*$' '' | first-characters ($count - 1)
+  $"($words | str replace --regex '[\s,;:]+$' '')…"
+}
+
 # A comma list written in a comment field, or [] for `none` or a missing field.
 export def list-field [value: any]: nothing -> list<string> {
   if ($value | default "none") == "none" { [] } else { $value | split row "," }
@@ -1387,7 +1399,7 @@ def is-lost [worker: record]: nothing -> bool {
 
 # Whether nothing more is to be sent to a worker. Mail to one that stopped or failed may open
 # no Task of its own, and a retry would then run the old Task without the message.
-def is-out-of-reach [worker: record]: nothing -> bool {
+export def is-out-of-reach [worker: record]: nothing -> bool {
   (is-lost $worker) or $worker.link_state in $ENDED_LINK_STATES
 }
 
