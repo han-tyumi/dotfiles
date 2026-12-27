@@ -232,18 +232,18 @@ launch so the legacy import picks it up; Jira task-source prefs stay out (work).
 
 ### The Orca factory
 
-The `factory` layer runs an Orca bot, **Balrog**, as the lead of a small coding
+The `factory` layer runs an Orca bot, **Pallas**, as the lead of a small coding
 factory: it takes your requests and labelled issues, starts Claude Code workers in
 worktrees, and brings you each finished pull request to approve or to merge yourself.
 
-- **The bot definition** — `dot_orca/bots/munt-machine/` (`SOUL.md`, the lead's
+- **The bot definition** — `dot_orca/bots/pallas/` (`SOUL.md`, the lead's
   skills, and two settings files under `.claude/`) and the worker skill
   `dot_claude/skills/factory-worker/`. `.chezmoiignore` skips the bot folder until
-  `~/.orca/bots/munt-machine/bot.json` exists: Orca creates the folder itself and will
+  `~/.orca/bots/pallas/bot.json` exists: Orca creates the folder itself and will
   not adopt one that is already there, so the bot is made in Orca first and chezmoi
   manages its files from the next apply on. Orca names the folder after the name the bot
-  is created with, and a rename leaves it: create the bot as `Munt Machine`, then rename
-  it to `Balrog`. The policy's `bot_folder` holds the folder's name.
+  is created with, and a rename leaves it: create the bot as `Pallas`. The policy's
+  `bot_folder` holds the folder's name.
 - **The scripts** — `dot_config/orca-factory/` → `~/.config/orca-factory/`:
   `factory.nu` (jobs), `intake.nu`, `upkeep.nu` (detectors, the digest, the hold),
   `provision.nu` (the bot's automations; run by hand), `doctor.nu` (read-only checks),
@@ -355,11 +355,11 @@ worktrees, and brings you each finished pull request to approve or to merge your
 - **Changing the definition** — edit the source, commit and push to `main`, then run
   `apploi -c` on each machine; until then that machine keeps the old text. After a lead
   skill changes, `/clear` the bot's Home chat if it has loaded that skill.
-- **Recovery** — `chezmoi diff --recursive ~/.orca/bots/munt-machine` shows what the
+- **Recovery** — `chezmoi diff --recursive ~/.orca/bots/pallas` shows what the
   bot or Orca changed (without `--recursive` a folder prints nothing). Copy a wanted
   edit into the source by hand — never `chezmoi re-add` here, which would adopt
   whatever the bot wrote, unread — then run
-  `chezmoi apply --force ~/.orca/bots/munt-machine`. A bot deleted and re-created needs
+  `chezmoi apply --force ~/.orca/bots/pallas`. A bot deleted and re-created needs
   that `--force` once.
 
 ### Adding a new layer or overlay

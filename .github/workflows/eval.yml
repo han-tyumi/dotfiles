@@ -162,7 +162,7 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           New-Item -ItemType Directory -Force -Path rendered-factory | Out-Null
-          $botSource = 'dot_orca/bots/munt-machine/dot_claude'
+          $botSource = 'dot_orca/bots/pallas/dot_claude'
 
           chezmoi --source "$PWD" execute-template --file dot_config/orca-factory/policy.toml.tmpl | Set-Content rendered-factory/policy.toml
           if ($LASTEXITCODE) { throw "policy.toml render failed" }
@@ -197,7 +197,7 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          $botSkills = 'dot_orca/bots/munt-machine/skills'
+          $botSkills = 'dot_orca/bots/pallas/skills'
           $workerSkill = 'dot_claude/skills/factory-worker'
           $lineLimits = [ordered]@{
             "$botSkills/intake/SKILL.md"   = 80
@@ -217,7 +217,7 @@ jobs:
             $lines = @(Get-Content $path).Count
             if ($lines -gt $lineLimits[$path]) { $over += "$path has $lines lines, over $($lineLimits[$path])" }
           }
-          $soul = 'dot_orca/bots/munt-machine/SOUL.md'
+          $soul = 'dot_orca/bots/pallas/SOUL.md'
           $characters = ((Get-Content $soul -Raw) -replace "`r`n", "`n").Length
           if ($characters -gt 2500) { $over += "$soul has $characters characters, over 2500" }
           $costReading = Select-String -Path dot_config/orca-factory/routing.md -Pattern 'fable_point', '(?i)(\$|\bdollars?\b|\busd\b|\bcents?\b).{0,60}\bpoints?\b|\bpoints?\b.{0,60}(\$|\bdollars?\b|\busd\b|\bcents?\b)'

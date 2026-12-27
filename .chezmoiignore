@@ -87,7 +87,7 @@ roc
 {{/* Orca creates the bot's folder and its bot.json itself, and refuses to adopt a
      folder that already exists, so chezmoi manages the bot's files only once Orca
      has created it. This gate cannot live in a layer manifest, which is included raw. */ -}}
-{{ if not (stat (joinPath .chezmoi.homeDir ".orca/bots/munt-machine/bot.json")) -}}
+{{ if not (stat (joinPath .chezmoi.homeDir ".orca/bots/pallas/bot.json")) -}}
 .orca/bots/**
 {{ end -}}
 {{ range glob (joinPath .chezmoi.sourceDir ".chezmoilayers/*.ignore") -}}

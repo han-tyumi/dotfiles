@@ -32,11 +32,11 @@
 {{-   $tables = append $tables ($localText | trim) -}}
 {{- end -}}
 [factory]
-bot = "Balrog"
+bot = "Pallas"
 
 # The folder under ~/.orca/bots. Orca names it after the name a bot is created with, and
 # renaming the bot leaves it as it is.
-bot_folder = "munt-machine"
+bot_folder = "pallas"
 source_dir = {{ .chezmoi.sourceDir | quote }}
 owners = []
 local_repos = {{ $localRepos | toJson }}
@@ -52,8 +52,8 @@ max_intake_per_day = 10
 fable_gate = 90
 weekly_hold = 97
 digest_time = "08:30"
-intake_label = "balrog"
-claimed_label = "balrog-claimed"
+intake_label = "pallas"
+claimed_label = "pallas-claimed"
 tested_orca_version = "1.4.323"
 
 [defaults]
