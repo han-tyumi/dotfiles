@@ -7,10 +7,8 @@
        render from a template, dot_config/mise/config.toml.tmpl, so the pins detector
        finds no pin in it.
 
-       The owner's row covers every repo of theirs that has a row, here or on the machine. */ -}}
-[owners."han-tyumi"]
-pr_feedback = "on"
-
+       An [owners] row would bring in every repo of that owner's that Orca lists, so there is
+       none: each repo that joins has its own row. */ -}}
 [repos."han-tyumi/dotfiles"]
 landing = "excluded"
 maintenance = "report"
@@ -19,5 +17,6 @@ maintenance = "report"
 # and the repo's commit rules allow a subject of 72.
 [repos."han-tyumi/preen"]
 landing = "ask"
+pr_feedback = "on"
 title_pattern = '^(?=.{1,64}$)(build|chore|ci|docs|feat|fix|perf|refactor|revert|style|test)(\([a-z0-9./-]+\))?!?: [^A-Z ].*$'
 maintenance = "report"
