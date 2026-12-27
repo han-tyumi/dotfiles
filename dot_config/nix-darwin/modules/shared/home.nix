@@ -362,6 +362,13 @@ in
         gpg.ssh.allowedSignersFile = "${config.xdg.configHome}/git/allowed_signers";
         commit.gpgsign = true;
         tag.gpgsign = true;
+
+        # Stamps an agent's commits with the Assisted-by trailer; a human's pass
+        # through. Mirrored for the Windows profile by dot_gitconfig.tmpl.
+        hook.agent-attribution = {
+          event = "prepare-commit-msg";
+          command = "${config.xdg.configHome}/git/stamp-attribution";
+        };
       };
       includes = [
         { path = "${config.xdg.configHome}/${gitAliasFilePath}"; }
