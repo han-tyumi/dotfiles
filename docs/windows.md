@@ -112,10 +112,8 @@ installer would close running agent sessions). `25-orca-skills` installs its glo
 skills once with `npx skills add`, as the Mac activation does; Orca's updater owns
 them after that. `~/.orca/keybindings.json` is shared with the Mac. The Orca CLI is
 bundled but not on PATH until registered once from **Settings → Orca CLI**. App
-settings live in `%APPDATA%\Orca`. To match the Mac on a profile with no
-`profile-state.db`, copy `dot_config/nix-darwin/modules/shared/orca-settings.json` from this repo to
-`profiles\local-default\orca-data.json` there before launching, then run
-`orca plugin install stablyai.orca-catppuccin-theme` for the theme it selects.
+settings live in `%APPDATA%\Orca`; the first apply places the shared ones there for
+Orca's first start. [orca.md](orca.md) has the steps that stay by hand on a new machine.
 
 With the `factory` layer on, this machine also runs the Orca factory: the bot
 **Pallas** and its scripts under `~/.config/orca-factory` (the

@@ -90,6 +90,14 @@ roc
 {{ if not (stat (joinPath .chezmoi.homeDir ".orca/bots/pallas/bot.json")) -}}
 .orca/bots/**
 {{ end -}}
+{{/* Orca reads orca-data.json only on its first start, so the settings are placed only
+     where Orca has no data folder yet. */ -}}
+{{ if stat (joinPath .chezmoi.homeDir "Library/Application Support/orca") -}}
+Library/Application Support/orca
+{{ end -}}
+{{ if stat (joinPath .chezmoi.homeDir "AppData/Roaming/orca") -}}
+AppData/Roaming/orca
+{{ end -}}
 {{ range glob (joinPath .chezmoi.sourceDir ".chezmoilayers/*.ignore") -}}
 {{ $layer := trimSuffix ".ignore" (base .) -}}
 {{ if not (has $layer $.layerList) -}}

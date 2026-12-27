@@ -1,4 +1,4 @@
-# Install Orca's global skills (orca-cli, computer-use, orchestration), mirroring
+# Install Orca's global skills (orca-cli, orca-computer-use, orchestration), mirroring
 # the Mac's orcaSkills activation. `npx skills add` places them under
 # ~/.agents/skills with a junction per agent and records provenance in
 # ~/.agents/.skill-lock.json, which Orca's in-app updater rewrites, so chezmoi
@@ -17,7 +17,7 @@ if (-not $npx) {
   exit 1
 }
 
-$null | & $npx --yes skills add https://github.com/stablyai/orca --skill orca-cli --skill computer-use --skill orchestration --global -y
+$null | & $npx --yes skills add https://github.com/stablyai/orca --skill orca-cli --skill orca-computer-use --skill orchestration --global -y
 if ($LASTEXITCODE -ne 0) {
   Write-Warning "Orca skills install failed; re-run it by hand or install from Orca's Skills page. Retrying on the next apply."
   exit 1

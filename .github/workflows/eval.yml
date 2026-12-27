@@ -56,7 +56,7 @@ jobs:
         with:
           extra_nix_config: experimental-features = nix-command flakes
 
-      - name: Parse every nu source and test the factory's scripts
+      - name: Parse every nu source and test the factory's scripts and the Orca check
         run: |
           nu=$(nix build --no-link --print-out-paths --inputs-from ./dot_config/nix-darwin nixpkgs#nushell)
           bash .github/scripts/nu-parse.sh "$nu/bin/nu"
@@ -65,6 +65,7 @@ jobs:
           "$nu/bin/nu" --no-config-file .github/scripts/history-tests.nu
           "$nu/bin/nu" --no-config-file .github/scripts/intake-tests.nu
           "$nu/bin/nu" --no-config-file .github/scripts/upkeep-tests.nu
+          "$nu/bin/nu" --no-config-file .github/scripts/orca-setup-tests.nu
 
   # The Windows profile has no Nix fixture to eval; validate its templates,
   # manifests, and provisioner scripts instead — including a Windows PowerShell
@@ -86,6 +87,7 @@ jobs:
           $ErrorActionPreference = 'Stop'
           Get-Content dot_config/winget/packages.json -Raw | Test-Json | Out-Null
           Get-Content dot_config/winget/pins.json -Raw | Test-Json | Out-Null
+          Get-Content dot_config/orca-setup/settings.json -Raw | Test-Json | Out-Null
           Get-ChildItem dot_config/winget/layers -Filter *.json | ForEach-Object { Get-Content $_.FullName -Raw | Test-Json | Out-Null }
           # Windows Terminal settings is JSONC (create_, write-once); drop // line comments before Test-Json.
           $wt = 'AppData/Local/Packages/Microsoft.WindowsTerminal_8wekyb3d8bbwe/LocalState/create_settings.json'
@@ -224,7 +226,7 @@ jobs:
           if ($costReading) { $over += "routing.md holds a cost reading: $($costReading -join '; ')" }
           if ($over) { $over; throw "factory files over their size limit or a cost reading in routing.md" }
 
-      - name: Test and parse the factory's scripts
+      - name: Test and parse the factory's scripts and the Orca check
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -238,7 +240,9 @@ jobs:
           if ($LASTEXITCODE) { throw "intake-tests.nu failed" }
           nu --no-config-file .github/scripts/upkeep-tests.nu
           if ($LASTEXITCODE) { throw "upkeep-tests.nu failed" }
-          foreach ($script in Get-ChildItem dot_config/orca-factory -Filter *.nu) {
+          nu --no-config-file .github/scripts/orca-setup-tests.nu
+          if ($LASTEXITCODE) { throw "orca-setup-tests.nu failed" }
+          foreach ($script in Get-ChildItem dot_config/orca-factory, dot_config/orca-setup -Filter *.nu) {
             nu --no-config-file -c "nu-check --debug '$($script.FullName)' | ignore"
             if ($LASTEXITCODE) { throw "$($script.Name) does not parse" }
           }

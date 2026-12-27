@@ -210,7 +210,7 @@ the channel, so installing it from activation re-runs the upgrade on every switc
 instead of pinning the machine to the packaged build.
 
 `orcaSkills` is a fourth, and deliberately only a first-install: Orca's global
-skills (`orca-cli`, `computer-use`, `orchestration`) are installed by
+skills (`orca-cli`, `orca-computer-use`, `orchestration`) are installed by
 `npx skills add`, which records provenance in `~/.agents/.skill-lock.json` so the
 Orca app's own updater can rewrite the copies under `~/.agents/skills` (symlinked
 into `~/.claude/skills`). Chezmoi never tracks those files — a tracked copy would
@@ -221,14 +221,18 @@ as the pinned winget package `StablyAI.Orca`.
 Orca's user settings split three ways. `~/.orca/keybindings.json` is shared and
 checked in; `~/.orca/jira-sites.json` and `jira-tokens/` are work account data
 (and secret) and stay out of shared. The global app settings themselves live in a
-SQLite store (`profiles/local-default/profile-state.db`) — the only ordinary
-writable backend — so `modules/shared/orca-settings.json` is a **reference file**,
-not an activation merge: SQLite authority makes startup ignore edits to the
-compatibility JSON `orca-data.json`, and the one adoption path (`orca profile
-state rollback --current-json`) requires a quit app and replaces the whole state
-rather than merging. On a fresh Mac, seed the file as the profile's
-`orca-data.json` under `~/Library/Application Support/Orca` before Orca's first
-launch so the legacy import picks it up; Jira task-source prefs stay out (work).
+SQLite store (`profiles/local-default/profile-state.db`), the only ordinary
+writable backend: startup ignores edits to the compatibility JSON
+`orca-data.json`, and the one adoption path (`orca profile state rollback
+--current-json`) requires a quit app and replaces the whole state rather than
+merging. So `dot_config/orca-setup/settings.json` holds the settings every machine
+should have, and reaches Orca once: where Orca has no data folder yet, chezmoi
+places it as the profile's `orca-data.json`, which the first launch imports. On a
+machine already in use, `nu ~/.config/orca-setup/check.nu` prints each setting,
+theme plugin and Orca skill that differs, and you change it in Orca. The file keeps
+only values that differ from Orca's defaults, and nothing private or particular to
+one machine; Jira task-source prefs stay out (work). `docs/orca.md` lists what is
+still done by hand on a new machine.
 
 ### The Orca factory
 

@@ -187,7 +187,7 @@ in
       export PATH="$HOME/.local/share/mise/shims:/opt/homebrew/bin:$PATH"
       if command -v npx > /dev/null && [ ! -e "${config.home.homeDirectory}/.claude/skills/orchestration" ]; then
         run npx --yes skills add https://github.com/stablyai/orca \
-          --skill orca-cli --skill computer-use --skill orchestration --global -y < /dev/null \
+          --skill orca-cli --skill orca-computer-use --skill orchestration --global -y < /dev/null \
           || echo "Orca skills install failed; re-run it by hand or install from Orca's Skills page." >&2
       fi
     '';
