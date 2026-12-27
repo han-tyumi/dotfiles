@@ -9624,7 +9624,7 @@ def history-cases []: nothing -> list<any> {
       let body = do $body_of $first
       assert ($body starts-with "<!-- factory:history -->\n### What happened\n\n- Jan 5, ") $body
       assert ($body has "**Opened pull request #7**") $body
-      assert ($body has "The Lord of Lightning, Sonnet: passed, 1 nit") $body
+      assert ($body has "(Sonnet): passed, 1 nit") $body
       assert not ($body has "typo") $body
 
       let shown = {|...texts| {$read: (reply ([{id: 50, body: "Kept."} ...($texts | enumerate | each {|text| {id: (51 + $text.index), body: $text.item} })] | each { to json --raw } | str join "\n"))} }

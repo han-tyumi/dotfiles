@@ -15,7 +15,6 @@ const STATE = {
   closed: false, closed_how: null, closed_at: null, last_order: 90
   pr: null, dispatches: [], followups: [], reports: [], notes: [], asks: [], waits: []
 }
-const ROSTER = {implement: "The Altered Beast", review: "The Lord of Lightning", plan: "Nonagon Infinity"}
 const PASS = {role: review, outcome: done, verdict: pass, must: 0, should: 0, nit: 0}
 
 # The time a step has whose order is this.
@@ -67,7 +66,7 @@ def mended [findings: string = "- must: It drops the last row.\n- nit: A typo."]
 def steps-of [state: record]: nothing -> list<any> { history-steps $state $state.reports }
 
 def comment-of [state: record, mark: string = ""]: nothing -> string {
-  history-comment $state $state.reports {policy: {roster: $ROSTER}, mark: $mark}
+  history-comment $state $state.reports $mark
 }
 
 def cases []: nothing -> list<any> {
@@ -247,7 +246,7 @@ def cases []: nothing -> list<any> {
       let state = $STATE | update dispatches [(dispatch 1 1 implement {model: null}) (dispatch 3 2 scout)]
       let lines = what-happened $state [] UTC | lines | skip 3
       assert equal $lines ["- 9:01 AM: Started building it: no result" "- 9:03 AM: Taking it up again (Sonnet): under way"]
-      assert ((comment-of $state) has "**Started building it** — The Altered Beast: no result")
+      assert ((comment-of $state) has "**Started building it**: no result")
     }}
     {name: "what-happened: a long job is told with fewer findings, and says how many more", run: {||
       let findings = 1..5 | each {|n| $"- nit: ($n) (1..30 | each { 'word' } | str join ' ')" } | str join "\n"
@@ -265,11 +264,11 @@ def cases []: nothing -> list<any> {
       assert equal (comment-of (mended) "🤖 Assisted-by: claude-code:test-model") ([
         $HISTORY_MARK "### What happened" ""
         "- Jan 5, 09:00 · **Started, from issue #5**"
-        "- Jan 5, 09:01 · **Built it** — The Altered Beast, Sonnet"
+        "- Jan 5, 09:01 · **Built it** (Sonnet)"
         "- Jan 5, 09:03 · **Opened pull request #7**"
-        "- Jan 5, 09:05 · **Review 1** — The Lord of Lightning, Opus: asked for changes, 1 must-fix, 1 nit"
-        "- Jan 5, 09:07 · **Worked on the findings** — The Altered Beast, Sonnet: 1 thing left open with a reason"
-        "- Jan 5, 09:09 · **Review 2** — The Lord of Lightning, Opus: passed, nothing found"
+        "- Jan 5, 09:05 · **Review 1** (Opus): asked for changes, 1 must-fix, 1 nit"
+        "- Jan 5, 09:07 · **Worked on the findings** (Sonnet): 1 thing left open with a reason"
+        "- Jan 5, 09:09 · **Review 2** (Opus): passed, nothing found"
         "- Jan 5, 09:11 · **Ready for the owner**"
         "" "Times are UTC. This comment is updated as the job goes on. It only counts the findings, which the owner reads in Orca."
         "" "🤖 Assisted-by: claude-code:test-model"
@@ -290,7 +289,7 @@ def cases []: nothing -> list<any> {
       assert ($told has $secret) $told
       let text = comment-of $state
       assert not ($text has "vault") $text
-      assert ($text has "**Looked for the cause** — investigate, Sonnet: could not go on") $text
+      assert ($text has "**Looked for the cause** (Sonnet): could not go on") $text
     }}
     {name: "is-history: only a comment that begins with the mark", run: {||
       assert (is-history $"\r\n($HISTORY_MARK)\r\n### What happened")

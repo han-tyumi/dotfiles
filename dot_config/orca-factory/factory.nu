@@ -1569,9 +1569,7 @@ def refresh-history [context: record, item: int, policy: any, identity: string] 
     if $state.chat_id != $context.chat { return }
     let rules = if $policy != null { $policy } else { (read-repo $context $state.repo $state.login).policy }
     if not (follows-feedback ($state | update closed false) $rules) { return }
-    let body = history-comment $state (reports-with-text $state) {
-      policy: $rules, mark: (agent-stamp git ($identity | path expand | slashed))
-    }
+    let body = history-comment $state (reports-with-text $state) (agent-stamp git ($identity | path expand | slashed))
     let login = $state.author | str replace --regex '^app/' ""
     let comments = $"repos/($state.repo)/issues/($state.pr.number)/comments"
     let own = gh-output $context.gh [

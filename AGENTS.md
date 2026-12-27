@@ -323,7 +323,7 @@ worktrees, and brings you each finished pull request to approve or to merge your
   and neither is anything written after the merge. Turning the key on takes up every earlier
   comment on the jobs that are open. A submitted review is picked up as below; a comment
   outside one waits for the hourly sweep.
-- **What happened on a job** — every ask for a merge begins with it: each step, who took it,
+- **What happened on a job** — every ask for a merge begins with it: each step, the model that took it,
   what a review found and when you acted. Where `pr_feedback` is on and the app is set up, the
   app keeps the same steps in one comment on its pull request, which it updates as the job goes on. That
   one holds no words of a worker's or of yours: it only counts a review's findings, and the

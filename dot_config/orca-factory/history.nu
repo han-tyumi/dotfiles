@@ -309,20 +309,17 @@ export def what-happened [state: record, reports: list<any>, zone: string = "loc
 
 # The history for GitHub: the body of the one comment on a job's pull request. Whoever can read
 # the repo reads it, so it holds nothing that a worker or the owner wrote: a finding is only
-# counted. `facts` is {policy, mark}: the policy with the workers' names, and the line that ends
-# the comment, or "".
-export def history-comment [state: record, reports: list<any>, facts: record]: nothing -> string {
+# counted. `mark` is the line that ends the comment, or "".
+export def history-comment [state: record, reports: list<any>, mark: string]: nothing -> string {
   let lines = history-steps $state $reports | each {|step|
     let time = $step.at | into datetime | date to-timezone UTC | format date "%b %-d, %H:%M"
-    let crew = if $step.by != null {
-      let name = $facts.policy.roster? | default {} | get -o $step.by.role | default $step.by.role
-      $" — ([$name (model-word $step.by)] | compact | str join ', ')"
-    }
+    let model = if $step.by != null { model-word $step.by }
+    let crew = if $model != null { $" \(($model)\)" }
     let outcome = [$step.outcome (left-words $step)] | compact | str join ", "
     $"- ($time) · **($step.public_title | default $step.title)**($crew)(if $outcome != '' { $': ($outcome)' })"
   }
   let end = "Times are UTC. This comment is updated as the job goes on. It only counts the findings, which the owner reads in Orca."
-  [$HISTORY_MARK "### What happened" "" ...$lines "" $end ...(if $facts.mark == "" { [] } else { ["" $facts.mark] })] | str join "\n"
+  [$HISTORY_MARK "### What happened" "" ...$lines "" $end ...(if $mark == "" { [] } else { ["" $mark] })] | str join "\n"
 }
 
 # Whether a comment's raw text is the history.
