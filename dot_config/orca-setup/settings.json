@@ -7,6 +7,7 @@
   "settings": {
     "branchPrefix": "none",
     "refreshLocalBaseRefOnWorktreeCreate": true,
+    "sourceControlGroupOrder": "staged-first",
     "pluginAppThemeDark": "plugin:stablyai.orca-catppuccin-theme/catppuccin-mocha",
     "pluginAppThemeLight": "plugin:stablyai.orca-catppuccin-theme/catppuccin-latte",
     "terminalThemeDark": "Catppuccin Mocha",
