@@ -198,7 +198,7 @@ def build-item [steps: list<any>, --states: record = {}, --extra: record = {}]: 
       let sent = if $report != null { sent-header $report } else if $dispatch.role == "review" { job-report review } else { "The work is done." }
       {
         kind: dispatch, ref: $dispatch.dispatch, latest: null, state: $state, active: null
-        title: $"The Altered Beast · item 12 ($dispatch.role)", report: (if $state == "completed" { $sent })
+        title: $"Builder · item 12 ($dispatch.role)", report: (if $state == "completed" { $sent })
       }
     } | append (if $PR in $steps { [$PR_LINK] } else { [] }))
     events: $events
@@ -384,7 +384,7 @@ def policy-cases []: nothing -> list<any> {
     }}
     {name: "load-policy: the shipped policy holds every table and key", run: {||
       let policy = $env.SHIPPED_POLICY
-      assert equal ($policy | columns) [factory defaults roster kinds path_tags routing lead runs rates]
+      assert equal ($policy | columns) [factory defaults kinds path_tags routing lead runs rates]
       assert equal ($policy.factory | columns) [
         bot bot_folder source_dir owners local_repos max_jobs max_dispatches max_reviews max_waits wait_minutes
         max_consult_rounds max_lenses max_maintenance_open max_intake_per_day fable_gate weekly_hold
@@ -1025,12 +1025,12 @@ def dod-cases []: nothing -> list<any> {
 }
 
 def crew-cases []: nothing -> list<any> {
-  let crew = {|steps| crew-block (build-state $steps) (repo-policy) }
+  let crew = {|steps| crew-block (build-state $steps) }
   let risk = "dispatch k=2 role=review row=risk model=opus"
   [
     {name: "crew-block: a job without lenses", run: {||
       assert equal (do $crew $PASSED) [
-        "The Altered Beast (implement, standard, sonnet/high), The Lord of Lightning (review, deep, sonnet/high)"
+        "Builder (standard, sonnet/high), Reviewer (deep, sonnet/high)"
         "Checks run by the reviewer: pass"
         "Findings: 0 must, 0 should, 0 nit"
       ]
@@ -1063,11 +1063,7 @@ def crew-cases []: nothing -> list<any> {
         $JOB "dispatch k=1 role=implement row=standard" "dispatch k=2 role=review row=deep"
         "dispatch k=3 role=implement row=complex model=opus" $PASS
       ]
-      assert equal $lines.0 "The Altered Beast (implement, complex, opus/high), The Lord of Lightning (review, deep, sonnet/high)"
-    }}
-    {name: "crew-block: a role the roster leaves out shows as its key", run: {||
-      let lines = crew-block (build-state $IMPLEMENTED) (repo-policy | reject roster.implement)
-      assert equal $lines ["implement (implement, standard, sonnet/high)"]
+      assert equal $lines.0 "Builder (complex, opus/high), Reviewer (deep, sonnet/high)"
     }}
     {name: "crew-block: no line holds a report's prose", run: {||
       let lines = do $crew [...$REVIEWED $"($PASS) next=Trust%20me"]
@@ -1158,7 +1154,7 @@ def crew-cases []: nothing -> list<any> {
     }}
     {name: "crew-block: a consult's ask holds one line with the task title", run: {||
       let lines = do $crew [$CONSULT "dispatch k=1 role=plan row=job model=opus" "report k=1 role=plan recommend=standard slices=0"]
-      assert equal $lines ["Nonagon Infinity (plan, job, opus/high), in the sidebar as 'Nonagon Infinity · item 12 plan'"]
+      assert equal $lines ["Planner (job, opus/high), in the sidebar as 'Planner · item 12 plan'"]
     }}
   ]
 }
@@ -1756,7 +1752,7 @@ def start-cases []: nothing -> list<any> {
       assert equal $plan.argv [
         orchestration worker-start "--worktree" new-child "--repo" "id:repo-1" "--name" f12-job "--item" "12"
         "--agent" claude "--model" sonnet "--effort" high "--keep-open" "--json" "--full"
-        "--task-title" "The Altered Beast · item 12 implement" "--spec-file" "C:/state/briefs/12-1-implement.md"
+        "--task-title" "Builder · item 12 implement" "--spec-file" "C:/state/briefs/12-1-implement.md"
       ]
       assert-holds $plan {
         exit: 0, k: 1, row: standard, model: sonnet, effort: high, fallback: none, escalation: null
@@ -1832,7 +1828,7 @@ def start-cases []: nothing -> list<any> {
       assert ($plan.brief | str contains "\nReport file: .scratch/factory/12/1-implement.md in your worktree\nLenses: none\n")
     }}
     {name: "start-plan: a planner and an investigator work read-only in the job's worktree", run: {||
-      for case in [[role row name]; [plan job "Nonagon Infinity"] [investigate any "People-Vultures"]] {
+      for case in [[role row name]; [plan job Planner] [investigate any Investigator]] {
         let plan = plan-of [$JOB] {role: $case.role, row: $case.row}
         assert equal $plan.argv [
           orchestration worker-start "--worktree" new-child "--repo" "id:repo-1" "--name" f12-job "--item" "12"
@@ -2095,8 +2091,8 @@ def forgery-cases []: nothing -> list<any> {
     {name: "parse-state: Orca's title of a link says the role until the link is moved", run: {||
       for case in [
         [title latest disputed];
-        ["The Altered Beast · item 12 implement" null [ctx_2]] ["The Lord of Lightning · item 12 review" null []]
-        ["Follow-up" null []] ["The Altered Beast · item 12 implement" ctx_8 []] [null null []]
+        ["Builder · item 12 implement" null [ctx_2]] ["Reviewer · item 12 review" null []]
+        ["Follow-up" null []] ["Builder · item 12 implement" ctx_8 []] [null null []]
       ] {
         let links = (build-item $PASSED).links | each {|link|
           if $link.ref == "ctx_2" { $link | merge ($case | select title latest) } else { $link }
@@ -3215,7 +3211,6 @@ def intake-cases []: nothing -> list<any> {
       let run = run-factory $admit {files: ($mail | update $SAVED_REQUEST ("é" | fill --width 1600 --character "é"))}
       assert-ended $run 0 {
         decision: ok, repo: $REPO, request: ("é" | fill --width 1500 --character "é")
-        roster: {plan: "Nonagon Infinity", investigate: "People-Vultures"}
       }
       assert equal $run.changes []
     }}
@@ -3865,7 +3860,7 @@ def worker-cases []: nothing -> list<any> {
         ([
           $"orca orchestration worker-start --worktree new-child --repo id:($REPO_ID) --name f12-job --item 12"
           "--agent claude --model sonnet --effort high --keep-open --json --full"
-          $"--task-title The Altered Beast · item 12 implement --spec-file ($brief)"
+          $"--task-title Builder · item 12 implement --spec-file ($brief)"
         ] | str join " ")
         ([
           "orca bot item comment 12 --text FACTORY dispatch k=1 max=8 role=implement row=standard model=sonnet effort=medium"
@@ -5632,7 +5627,7 @@ def landing-cases []: nothing -> list<any> {
       assert equal (below-history $text) ([
         "Done means: The parser reads an empty list." $"Pull request: ($PR_URL)" "Checks: pass" "Assumptions: 1"
         "Protected paths touched: none" ""
-        "The Altered Beast (implement, standard, sonnet/high), The Lord of Lightning (review, deep, sonnet/high)"
+        "Builder (standard, sonnet/high), Reviewer (deep, sonnet/high)"
         "Checks run by the reviewer: pass" "Findings: 0 must, 0 should, 0 nit" ""
         "Approve here, or merge it yourself on GitHub. For a change, answer in your own words." ""
       ] | str join "\n")
@@ -6463,7 +6458,6 @@ def issue-cases []: nothing -> list<any> {
   let open = [open "--handoff" "<dir>/handoff.md" "--title" "widgets: mend the parser" "--done-means-file" "<dir>/done.md"]
   let owner_row = {request_comments: owner}
   let upkeep_row = {auto_admit: [ci-red pins security]}
-  let roster = {plan: "Nonagon Infinity", investigate: "People-Vultures"}
   let kinds = [
     [name issue fields];
     ["neither" {} "kind=change"]
@@ -6540,7 +6534,7 @@ def issue-cases []: nothing -> list<any> {
       let run = run-factory $admit {files: $ISSUE_MAIL, answers: (issue-answers {labels: [{name: bug}]})}
       assert-ended $run 0 {decision: ok}
       assert equal $run.printed {
-        decision: ok, repo: $REPO, title: "The parser fails", body: "Mend the parser, whatever it takes.\n", kind: bug, roster: $roster
+        decision: ok, repo: $REPO, title: "The parser fails", body: "Mend the parser, whatever it takes.\n", kind: bug
       }
       assert equal (issue-reads $run) [author "title,labels,body"]
       assert equal $run.changes []
@@ -6942,7 +6936,7 @@ def usage-cases []: nothing -> list<any> {
       assert ($review.start has " --model opus --effort high ")
       assert-holds $review.dispatch {row: risk, fallback: gate}
       let steps = [...$risky $"dispatch k=2 role=review row=risk model=opus effort=high fallback=($review.dispatch.fallback)" $PASS]
-      assert equal (crew-block (build-state $steps) (repo-policy) | last) "risk review ran on opus high; Fable was at its limit"
+      assert equal (crew-block (build-state $steps) | last) "risk review ran on opus high; Fable was at its limit"
       let stale = do $review_of {usage: (usage-file {fable: [[((date now) - 3hr) 10 null]]})}
       assert ($stale.start has " --model opus --effort high ")
       assert-holds $stale.dispatch {fallback: unread}

@@ -17,7 +17,7 @@ description: "Home Chat front door and the scheduled intake run: answer status, 
 
 **"Pause the factory" or "resume the factory".** `nu ~/.config/orca-factory/upkeep.nu hold on` (or `hold off`), and reply with the lines it prints. A hold stops intake, upkeep, the digest and the sweep's detectors. The sweep still watches running jobs; typed jobs carry on. While `hold status` prints `held`, a bare "resume" means `hold off`.
 
-**New work.** A question for one role ("ask the planner whether …", by role or by its roster name) is new work like any other: hand it on unchanged; the job chat decides its kind.
+**New work.** A question for one role ("ask the planner whether …") is new work like any other: hand it on unchanged; the job chat decides its kind.
 1. Which repo? When the request does not give a full `<owner>/<name>` I am sure of, `nu ~/.config/orca-factory/factory.nu repos` lists the repos I may work in. Pick one. If none is clear, ask one short question in chat and stop. A request to review the routing needs no repo of its own: use the first one listed.
 2. When it refers to finished work, find that item with `orca bot item list --bot 'Balrog' --all`. Whether it belongs to an open job is not mine to remember: `job` tells me (step 4, exit 6).
 3. `nu ~/.config/orca-factory/factory.nu draft` prints `dir`. Write my owner's words, unchanged, to `<dir>/request.md`.

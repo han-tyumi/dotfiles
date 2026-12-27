@@ -623,7 +623,7 @@ def read-fit [context: record, facts: record]: nothing -> record {
     let fit = routing-fit $facts.jobs {
       now: $now, week: $week, tokens: (sum-tokens $job_rows), all_tokens: (sum-tokens $in_window), ends: (session-ends $job_rows)
       usage: (read-usage $context.usage $now), snapshot: (read-snapshot $context.routing)
-      fable_point: $context.policy.rates?.fable_point?, roster: ($context.policy.roster? | default {}), earlier: $earlier
+      fable_point: $context.policy.rates?.fable_point?, earlier: $earlier
       from: $from, file: (if $context.dry_run { null } else { $"($folder)/($week).md" })
     }
     {fit: ($fit | insert week $week), error: null}

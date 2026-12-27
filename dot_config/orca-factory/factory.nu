@@ -746,9 +746,7 @@ def "main admit" [
       $issue | select title body kind | update body { default "" | first-characters 1500 }
       | merge (if $counted.comments_cut? == false { $counted | reject comments_cut } else { $counted })
     }
-    show $context ({decision: ok, repo: $job.repo} | merge $request | merge {
-      roster: {plan: ($rows.roster.plan? | default plan), investigate: ($rows.roster.investigate? | default investigate)}
-    })
+    show $context ({decision: ok, repo: $job.repo} | merge $request)
   }
 }
 
@@ -1809,7 +1807,7 @@ def "main land" [
             })
           ] | compact | str join "\n\n")
           after: ([
-            (crew-block $job $rows | str join "\n")
+            (crew-block $job | str join "\n")
             (open-findings-text $job $verdict)
             (if $comments != null { others-text $job $comments })
             $"($places), or merge it yourself on GitHub. For a change, ($change) in your own words."

@@ -1239,23 +1239,31 @@ export def lines-to-waive [state: record, pr: record, policy: record]: nothing -
   dod-check $state $pr $policy | get line
 }
 
-def roster-name [policy: record, key: string]: nothing -> string {
-  $policy.roster | get -o $key | default $key
+# What a role is called where the owner reads it.
+def role-word [role: string]: nothing -> string {
+  match $role {
+    "plan" => "Planner"
+    "investigate" => "Investigator"
+    "implement" => "Builder"
+    "review" => "Reviewer"
+    _ => $role
+  }
 }
 
-def task-title [policy: record, role: string, item: int]: nothing -> string {
-  $"(roster-name $policy $role) · item ($item) ($role)"
+# A worker's title in Orca. `parse-state` reads the role back from its last word.
+def task-title [role: string, item: int]: nothing -> string {
+  $"(role-word $role) · item ($item) ($role)"
 }
 
 # Who worked on a job and what the review found, as at most six lines for a merge or
 # consult ask. A consult's ask holds the first line only.
-export def crew-block [state: record, policy: record]: nothing -> list<string> {
+export def crew-block [state: record]: nothing -> list<string> {
   let workers = $state.dispatches | get role | uniq | each {|role|
     let dispatch = $state.dispatches | where role == $role | last
-    $"(roster-name $policy $role) \(($role), ($dispatch.row), ($dispatch.model)/($dispatch.effort)\)"
+    $"(role-word $role) \(($dispatch.row), ($dispatch.model)/($dispatch.effort)\)"
   } | str join ", "
   if $state.kind == "consult" {
-    return [$"($workers), in the sidebar as '(task-title $policy $state.newest.role $state.item)'"]
+    return [$"($workers), in the sidebar as '(task-title $state.newest.role $state.item)'"]
   }
 
   let verdict = $state.verdicts | last
@@ -3014,12 +3022,12 @@ def dollars-text [dollars: any]: nothing -> string {
 # `jobs` are the states of the bot's items closed in the 28 days before `facts.now`; the
 # table counts those of the 7 days before it, and a four-week flag all of them, but none
 # closed after `facts.now` or before `facts.from`. `facts` is {now, week, tokens, all_tokens,
-# ends, usage, snapshot, fable_point, roster, earlier, from, file}: the ISO week
+# ends, usage, snapshot, fable_point, earlier, from, file}: the ISO week
 # (`<yyyy>-W<ww>`); the `sum-tokens` sums of the week's jobs' report sessions and of every
 # session's responses inside the 7 days; `session-ends` of the jobs' sessions;
 # `read-usage`'s record; the Snapshot; the policy's `rates.fable_point` or null; the
-# policy's `[roster]`; the earlier weeks' files, each {week, footer}, oldest first; the
-# time the factory's jobs count from, or null; and where the table is saved, or null.
+# earlier weeks' files, each {week, footer}, oldest first; the time the factory's jobs
+# count from, or null; and where the table is saved, or null.
 #
 # Returns {table, lines, flags, footer}: the table's Markdown lines; the digest lines, one per
 # flag and proposal; the flags as `<row>:<signal>` (the lead's `lead:<signal>`, the Fable one
@@ -3045,13 +3053,12 @@ export def routing-fit [jobs: list<any>, facts: record]: nothing -> record {
     })
   }
   let rows = $starts | get -o row | uniq | sort
-  let name_of = {|row| $facts.roster | get -o ($row | split row "." | first) | default ($row | split row "." | first) }
   mut table = [
     $"# Routing-fit ($facts.week)" ""
     $"The 7 days to ($facts.now | format date '%Y-%m-%d %H:%M'); ($week_jobs | length) jobs closed. Token columns end with \(+<n> unknown\) for starts with no tokens."
     ""
-    "| Row | Name | Jobs | Starts | Passed first time | Fix rounds | Escalations | Verdicts pass/changes | Input | Cache write | Cache read | Output | Cost proxy | Nested output | Output on another model | Ran off-row | Fails effort/model/stop |"
-    "|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|"
+    "| Row | Jobs | Starts | Passed first time | Fix rounds | Escalations | Verdicts pass/changes | Input | Cache write | Cache read | Output | Cost proxy | Nested output | Output on another model | Ran off-row | Fails effort/model/stop |"
+    "|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|"
   ]
   mut flags = []
   mut row_costs = []
@@ -3079,7 +3086,7 @@ export def routing-fit [jobs: list<any>, facts: record]: nothing -> record {
     } | flatten
     let job_text = {|value| if $is_implement { $value | into string } else { "-" } }
     let cells = [
-      $row (do $name_of $row) (do $job_text ($row_jobs | length)) ($own | length)
+      $row (do $job_text ($row_jobs | length)) ($own | length)
       (do $job_text ($row_jobs | where {|fit| $fit.first_pass } | length)) (do $job_text ($row_jobs | get -o fix_rounds | append 0 | math sum))
       (do $job_text ($row_jobs | where {|fit| $fit.escalated } | length))
       (if ($row starts-with "review.") { $"($verdicts | where {|verdict| $verdict.verdict == 'pass' } | length)/($verdicts | where {|verdict| $verdict.verdict == 'changes' } | length)" } else { "-" })
@@ -3147,7 +3154,7 @@ export def routing-fit [jobs: list<any>, facts: record]: nothing -> record {
     $"Flags: (if ($flags | is-empty) { 'none' } else { $flags | str join ', ' })."
   ]
   let place = if $facts.file? == null { "" } else { $"; the table is ($facts.file)" }
-  let flag_lines = $flags | each {|flag| fit-line $flag $name_of }
+  let flag_lines = $flags | each {|flag| fit-line $flag }
   let fable_digest = if $facts.fable_point == null { ["Routing-fit: Fable flag: no rate."] } else { [] }
   {
     table: $table, lines: ([$"Routing-fit ($facts.week): ($flags | length) flags($place)."] ++ $flag_lines ++ $fable_digest)
@@ -3191,8 +3198,8 @@ def fit-footer [facts: record]: nothing -> record {
   }
 }
 
-# The digest line of a routing-fit flag, with the row's roster name and its proposal.
-def fit-line [flag: string, name_of: closure]: nothing -> string {
+# The digest line of a routing-fit flag, with its proposal.
+def fit-line [flag: string]: nothing -> string {
   let parts = $flag | split row ":"
   let row = $parts.0
   let proposal = match $parts.1 {
@@ -3208,8 +3215,7 @@ def fit-line [flag: string, name_of: closure]: nothing -> string {
     "allowance" => "the factory's Fable dollars passed a quarter of the weekly Fable allowance"
     _ => $parts.1
   }
-  let name = if $row in [lead fable] { $row } else { $"($row) \((do $name_of $row)\)" }
-  $"Routing-fit: ($name): ($proposal)."
+  $"Routing-fit: ($row): ($proposal)."
 }
 
 # The digest as lines, what changed since the last digest, and what the next one compares.
@@ -3801,7 +3807,7 @@ export def start-plan [state: record, policy: record, flags: record, facts: reco
   $plan | merge {
     argv: [
       orchestration worker-start ...$worktree ...$worker_arguments
-      "--task-title" (task-title $policy $role $state.item) "--spec-file" $brief_file
+      "--task-title" (task-title $role $state.item) "--spec-file" $brief_file
     ]
     brief: $"($brief)\n"
     brief_file: $brief_file

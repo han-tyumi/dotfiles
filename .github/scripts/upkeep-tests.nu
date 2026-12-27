@@ -1717,7 +1717,7 @@ def fit-job [item: int, changes: record = {}]: nothing -> record {
 def fit-facts [changes: record = {}]: nothing -> record {
   {
     now: $MONDAY, week: "2026-W03", tokens: [], all_tokens: [], ends: {}, usage: (usage-record null $MONDAY), snapshot: $FIT_SNAPSHOT
-    fable_point: 2.0, roster: {implement: "Test Builder", review: "Test Critic"}, earlier: [], from: null, file: null
+    fable_point: 2.0, earlier: [], from: null, file: null
   } | merge $changes
 }
 
@@ -1827,9 +1827,9 @@ def fit-cases []: nothing -> list<any> {
       let fit = routing-fit $flagged (fit-facts {file: "C:/state/routing-fit/2026-W03.md"})
       assert equal ($fit.lines | first 2) [
         "Routing-fit 2026-W03: 1 flags; the table is C:/state/routing-fit/2026-W03.md."
-        "Routing-fit: implement.routine (Test Builder): jobs escalated or had a second changes verdict; propose one row up, or merging with the row above."
+        "Routing-fit: implement.routine: jobs escalated or had a second changes verdict; propose one row up, or merging with the row above."
       ]
-      assert equal (table-cells $fit implement.routine | get 2 3 6) ["4" "4" "1"]
+      assert equal (table-cells $fit implement.routine | get 1 2 5) ["4" "4" "1"]
     }}
     {name: "routing-fit: two effort or two model failures in ten jobs flag the row, one or two further apart do not", run: {||
       let failed = {|items, fail|
@@ -1844,7 +1844,7 @@ def fit-cases []: nothing -> list<any> {
       assert equal (fit-flags (do $failed [5] model)) []
       assert equal (fit-flags (do $failed [3 5] none)) []
       let fit = routing-fit (do $failed [3 4] effort) (fit-facts)
-      assert equal (table-cells $fit implement.routine | get 5 16) ["1" "2/0/0"]
+      assert equal (table-cells $fit implement.routine | get 4 15) ["1" "2/0/0"]
       assert equal (table-cells (routing-fit (do $failed [2 9] model) (fit-facts)) implement.routine | last) "0/2/0"
       assert equal (table-cells (routing-fit (do $failed [2] stop) (fit-facts)) implement.routine | last) "0/0/1"
     }}
@@ -1859,7 +1859,7 @@ def fit-cases []: nothing -> list<any> {
       }
       let refuted = [(do $reviewed 1 true) (do $reviewed 2 true) (do $reviewed 3 false)]
       assert equal (fit-flags $refuted) ["review.deep:refuted"]
-      assert equal (table-cells (routing-fit $refuted (fit-facts)) review.deep | get 1 7) ["Test Critic" "1/2"]
+      assert equal (table-cells (routing-fit $refuted (fit-facts)) review.deep | get 6) "1/2"
       assert equal (fit-flags [(do $reviewed 1 true) (do $reviewed 2 false)]) []
       let leads = [(fit-job 1 {escalated: true}) (fit-job 2 {classified_row: complex}) (fit-job 3)]
       let fit = routing-fit $leads (fit-facts)
@@ -1877,12 +1877,12 @@ def fit-cases []: nothing -> list<any> {
       ]
       let fit = routing-fit $jobs (fit-facts {tokens: $tokens})
       assert equal (table-cells $fit implement.routine) [
-        implement.routine "Test Builder" "3" "3" "0" "0" "0" "-" "0 (+2 unknown)" "0 (+2 unknown)" "0 (+2 unknown)"
+        implement.routine "3" "3" "0" "0" "0" "-" "0 (+2 unknown)" "0 (+2 unknown)" "0 (+2 unknown)"
         "2000000 (+2 unknown)" "$40.00" "50%" "50%" "0" "0/0/0"
       ]
       assert equal $fit.flags []
       let unpriced = routing-fit $jobs (fit-facts {tokens: ($tokens | append (token-sum (session-id 1) {model: mystery}))})
-      assert equal (table-cells $unpriced implement.routine | get 12) "no price"
+      assert equal (table-cells $unpriced implement.routine | get 11) "no price"
     }}
     {name: "routing-fit: a start ran off its row when its first main response, or a review's last, is on another model or effort", run: {||
       let review = fit-dispatch rev_1 {role: review, row: deep, model: opus, effort: medium}
@@ -1903,8 +1903,8 @@ def fit-cases []: nothing -> list<any> {
       assert equal (do $off {(session-id 3): (ends-of [claude-opus-test medium] [claude-opus-test high])}) ["review.deep:off-row"]
       let both = {(session-id 2): (ends-of [claude-haiku-test medium] [opus medium]), (session-id 3): (ends-of [claude-haiku-test medium] [opus medium])}
       let fit = routing-fit $jobs (fit-facts {ends: $both})
-      assert equal [$fit.flags (table-cells $fit review.deep | get 3 15)] [["review.deep:off-row"] ["1" "1"]]
-      assert equal ($fit.lines | get 1) "Routing-fit: review.deep (Test Critic): a worker ran off its row; a plumbing fault, not a routing one."
+      assert equal [$fit.flags (table-cells $fit review.deep | get 2 14)] [["review.deep:off-row"] ["1" "1"]]
+      assert equal ($fit.lines | get 1) "Routing-fit: review.deep: a worker ran off its row; a plumbing fault, not a routing one."
       let unknown = $jobs | update 0.dispatches [(fit-dispatch ctx_1 {model: null}) ($review | update effort null)]
       let all_off = {(session-id 1): (ends-of [x y] [x y]), (session-id 2): (ends-of [x y] [x y])}
       assert equal (routing-fit $unknown (fit-facts {ends: $all_off})).flags []
@@ -2083,7 +2083,7 @@ def fit-cases []: nothing -> list<any> {
       assert str contains $body $"Routing-fit 2026-W03: 0 flags; the table is ($run.state)/routing-fit/2026-W03.md."
       let off_row = $options | update transcripts {|all| $all.transcripts | update $session [(do $line 1 {model: claude-sonnet-test, output: 1, at: ($MONDAY - 1day), effort: low})] }
       let shown_off = run-digest [digest "--dry-run" ...$monday] $off_row
-      assert ("Routing-fit: implement.routine (The Altered Beast): a worker ran off its row; a plumbing fault, not a routing one." in $shown_off.printed.0.lines) ($shown_off.printed.0.lines | str join "\n")
+      assert ("Routing-fit: implement.routine: a worker ran off its row; a plumbing fault, not a routing one." in $shown_off.printed.0.lines) ($shown_off.printed.0.lines | str join "\n")
       let later = run-digest [digest "--dry-run" ...$monday] ($options | insert state_text {"routing-fit/from": $"(time-text ($MONDAY - 12hr))\n"})
       assert str contains $later.stderr "; 0 jobs closed."
       let after_monday = $options | update state_files {|all| $all.state_files | update "upkeep/digest.json" {digest_at: $LAST_DIGEST} }
