@@ -30,6 +30,7 @@
     "mobileAutoRestoreFitMs": 60000,
     "visibleTaskProviders": ["github"],
     "visibleTaskProvidersDefaultedForJira": true,
+    "nativeChatQueueFollowUps": false,
     "nativeChatResumeWorkOnRestart": true,
     "openInApplications": [
       {
