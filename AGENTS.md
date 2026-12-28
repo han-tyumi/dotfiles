@@ -299,12 +299,11 @@ worktrees, and brings you each finished pull request to approve or to merge your
   when it is not, and `doctor.nu --repo` has a line for it.
 - **Approving a pull request** — a reviewed one waits on its item with an `Approve` button,
   and with the app set up it also asks for your review on GitHub. The button or an approving
-  review merges it, at the reviewed commit only: a new commit, a note or further work after
-  it takes the approval back. With `carry_approval = "conflict"` in a repo's row or its
-  owner's, an approval holds through an update that only resolved conflicts with the base and,
+  review merges it, at the reviewed commit only: a new commit, further work or anything you
+  write on the item after it takes the approval back. With `carry_approval = "conflict"` in a
+  repo's row or its owner's, an approval holds through an update that only resolved conflicts with the base and,
   when it moved the head, passed review again with nothing found. Anything else after it still
-  takes it back, a comment of yours on the item too, and so does work that was still under way
-  when you gave it.
+  takes it back, and so does work that was still under way when you gave it.
   A review's findings, small ones too, go back to the worker
   before you are asked. When a second review in a row asks for changes, or two rounds after
   a pass still leave more than nits, a fresh planner steps back once: it looks for the cause and

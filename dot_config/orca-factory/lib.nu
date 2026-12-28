@@ -1206,14 +1206,14 @@ def owner-review [state: record, pr: record]: nothing -> any {
 }
 
 # Whether the owner approved a pull request on GitHub at the head it has now, with nothing
-# since that takes the approval back: no work sent, no words of theirs, and no ask but the
-# merge's own. `pr` is {head, reviews}, of what `read-pr` returns.
+# since that takes the approval back: no work sent, no words of theirs on the item, and no ask
+# but the merge's own. `pr` is {head, reviews}, of what `read-pr` returns.
 export def is-owner-approved [state: record, pr: record]: nothing -> bool {
   let review = owner-review $state $pr
   if $review.state? != "APPROVED" or $review.sha != $pr.head { return false }
   let sent = $state.dispatches ++ $state.followups ++ $state.notes ++ ($state.asks | where code not-in [merge merge-refused])
   let words = $state.asks | get answer | compact | where text not-in ["Approve" "Try again"]
-  ($state.undelivered_notes | is-empty) and ($sent ++ $words | all {|event| $event.at <= $review.at })
+  ($state.undelivered_notes | is-empty) and ($sent ++ $words ++ $state.other_words | all {|event| $event.at <= $review.at })
 }
 
 # Whether an ask is the one for the merge of the job's pull request at the head it names.
@@ -3664,9 +3664,10 @@ export def unchanged-report [state: record, sha: string]: nothing -> any {
 # `carried-approval` carries over to it. A refusal holds until a merge ask at this head is
 # raised after it, or an approval given after it carries over to this head. Nothing merges while
 # another ask is open, while a record is disputed or words of the owner wait for a worker, or on
-# an `Approve` that a newer start, follow-up, note, ask about a missed line or review that asks
-# for changes has left behind, unless it carries over. An ask is a merge ask only when its
-# question is the one that names the pull request and the head.
+# an `Approve` that a newer start, follow-up, note, ask about a missed line, review that asks
+# for changes or anything else the owner wrote on the item has left behind, unless it carries
+# over. An ask is a merge ask only when its question is the one that names the pull request and
+# the head.
 export def land-decision [state: record, pr: record, context: record]: nothing -> record {
   let verdict = newest-verdict $state
   let sha = $verdict.sha?
@@ -3713,7 +3714,8 @@ export def land-decision [state: record, pr: record, context: record]: nothing -
     | where {|comment| $comment.order > ($ask.answer?.order? | default $asked_at) }
   let review = owner-review $state $pr
   let is_taken_back = $review.state? == "CHANGES_REQUESTED" and $ask.answer? != null and $review.at > $ask.answer.at
-  let is_outdated = $is_taken_back or ($sent_since ++ $state.undelivered_notes | is-not-empty)
+  let said_since = $state.other_words | where {|words| $ask.answer? != null and $words.order > $ask.answer.order }
+  let is_outdated = $is_taken_back or ($sent_since ++ $said_since ++ $state.undelivered_notes | is-not-empty)
   let is_agreed = $ask.answer?.text? == "Approve" and not $ask.answer.late and not $is_outdated
   let approval = if $is_agreed {
     {approved: ask, carried: null}
@@ -3911,7 +3913,11 @@ export def followup-plan [state: record, policy: record, to: string, kind: strin
   let failed_checks = $facts.pr?.failed_checks? | default []
   if $kind == "checks" and $failed_checks == [] { return {exit: 6, reason: $"No check fails on ($state.pr.url) now."} }
   if $kind == "conflict" and $facts.pr?.mergeable? != "CONFLICTING" {
-    return {exit: 6, reason: $"GitHub reports no conflict on ($state.pr.url) now."}
+    return {exit: 6, reason: (if $facts.pr?.mergeable? == "MERGEABLE" {
+      $"GitHub reports no conflict on ($state.pr.url) now."
+    } else {
+      $"GitHub has not said yet whether ($state.pr.url) conflicts."
+    })}
   }
   if $kind == "owner" and $facts.notes == [] { return {exit: 6, reason: "No words of the owner wait for a worker."} }
   let missed = if $kind == "dod" { missed-lines $state $facts.pr $policy | get -o 0 }

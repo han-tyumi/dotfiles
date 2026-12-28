@@ -2299,6 +2299,7 @@ def carry-cases []: nothing -> list<any> {
     ["another ask" [...(asked with-you Resume) ...$CARRIED]]
     ["another ask that is open" [...$CARRIED {ask: with-you}]]
     ["a merge that GitHub refused" [...(asked merge-refused "Try again") ...$CARRIED]]
+    ["a second Approve on its ask" [{answer: Approve, asks_ago: 0} ...$CARRIED]]
     ["a second reply to its ask" [{answer: "Wait, not yet", asks_ago: 0} ...$CARRIED]]
     ["a second reply to its ask, during the update" [$UPDATING $UPDATED {answer: "Wait, not yet", asks_ago: 0} $LOOKING_AGAIN $PASSED_AGAIN]]
     ["a second reply to its ask, after the update" [...$CARRIED {answer: "Wait, not yet", asks_ago: 0}]]
@@ -2408,6 +2409,28 @@ def carry-cases []: nothing -> list<any> {
       assert equal (do $decide $unread $CARRYING) $raised
       let unpassed = [...$FAULTED $ask {answer: Approve} ...$CARRIED]
       assert equal (do $decide $unpassed $CARRYING) $raised
+    }}
+    {name: "land-decision: later words of the owner's take an approval of this very head back", run: {||
+      let comment = {note: "Hold on, not yet."}
+      for later in [$comment {answer: "Wait, not yet", asks_ago: 0} {answer: Approve, asks_ago: 0}] {
+        for options in [{} {row: $CARRYING.row}] {
+          assert equal (do $decide [...$agreed $later] $options) $raised ($later | to json --raw)
+          assert equal (do $decide [...$agreed $later $ask {answer: Approve}] $options) {decision: merge, approved: ask, carried: null}
+        }
+      }
+      let approved_after = {|steps| {pr: {reviews: [(approval {at: (build-item $steps | get events | last | get at)})]}} }
+      let by_github = {decision: merge, approved: github, carried: null}
+      assert equal (do $decide [...$PASSED $comment] (do $approved_after $PASSED)) $raised
+      assert equal (do $decide [...$PASSED $comment] (do $approved_after [...$PASSED $comment])) $by_github
+      assert equal (do $decide [...$agreed $comment] (do $approved_after [...$agreed $comment])) $by_github
+    }}
+    {name: "land-decision: the status that Orca writes after an answer is no word of the owner's", run: {||
+      let events = build-item $agreed | get events | last 2
+      assert equal ($events | select kind actor) [[kind actor]; [commented owner] [status owner]]
+      assert equal ($events | last | get cause) answer
+      assert equal (build-state $agreed).other_words []
+      assert equal (do $decide $agreed {}) {decision: merge, approved: ask, carried: null}
+      assert equal (do $decide [...$agreed ...$CARRIED] $CARRYING) $carried
     }}
     {name: "land-decision: a merge says how it was approved", run: {||
       let said = {|steps, options| land-of $steps $options | select approved carried }
@@ -2599,10 +2622,11 @@ def land-cases []: nothing -> list<any> {
         assert equal (land-of [...$refused ...(asked merge Approve $ask)]).decision merge
       }
     }}
-    {name: "land-decision: another answer on another chat's ask changes nothing", run: {||
+    {name: "land-decision: another answer on another chat's ask takes an earlier Approve back, and approves nothing", run: {||
       for answer in [Approve "Try again" "Go on"] {
         let steps = [...$PASSED ...(asked merge Approve $ask) {ask: null, chat: chat-run} {answer: $answer}]
-        assert equal (land-of $steps).decision merge
+        assert equal (land-of $steps).decision raise
+        assert equal (land-of [...$steps ...(asked merge Approve $ask)]).decision merge
       }
       assert equal (land-of [...$PASSED {ask: merge, fields: $ask, chat: chat-run} {answer: Approve}]).decision raise
     }}
@@ -4680,7 +4704,7 @@ def followup-cases []: nothing -> list<any> {
     ["a header without a rejected report" (followup header review) {steps: $REVIEWED} 2 {refused: "The kind header needs a rejected report."}]
     ["checks that fail no more" (followup checks implement) {steps: $PASSED} 6 {refused: $"No check fails on ($PR_URL) now."}]
     ["a conflict that is gone" (followup conflict implement) {steps: $PASSED} 6 {refused: $"GitHub reports no conflict on ($PR_URL) now."}]
-    ["a conflict that GitHub is not sure of" (followup conflict implement) {steps: $PASSED, pr: {mergeable: UNKNOWN}} 6 {refused: $"GitHub reports no conflict on ($PR_URL) now."}]
+    ["a conflict that GitHub is not sure of" (followup conflict implement) {steps: $PASSED, pr: {mergeable: UNKNOWN}} 6 {refused: $"GitHub has not said yet whether ($PR_URL) conflicts."}]
     ["a worker that the item lost" (followup conflict implement) {steps: $PASSED, extra: {links: [$PR_LINK]}} 6 {refused: "The worker ctx_1 has ended or is lost, so nothing is sent to it."}]
   ] | each-case "followup refuses" {|case|
     let run = run-factory $case.arguments $case.options
