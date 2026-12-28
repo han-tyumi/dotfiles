@@ -300,11 +300,12 @@ worktrees, and brings you each finished pull request to approve or to merge your
 - **Approving a pull request** — a reviewed one waits on its item with an `Approve` button,
   and with the app set up it also asks for your review on GitHub. The button or an approving
   review merges it, at the reviewed commit only: a new commit, further work or anything you
-  write on the item after it takes the approval back. With `carry_approval = "conflict"` in a
-  repo's row or its owner's, an approval holds through an update that only resolved conflicts with the base and,
-  when it moved the head, passed review again with nothing found. Anything else after it still
-  takes it back, and so does work that was still under way when you gave it.
-  A review's findings, small ones too, go back to the worker
+  write on the item after it takes the approval back. Only your answer to a later question of
+  the job's own leaves the button's approval standing, unless it refuses. With
+  `carry_approval = "conflict"` in a repo's row or its owner's, an approval holds through an
+  update that only resolved conflicts with the base and, when it moved the head, passed review
+  again with nothing found. Anything else after it still takes it back, and so does work that
+  was still under way when you gave it. A review's findings, small ones too, go back to the worker
   before you are asked. When a second review in a row asks for changes, or two rounds after
   a pass still leave more than nits, a fresh planner steps back once: it looks for the cause and
   decides whether the work carries on, restarts another way or needs your choice (your
