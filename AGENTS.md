@@ -346,10 +346,13 @@ worktrees, and brings you each finished pull request to approve or to merge your
   names its cause and what the simplest correct fix is. A bug with no known cause starts with
   the investigator. When the request would solve the wrong problem you are asked first.
   To try or confirm something already built is a job too: the planner tries it where that is
-  safe and says what it could not try. When nothing needs changing, a typed request ends with that answer,
-  and an issue's item asks once whether to close the issue.
-- **Stopping a job** — answer its ask with `Stop`, or in your own words ("that is all"). A pull
-  request it opened, and its issue, stay as they are.
+  safe and says what it could not try. When nothing needs changing, a typed request ends with
+  that answer, and an issue's item asks once whether to close the issue.
+- **Stopping a job** — answer its ask with the button that refuses (`Stop`, `Cancel` or
+  `Do not merge`, whichever it has), or on any ask in your own words ("that is all"). A pull
+  request it opened, and its issue, stay as they are. On the ask to close an issue, your typed
+  yes or no counts like its buttons; on every other ask, words of your own approve and merge
+  nothing.
 - **GitHub events** — what you do on GitHub is picked up by the hourly sweep, or within
   seconds through `Factory events`, the automation `provision.nu` writes on a machine signed
   in to Orca Cloud. It is started by your own reviews, merges and closes, and the script
