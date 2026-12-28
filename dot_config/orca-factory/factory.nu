@@ -2018,7 +2018,7 @@ def finish-item [context: record, item: int, note: string] {
 }
 
 # Ends an abandoned job on its ground: its workers, its reminders and its reviewer's branch.
-# Its worktrees, its branch and its pull request stay; uncommitted work in a worktree is
+# Its worktrees, its branch, its pull request and its issue stay; uncommitted work in a worktree is
 # named on the item, which is then cancelled unless it is closed already. Returns the notes.
 def abandon-job [context: record, job: record, ground: string]: nothing -> list<string> {
   let item = $job.item
@@ -2036,7 +2036,8 @@ def abandon-job [context: record, job: record, ground: string]: nothing -> list<
   let kept_pr = if $job.pr != null {
     $"The pull request ($job.pr.url) and its branch ($job.pr.branch) were left as they are."
   }
-  $unended ++ $uncommitted ++ $worktrees.kept ++ ([$kept_branch $kept_pr] | compact)
+  let kept_issue = if ($job.asks | last).code? == "no-change" { $"The issue ($job.source) was left as it is." }
+  $unended ++ $uncommitted ++ $worktrees.kept ++ ([$kept_branch $kept_pr $kept_issue] | compact)
 }
 
 # Ends a job: its workers, its reminders, its reviewer's branch, its worktrees unless it was

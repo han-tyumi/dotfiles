@@ -4657,7 +4657,7 @@ def look-first-cases []: nothing -> list<any> {
       let text = open --raw ($SCRIPTS | path join ../../dot_orca/bots/pallas/skills/dispatch/SKILL.md)
       let rows = $text | lines | skip until {|line| $line starts-with "**Classify**" } | take until {|line| $line starts-with "**Start.**" }
         | parse --regex '^\| (?<signal>.+) \| (?<role>plan|investigate|implement), `(?<row>[a-z]+)` \|$'
-      assert equal ($rows | where role != implement | select role row) [[role row]; [investigate any] [plan job]]
+      assert equal ($rows | where role != implement | select role row) [[role row]; [plan job] [investigate any] [plan job]]
       assert (($rows | last).signal starts-with "Anything else")
       for start in $rows { assert equal (plan-of [$JOB] ($start | select role row)).exit 0 $start.signal }
       let why = $rows | where signal has '"why"'
@@ -4670,6 +4670,8 @@ def look-first-cases []: nothing -> list<any> {
         let text = open --raw ($SCRIPTS | path join $"../../dot_claude/skills/factory-worker/roles/($role).md")
         for key in ($lines | get $role) { assert ($text has $"`($key):") $"($role) ($key)" }
       }
+      let plan = open --raw ($SCRIPTS | path join ../../dot_claude/skills/factory-worker/roles/plan.md)
+      assert ($plan has "`Outcome: done` with `Recommend: none` and `Slices: 0`")
     }}
   ]
 }
@@ -6685,6 +6687,11 @@ def closing-cases []: nothing -> list<any> {
       assert-ended $kept 0 {closed: true}
       assert ($kept_pr in $kept.printed.notes)
       assert not ($kept.changes | any {|change| $change starts-with "gh " })
+
+      let issue = run-close abandoned {steps: [...$UNCHANGED_ISSUE ...(asked no-change "Close it")]}
+      assert-ended $issue 0 {closed: true}
+      assert equal ($issue.printed.notes | last) "The issue https://github.com/octo-dev/widgets/issues/5 was left as it is."
+      assert not ($issue.changes | any {|change| $change starts-with "gh " })
 
       let long = run-close abandoned {steps: [...$BLOCKED_JOB ...(asked blocked (1..60 | each { "stop" } | str join " "))]}
       assert ((do $cancels $long | first | str length) < 280)
