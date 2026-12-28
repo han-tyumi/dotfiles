@@ -246,6 +246,23 @@ def note-steps [state: record]: nothing -> list<any> {
   }
 }
 
+# What became of the issue that the owner was asked to close. Words of the owner's own chose it
+# without being told here.
+def issue-steps [state: record]: nothing -> list<any> {
+  let end = $state.issue_end?
+  let outcome = match $end.issue? {
+    "closed" => "the issue was closed"
+    "kept" => "the issue was kept open"
+    "open" => "the issue could not be closed"
+    _ => { return [] }
+  }
+  let ask = $state.asks | where code? == "no-change" and order < $end.order | last
+  let titles = if $ask.answer? != null and (is-own-words $ask) {
+    {title: $"You answered in your own words: ($outcome)", public_title: $"The owner answered in their own words: ($outcome)"}
+  } else { {title: ($outcome | str capitalize)} }
+  [({order: $end.order, at: $end.at} | merge $titles)]
+}
+
 # How the merge was approved, where no answer to an ask at the merged head says it: by a review
 # on GitHub, or by an approval of an earlier head that carried over an update.
 def merge-steps [state: record]: nothing -> list<any> {
@@ -278,7 +295,7 @@ export def history-steps [state: record, reports: list<any>]: nothing -> list<an
     let title = match $state.closed_how? { "merged" => "Merged", "answered" => "Answered", _ => "Stopped" }
     {order: ($state.last_order + 1), at: $state.closed_at, title: $title}
   }
-  [$started $opened $closed] ++ $reruns ++ (work-steps $state $reports) ++ (ask-steps $state) ++ (note-steps $state) ++ (merge-steps $state)
+  [$started $opened $closed] ++ $reruns ++ (work-steps $state $reports) ++ (ask-steps $state) ++ (note-steps $state) ++ (issue-steps $state) ++ (merge-steps $state)
   | compact
   | where at != null
   | sort-by order

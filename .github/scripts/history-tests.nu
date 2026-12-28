@@ -190,6 +190,21 @@ def cases []: nothing -> list<any> {
         assert equal $step.title $case.title
       }
     }}
+    {name: "history-steps: what became of the issue, and that the owner's own words chose it", run: {||
+      let tell = {|answer, issue|
+        let end = {order: 12, at: (time-of 12), how: answered, issue: $issue}
+        let state = $STATE | merge {asks: [(ask 10 no-change $answer)], issue_end: $end, last_order: 12, closed: true, closed_how: answered, closed_at: (time-of 13)}
+        let steps = steps-of $state
+        assert equal ($steps | last).title "Answered"
+        $steps | drop 1 | last | select title public_title
+      }
+      for case in [[issue outcome]; [closed "the issue was closed"] [kept "the issue was kept open"] [open "the issue could not be closed"]] {
+        assert equal (do $tell "yes, do that" $case.issue) {
+          title: $"You answered in your own words: ($case.outcome)", public_title: $"The owner answered in their own words: ($case.outcome)"
+        }
+        assert equal (do $tell Approve $case.issue) {title: ($case.outcome | str capitalize), public_title: null}
+      }
+    }}
     {name: "history-steps: an approval that the asks do not tell of", run: {||
       let ready = mended
       let tell = {|merged|

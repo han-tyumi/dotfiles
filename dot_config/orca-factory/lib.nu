@@ -40,7 +40,7 @@ const OWNER_ROW_KEYS = [
 const REPO_ONLY_KEYS = [check_command changelog title_pattern lens_extra]
 
 # The owner's answers that refuse a merge the owner agreed to before.
-const REFUSALS = ["Do not merge" "Leave it open" "Stop" "Cancel"]
+export const REFUSALS = ["Do not merge" "Leave it open" "Stop" "Cancel"]
 
 # Caps that no policy key sets. Each merge of another job in the same repo can cost a job a
 # conflict round.
@@ -974,6 +974,8 @@ def report-standing [
 #   shown on the item, and `replied`, those that record an answer the factory posted there.
 # - `recorded`: every comment that counts, of any kind, in order, as {order, at, comment, fields}.
 # - `merged`: the comment that says how the merge of the pull request was approved, or null.
+# - `issue_end`: the newest `closed` comment that says what became of the issue its owner was
+#   asked to close, in `issue`: `closed`, `kept`, or `open` when GitHub refused. Or null.
 # - `caps`: how often each was used and raised. `header` and `nudge` are counted for the
 #   newest dispatch. A wait that ran checks again counts as one of the `reruns`, not of the
 #   `waits`. A reviewer sent on for a conflict update alone does not count as one of the
@@ -1119,6 +1121,7 @@ export def parse-state [item: record]: nothing -> record {
     created_at: $item.created_at?
     closed_at: $item.closed_at?
     closed_how: (comments-of $comments closed | last | get -o how)
+    issue_end: (comments-of $comments closed | where issue? != null | last)
     title: $item.title
     done_means: $item.done_means
     description: $item.description

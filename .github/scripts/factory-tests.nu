@@ -1240,6 +1240,7 @@ const EPIC = [$JOB "dispatch k=1 role=plan row=epic"]
 const ISSUE_JOB = "job repo=octo-dev/widgets issue=https://github.com/octo-dev/widgets/issues/5 login=octo-dev previous=none kind=change"
 const UNCHANGED = "report k=1 role=plan path=C:/work/1-plan.md recommend=none slices=0"
 const UNCHANGED_ISSUE = [$ISSUE_JOB "dispatch k=1 role=plan row=job" $UNCHANGED]
+const ISSUE_QUESTION = "Close it?\n   - Close the issue\n   - Keep it open"
 const INVESTIGATING = [$JOB "dispatch k=1 role=investigate row=any"]
 const NOT_FIXED = "report k=1 role=investigate path=C:/work/1-investigate.md recommend=routine fix=no"
 const CONSULTED = [$CONSULT "dispatch k=1 role=plan row=job" $PLAN]
@@ -1412,6 +1413,8 @@ def transition-cases []: nothing -> list<any> {
     ["the same, with an older note" [...$PLANNING $NOTE $UNCHANGED] {} {action: start, role: plan, row: job}]
     ["the same, with a newer note" [...$PLANNING $UNCHANGED $NOTE] {} {action: start, role: plan, row: job}]
     ["an issue that needs no change" $UNCHANGED_ISSUE {} {action: ask, code: no-change}]
+    ["the same, for a bug" [($ISSUE_JOB | str replace kind=change kind=bug) ...($UNCHANGED_ISSUE | skip 1)] {} {action: ask, code: no-change}]
+    ["the same, for a bug that was typed" [($JOB | str replace kind=change kind=bug) ...($PLANNING | skip 1) $UNCHANGED] {} {action: close, how: answered}]
     ["the same, with a note" [...$UNCHANGED_ISSUE $NOTE] {} {action: start, role: plan, row: job}]
     ["the same, once its owner is asked" [...$UNCHANGED_ISSUE {ask: no-change}] {} {action: wait-owner}]
     ["a consult that needs no change" [...($CONSULTED | drop 1) $UNCHANGED] {} {action: ask, code: consult}]
@@ -1585,6 +1588,8 @@ def answer-cases []: nothing -> list<any> {
     ["Close the issue" [...$UNCHANGED_ISSUE ...(asked no-change "Close the issue")] $answered {action: close, how: answered}]
     ["Keep it open" [...$UNCHANGED_ISSUE ...(asked no-change "Keep it open")] $answered {action: close, how: answered}]
     ["words on no-change" [...$UNCHANGED_ISSUE ...(asked no-change "Try it with a long list")] $answered {action: owner-answered, answer: "Try it with a long list", code: no-change}]
+    ["Stop on no-change, which has no such button" [...$UNCHANGED_ISSUE ...(asked no-change Stop)] $answered $abandoned]
+    ["the same in small letters is words" [...$UNCHANGED_ISSUE ...(asked no-change stop)] $answered {action: owner-answered, answer: stop, code: no-change}]
     ["those words, saved as a note for a new planner" [...$UNCHANGED_ISSUE ...(asked no-change "Try it with a long list") $NOTE] {} {action: start, role: plan, row: job}]
     ["Close the issue on another ask is words" [...$UNCHANGED_ISSUE ...(asked with-you "Close the issue")] $answered {action: owner-answered, answer: "Close the issue", code: with-you}]
     ["Create the issues on another ask is words" [...$PASSED ...(asked with-you "Create the issues")] $answered {action: owner-answered, answer: "Create the issues", code: with-you}]
@@ -4664,6 +4669,15 @@ def look-first-cases []: nothing -> list<any> {
       assert equal ($why | select role row) [[role row]; [investigate any]]
       assert not ($text has "consult>]")
     }}
+    {name: "the dispatch skill lets the owner's own words choose on the ask about the issue alone", run: {||
+      let text = open --raw ($SCRIPTS | path join ../../dot_orca/bots/pallas/skills/dispatch/SKILL.md)
+      let row = $text | lines | where $it starts-with "| `owner-answered`" | first
+      for part in [
+        "Nothing is ever approved or merged on them"
+        "but for the code `no-change`" "`close --answered --issue close`" "`close --answered --issue keep`" "`ask --code no-change` again"
+        '("stop", "that is all", "never mind"): `close --abandoned`' "go on as in the `close` row"
+      ] { assert ($row has $part) $part }
+    }}
     {name: "the role files name every header line their reports need", run: {||
       let lines = {plan: [Recommend Slices], investigate: [Fix Recommend], implement: [PR Branch Head], review: [Verdict Reviewed-sha Findings Ran]}
       for role in ($lines | columns) {
@@ -4672,6 +4686,7 @@ def look-first-cases []: nothing -> list<any> {
       }
       let plan = open --raw ($SCRIPTS | path join ../../dot_claude/skills/factory-worker/roles/plan.md)
       assert ($plan has "`Outcome: done` with `Recommend: none` and `Slices: 0`")
+      assert ($plan has "Nothing to change (step 6): `none` and `0`.")
     }}
   ]
 }
@@ -5844,6 +5859,9 @@ def ask-cases []: nothing -> list<any> {
         "orca bot item comment 12 --text FACTORY ask code=no-change --json"
       ]
       assert equal (open --raw $"($run.folder)/state/bodies/12-ask.md" | split row "\n\n" | first) $finding
+
+      let unclear = run-factory [ask "--item" "12" "--code" no-change] {steps: [...$UNCHANGED_ISSUE ...(asked no-change "Hm, no")]}
+      assert-ended $unclear 0 {asked: true, code: no-change}
     }}
     {name: "ask: the comment holds what is known of the job, then the given text", run: {||
       let steps = $PASSED | str replace "role=implement path" "role=implement assumptions=2 path"
@@ -6676,7 +6694,7 @@ def closing-cases []: nothing -> list<any> {
         assert equal $run.changes []
       }
     }}
-    {name: "close --abandoned: the owner's words on the newest ask are its ground, until a worker is sent on", run: {||
+    {name: "close --abandoned: the owner's words on the newest ask are its ground, until they are taken as work", run: {||
       let words = asked blocked "That is all.\nYou can close it."
       let stopped = [...$BLOCKED_JOB ...$words]
       let run = run-close abandoned {steps: $stopped}
@@ -6688,10 +6706,11 @@ def closing-cases []: nothing -> list<any> {
       assert ($kept_pr in $kept.printed.notes)
       assert not ($kept.changes | any {|change| $change starts-with "gh " })
 
-      let issue = run-close abandoned {steps: [...$UNCHANGED_ISSUE ...(asked no-change "Close it")]}
-      assert-ended $issue 0 {closed: true}
-      assert equal ($issue.printed.notes | last) "The issue https://github.com/octo-dev/widgets/issues/5 was left as it is."
-      assert not ($issue.changes | any {|change| $change starts-with "gh " })
+      for word in [stop " Stop " "do not merge" cancel] {
+        let refusal = run-close abandoned {steps: [...$PASSED ...(asked block $word)]}
+        assert-ended $refusal 0 {closed: true}
+        assert equal (do $cancels $refusal) [$"orca bot item cancel 12 --reason My owner answered: ($word | str trim) --json"]
+      }
 
       let long = run-close abandoned {steps: [...$BLOCKED_JOB ...(asked blocked (1..60 | each { "stop" } | str join " "))]}
       assert ((do $cancels $long | first | str length) < 280)
@@ -6702,13 +6721,38 @@ def closing-cases []: nothing -> list<any> {
         [name options];
         ["a start since" {steps: [...$stopped "dispatch k=2 role=implement row=complex"]}]
         ["a follow-up since" {steps: [...$stopped "followup n=1 kind=owner to=implement k=1"]}]
+        ["a note since" {steps: [...$stopped $NOTE]}]
         ["a newer ask" {steps: [...$stopped {ask: with-you}]}]
         ["a button" {steps: [...$BLOCKED_JOB ...(asked blocked Yes)]}]
+        ["a button in small letters" {steps: [...$BLOCKED_JOB ...(asked blocked yes)]}]
+        ["a button with spaces around it" {steps: [...$BLOCKED_JOB ...(asked blocked " YES ")]}]
         ["buttons that are not known" {steps: $stopped, extra: ($unlisted | select events)}]
       ] {
         let refused = run-close abandoned $case.options
         assert equal $refused.printed {refused: "nothing says the job is abandoned"} $case.name
         assert equal $refused.changes [] $case.name
+      }
+    }}
+    {name: "close --abandoned: the owner is told that an issue they were asked to close is still open", run: {||
+      let left = "The issue https://github.com/octo-dev/widgets/issues/5 was left as it is."
+      let own_buttons = build-item [...$UNCHANGED_ISSUE ...(asked no-change Stop)]
+        | update events { update text { if $in != null { str replace "   - Yes (recommended)\n   - Stop" "   - Close the issue\n   - Keep it open" } } }
+      let looking = [...$UNCHANGED_ISSUE ...(asked no-change "I will try it") ...(asked with-you Stop)]
+      let closed_once = [...$UNCHANGED_ISSUE ...(asked no-change "Close the issue") "closed how=answered issue=closed"]
+      for case in [
+        [name options is_left];
+        ["words that stop the job" {steps: [...$UNCHANGED_ISSUE ...(asked no-change "Never mind")]} true]
+        ["Stop, which is no button there" {steps: $UNCHANGED_ISSUE, extra: ($own_buttons | select events)} true]
+        ["Stop on a later ask" {steps: $looking} true]
+        ["Stop once the issue was closed" {steps: [...$closed_once ...(asked with-you Stop)]} false]
+        ["Stop once GitHub refused to close it" {steps: [...($closed_once | drop 1) "closed how=answered issue=open" ...(asked with-you Stop)]} true]
+        ["Stop once it was asked about again" {steps: [...$closed_once ...(asked no-change Stop)]} true]
+        ["Stop on an issue never asked about" {steps: [$ISSUE_JOB ...($BLOCKED_JOB | skip 1) ...(asked blocked Stop)]} false]
+      ] {
+        let run = run-close abandoned $case.options
+        assert-ended $run 0 {closed: true}
+        assert equal ($left in $run.printed.notes) $case.is_left $case.name
+        assert not ($run.changes | any {|change| $change starts-with "gh " }) $case.name
       }
     }}
     {name: "close --abandoned: only an open pull request is cancelled over", run: {||
@@ -6766,7 +6810,7 @@ def answered-cases []: nothing -> list<any> {
         ["one that words came after" [...$PLANNING $UNCHANGED $NOTE] false]
         ["an issue that needs no change" $UNCHANGED_ISSUE false]
         ["one that its owner keeps open" [...$UNCHANGED_ISSUE ...(asked no-change "Keep it open")] true]
-        ["one that its owner wrote words on" [...$UNCHANGED_ISSUE ...(asked no-change "Close it, please")] false]
+        ["one that its owner wrote words on, without --issue" [...$UNCHANGED_ISSUE ...(asked no-change "Close it, please")] false]
         ["an investigation" $looked true]
         ["one that wants a fix" [...$INVESTIGATING ($NOT_FIXED | str replace "fix=no" "fix=yes")] false]
         ["one whose owner said Build it" [...$looked "kind kind=change"] false]
@@ -6851,6 +6895,7 @@ def answered-cases []: nothing -> list<any> {
       let files = {"report.md": (job-report plan {Recommend: none, Next: "The settings come back after a restart."})}
       let close_issue = "gh issue close 5 -R octo-dev/widgets --reason completed"
       let done = "orca bot item done 12 --note No change made: The settings come back after a restart. --json"
+      let recorded = {|run| facts-written $run | last }
       let end = {|steps, answer, status = "in-progress"|
         run-close answered {steps: [...$planned ...$steps], files: $files, answers: {"gh issue close": $answer}, extra: {status: $status}}
       }
@@ -6860,14 +6905,16 @@ def answered-cases []: nothing -> list<any> {
 
       let agreed = do $end (asked no-change "Close the issue") (reply "")
       assert-ended $agreed 0 {closed: true}
-      assert equal (do $issue_writes $agreed) [$close_issue]
-      assert ($done in $agreed.changes)
+      assert equal ($agreed.changes | last 3) [
+        $done $close_issue "orca bot item comment 12 --text FACTORY closed how=answered issue=closed --json"
+      ]
       assert equal (do $own_notes $agreed) []
 
       let kept = do $end (asked no-change "Keep it open") (reply "")
       assert-ended $kept 0 {closed: true}
       assert equal (do $issue_writes $kept) []
       assert ($done in $kept.changes)
+      assert equal (do $recorded $kept) "closed how=answered issue=kept"
 
       let refused = do $end (asked no-change "Close the issue") (reply "" 1 "no access")
       assert-ended $refused 0 {closed: true}
@@ -6875,13 +6922,83 @@ def answered-cases []: nothing -> list<any> {
       let told = do $own_notes $refused | first
       assert ($told starts-with "The issue https://github.com/octo-dev/widgets/issues/5 was not closed: ") $told
       assert ($told has "no access") $told
+      assert equal (do $recorded $refused) "closed how=answered issue=open"
+
+      let closed_before = do $end (asked no-change "Close the issue") (reply "" 0 "! Issue octo-dev/widgets#5 (The parser fails) is already closed")
+      assert-ended $closed_before 0 {closed: true}
+      assert equal (do $own_notes $closed_before) []
+      assert equal (do $recorded $closed_before) "closed how=answered issue=closed"
 
       for steps in [(asked null "I will do it") [...(asked no-change "Close the issue") ...(asked with-you "I will do it")]] {
         let run = do $end $steps (reply "")
         assert-ended $run 0 {closed: true}
         assert equal (do $issue_writes $run) []
+        assert equal (do $recorded $run) "closed how=answered"
       }
-      assert equal (do $issue_writes (do $end (asked no-change "Close the issue") (reply "") done)) []
+    }}
+    {name: "close --answered: the issue is closed after the item, also by a second run", run: {||
+      let agreed = [...$UNCHANGED_ISSUE ...(asked no-change "Close the issue")]
+      let issue_writes = {|run| $run.changes | where $it starts-with "gh " }
+      let refused = run-close answered {steps: $agreed, answers: {"orca bot item done": (declined item_has_open_work)}}
+      assert-ended $refused 6 {refused: item_has_open_work}
+      assert equal (do $issue_writes $refused) []
+      let again = run-close answered {steps: $agreed, extra: {status: done}}
+      assert-ended $again 0 {closed: true}
+      assert equal (do $issue_writes $again | length) 1
+      let recorded = run-close answered {steps: [...$agreed "closed how=answered issue=closed"], extra: {status: done}}
+      assert-ended $recorded 0 {closed: true}
+      assert equal (do $issue_writes $recorded) []
+    }}
+    {name: "close --answered --issue: the owner's own words close the issue or keep it", run: {||
+      let run_issue = {|choice, answer, options = {}|
+        let steps = [...$UNCHANGED_ISSUE {ask: no-change, question: $ISSUE_QUESTION} {answer: $answer}]
+        let given = {from_copy: true, steps: $steps, answers: {"gh issue close": (reply "")}}
+        run-factory [close "--item" "12" "--answered" "--issue" $choice] ($given | merge $options)
+      }
+      let issue_writes = {|run| $run.changes | where $it starts-with "gh " }
+      for words in ["Yes, close it." "close the issue"] {
+        let closed = do $run_issue close $words
+        assert-ended $closed 0 {closed: true}
+        assert equal (do $issue_writes $closed) ["gh issue close 5 -R octo-dev/widgets --reason completed"] $words
+        assert ($closed.changes | any { $in starts-with "orca bot item done 12 " })
+        assert equal (facts-written $closed) ["closed how=answered issue=closed"]
+      }
+      for words in ["No, leave it" "keep it open"] {
+        let kept = do $run_issue keep $words
+        assert-ended $kept 0 {closed: true}
+        assert equal (do $issue_writes $kept) [] $words
+        assert equal (facts-written $kept) ["closed how=answered issue=kept"]
+      }
+      let failed = do $run_issue close "Close it" {answers: {"gh issue close": (reply "" 1 "no access")}}
+      assert-ended $failed 0 {closed: true}
+      assert ($failed.printed.notes.0 starts-with "The issue https://github.com/octo-dev/widgets/issues/5 was not closed: ")
+      assert equal (facts-written $failed) ["closed how=answered issue=open"]
+    }}
+    {name: "close --answered --issue: refused unless words on the newest ask chose, and nothing came after them", run: {||
+      let yes = [...$UNCHANGED_ISSUE ...(asked no-change "Close it")]
+      let run_issue = {|arguments, steps| run-factory [close "--item" "12" ...$arguments] {from_copy: true, steps: $steps} }
+      for case in [
+        [name steps];
+        ["another ask" [...$UNCHANGED_ISSUE ...(asked with-you "Close it")]]
+        ["an ask of the lead's own" [...$UNCHANGED_ISSUE ...(asked null "Close it")]]
+        ["a button" [...$UNCHANGED_ISSUE {ask: no-change, question: $ISSUE_QUESTION} {answer: "Keep it open"}]]
+        ["no answer" [...$UNCHANGED_ISSUE {ask: no-change}]]
+        ["no ask" $UNCHANGED_ISSUE]
+        ["a newer ask" [...$yes {ask: no-change}]]
+        ["a start since" [...$yes "dispatch k=2 role=plan row=job"]]
+        ["a follow-up since" [...$yes "followup n=1 kind=owner to=plan k=1"]]
+        ["a note since" [...$yes $NOTE]]
+      ] {
+        for choice in [close keep] {
+          let run = do $run_issue ["--answered" "--issue" $choice] $case.steps
+          assert-ended $run 6 {refused: "nothing says the job is answered"}
+          assert equal $run.changes [] $case.name
+        }
+      }
+      for arguments in [["--answered" "--issue" yes] ["--abandoned" "--issue" close] ["--merged" "--issue" keep]] {
+        let run = do $run_issue $arguments $yes
+        assert equal [$run.exit_code $run.changes] [2 []] ($arguments | str join " ")
+      }
     }}
     {name: "close --answered: an investigator's report is on the item already", run: {||
       let steps = [
@@ -7322,7 +7439,7 @@ def dry-run-cases []: nothing -> list<any> {
     ["job, sent again" [job "--resend" "<dir>/state/handoffs/20260105-090000-abcd.md"] {files: $SAVED_JOB} ["orchestration send"]]
     ["note" $NOTE_WORDS {files: $ADDED} ["bot item comment"]]
     ["close, answered" [close "--item" "12" "--answered"] {steps: [...$BLOCKED_JOB ...(asked null "I will do it")], from_copy: true} ["orchestration worker-release" "worktree rm" "bot item done" "bot item comment"]]
-    ["close, with the issue" [close "--item" "12" "--answered"] {steps: [...$UNCHANGED_ISSUE ...(asked no-change "Close the issue")], from_copy: true} ["orchestration worker-release" "issue close 5" "worktree rm" "bot item done" "bot item comment"]]
+    ["close, with the issue" [close "--item" "12" "--answered"] {steps: [...$UNCHANGED_ISSUE ...(asked no-change "Close the issue")], from_copy: true} ["orchestration worker-release" "worktree rm" "bot item done" "issue close 5" "bot item comment"]]
     ["wait" $WAIT ($PENDING | insert answers {"orca automations list": (mixed-automations)}) ["bot item set" "automations remove" "automations remove" "automations create" "bot item comment"]]
     ["wait, after no runner took the checks" $WAIT $UNSTARTED ["run rerun 501 --failed" "bot item set" "automations create" "bot item comment"]]
     ["ask" [ask "--item" "12" "--code" block] {steps: $PASSED} ["bot item set" "bot item comment"]]
@@ -10030,6 +10147,17 @@ def app-cases []: nothing -> list<any> {
       let merge = run-land [$app_job ...($AGREED | skip 1)] {pr: $by_app, files: $app_file}
       assert ($merge.changes | any { $in starts-with "gh pr merge 7 " }) $merge.stdout
       assert equal (calls-as-app $merge.folder) []
+    }}
+    {name: "app: the issue is closed as the app, and stays open when the app gives no token", run: {||
+      let agreed = [$"($ISSUE_JOB) author=app/octo-bot" ...($UNCHANGED_ISSUE | skip 1) ...(asked no-change "Close the issue")]
+      let run = run-close answered {steps: $agreed, files: $app_file, answers: {"gh issue close": (reply "")}}
+      assert-ended $run 0 {closed: true}
+      assert equal (facts-written $run | last) "closed how=answered issue=closed"
+      assert equal (calls-as-app $run.folder) ["token-for-octo-dev/widgets: gh issue close 5 -R octo-dev/widgets --reason completed"]
+      let refused = run-close answered {steps: $agreed, files: $app_file, app_refusal: "GitHub gave no token"}
+      assert-ended $refused 0 {closed: true}
+      assert ($refused.printed.notes.0 has "GitHub gave no token")
+      assert not ($refused.changes | any { $in starts-with "gh " })
     }}
     {name: "app: nothing is written as the owner when the app gives no token", run: {||
       let options = {steps: $passed, pr: ($by_app | insert draft true), files: $app_file, app_refusal: "GitHub gave no token"}

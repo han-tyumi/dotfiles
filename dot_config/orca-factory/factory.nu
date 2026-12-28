@@ -1932,13 +1932,22 @@ def read-worktrees [state: record]: nothing -> record {
   {kept: ($worktrees.kept? | compact), uncommitted: ($worktrees.uncommitted? | compact)}
 }
 
-# The owner's own words on the newest ask, or null once a worker was started or sent anything
-# since. An ask whose buttons are not known gives none, since its answer may be a button.
+# The words that the owner typed on the newest ask, or null once a worker was started or sent
+# anything since, or words were saved for one. An ask whose buttons are not known gives none,
+# since its answer may be a button.
 def last-words [state: record]: nothing -> any {
   let ask = $state.asks | last
-  if $ask.answer? == null or (buttons-of $ask | is-empty) or not (is-own-words $ask) { return null }
-  let is_acted_on = $state.dispatches ++ $state.followups | any {|brief| $brief.order > $ask.answer.order }
+  let buttons = if $ask.answer? == null { [] } else { buttons-of $ask }
+  if ($buttons | is-empty) or $ask.answer.text in $buttons { return null }
+  let is_acted_on = $state.dispatches ++ $state.followups ++ $state.notes | any {|entry| $entry.order > $ask.answer.order }
   if not $is_acted_on { $ask.answer.text }
+}
+
+# Whether typed words are a button of their ask that does not refuse, apart from their case and
+# the spaces around them.
+def is-typed-option [ask: record, words: string]: nothing -> bool {
+  let options = buttons-of $ask | where $it not-in $REFUSALS | each { lowercase }
+  ($words | str trim | lowercase) in $options
 }
 
 # Why a job may be closed as abandoned, or null. Whether the owner's own words ask for the end
@@ -1947,7 +1956,7 @@ def abandon-ground [context: record, state: record]: nothing -> any {
   let refusal = $state.refusals | last
   if $refusal != null { return $"My owner answered: ($refusal.text)" }
   let words = last-words $state
-  if $words != null { return $"My owner answered: ($words | one-line | shortened 200)" }
+  if $words != null and not (is-typed-option ($state.asks | last) $words) { return $"My owner answered: ($words | one-line | shortened 200)" }
   if $state.pr != null and (read-pr-state $context $state.pr.url) == "CLOSED" { return "The pull request was closed." }
   let rows = (read-repo $context $state.repo $state.login).policy
   if $rows.excluded { return $"The policy excludes the repo: ($rows.reason)" }
@@ -1995,15 +2004,21 @@ def cancel-item [context: record, item: int, reason: string] {
   if not $forced.ok { stop 6 {refused: $forced.error.code} (orca-words $forced) }
 }
 
-# Closes a job's issue as completed when its owner chose that, and returns what went wrong, or null.
-def close-issue [context: record, state: record]: nothing -> any {
+# Closes a job's issue as completed, or leaves it, as its owner answered the ask about it.
+# `typed` is the choice, `close` or `keep`, that the owner's own words made. Returns {issue,
+# note}: what became of the issue, as `issue_end` has it, or null when the newest ask was
+# another, and what went wrong, or null.
+def settle-issue [context: record, state: record, --typed: any]: nothing -> record {
   let ask = $state.asks | last
   let place = issue-place $state.source
-  if $ask.code? != "no-change" or $ask.answer?.text? != "Close the issue" or $place == null { return null }
+  if $ask.code? != "no-change" or $place == null { return {issue: null, note: null} }
+  let choice = $typed | default (match $ask.answer?.text? { "Close the issue" => "close", "Keep it open" => "keep", _ => null })
+  if $choice != "close" { return {issue: (if $choice == "keep" { "kept" }), note: null} }
   let problem = write-as-factory $context $state [
     issue close $"($place.number)" "-R" $place.repo "--reason" completed
   ]
-  if $problem != null { $"The issue ($place.url) was not closed: ($problem)" }
+  if $problem == null { return {issue: closed, note: null} }
+  {issue: open, note: $"The issue ($place.url) was not closed: ($problem)"}
 }
 
 # What to tell the owner of words that no worker was sent before the job ended.
@@ -2036,26 +2051,33 @@ def abandon-job [context: record, job: record, ground: string]: nothing -> list<
   let kept_pr = if $job.pr != null {
     $"The pull request ($job.pr.url) and its branch ($job.pr.branch) were left as they are."
   }
-  let kept_issue = if ($job.asks | last).code? == "no-change" { $"The issue ($job.source) was left as it is." }
+  let asked_to_close = $job.asks | where code == "no-change" | last
+  let is_issue_closed = $job.issue_end.issue? == "closed" and $job.issue_end.order > $asked_to_close.order?
+  let kept_issue = if $asked_to_close != null and not $is_issue_closed { $"The issue ($job.source) was left as it is." }
   $unended ++ $uncommitted ++ $worktrees.kept ++ ([$kept_branch $kept_pr $kept_issue] | compact)
 }
 
 # Ends a job: its workers, its reminders, its reviewer's branch, its worktrees unless it was
-# abandoned, and its item, unless an earlier run closed that already.
+# abandoned, and its item, unless an earlier run closed that already. `--issue` is for the ask
+# `no-change` alone, whose options neither approve nor merge anything: there the owner's own words
+# may choose one.
 def "main close" [
   --item: int
   --merged
   --abandoned
   --answered
+  --issue: string  # What the owner's own words say to do with the issue: close or keep. With --answered.
   --identity: path = "~/.local/bin/agent-identity"  # The script that prints the agent's identity.
   --orca: path = "orca", --gh: path = "gh", --state: path, --dry-run
 ] {
   require-flags {item: $item}
   let ways = {merged: $merged, abandoned: $abandoned, answered: $answered} | items {|way, is_asked| if $is_asked { $way } } | compact
   if ($ways | length) != 1 { misuse "close takes one of --merged, --abandoned and --answered." }
+  if $issue != null and (not $answered or $issue not-in [close keep]) { misuse "--issue takes close or keep, beside --answered." }
   run-command {||
     let context = open-context {orca: $orca, gh: $gh, state: $state, dry_run: $dry_run}
     let job = read-own-job $context $item
+    mut issue_end = null
     let notes = if $merged {
       if $job.pr == null or (read-pr-state $context $job.pr.url) != "MERGED" {
         stop 6 {refused: "the pull request is not merged"} "The pull request is not merged."
@@ -2067,7 +2089,10 @@ def "main close" [
       if $job.pr != null {
         stop 6 {refused: "a pull request is recorded"} $"The pull request ($job.pr.url) is recorded, so the job is not over."
       }
-      if not (is-answered-job $job) {
+      let is_answered = if $issue == null { is-answered-job $job } else {
+        ($job.asks | last).code? == "no-change" and (last-words $job) != null
+      }
+      if not $is_answered {
         stop 6 {refused: "nothing says the job is answered"} "Nothing says the job is answered."
       }
       let ended = (end-workers $context $job) ++ (clear-reminders $context $job)
@@ -2083,9 +2108,14 @@ def "main close" [
       if not $job.closed and $report_file != null and $report.role == "implement" {
         change-item $context [comment $"($item)" "--text" "Implement report" "--file" $report_file] | ignore
       }
-      let unclosed = if not $job.closed { close-issue $context $job }
-      let notes = [$unclosed ...$ended ...(remove-worktrees $context $job)] | compact
+      let unfinished = $ended ++ (remove-worktrees $context $job)
       if not $job.closed { finish-item $context $item ($no_change | default $next | default "Left to my owner") }
+
+      # A run that stopped after the item was done, and before that was recorded, may have left
+      # the issue open.
+      let settled = if not $job.closed or $job.closed_how == null { settle-issue $context $job --typed $issue }
+      $issue_end = $settled.issue?
+      let notes = [$settled.note? ...$unfinished] | compact
 
       # The ask has shown the owner what the planner found.
       if ($job.asks | last).code? == "no-change" { $notes } else { [$no_change ...$notes] | compact }
@@ -2096,7 +2126,7 @@ def "main close" [
       }
       abandon-job $context $job $ground
     }
-    record-fact $context $item closed {how: $ways.0}
+    record-fact $context $item closed ({how: $ways.0} | merge (if $issue_end != null { {issue: $issue_end} } else { {} }))
     if $job.pr != null { refresh-history $context $item null $identity }
     show $context {closed: true, notes: ($notes ++ (undelivered-words $job))}
   }
