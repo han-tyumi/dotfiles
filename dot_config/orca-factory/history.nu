@@ -29,12 +29,13 @@ const PUBLIC_ASKS = {
   checks: "Asked the owner what to do: the checks still failed"
   conflict: "Asked the owner what to do: the branch kept conflicting"
   dod: "Asked the owner what to do: the definition of done was not met"
+  no-change: "Asked the owner whether to close the issue: nothing needs changing"
 }
 
 # The answers that anyone may read: the buttons of the factory's own asks. Every other answer is
 # told as an answer only.
 const PUBLIC_ANSWERS = [
-  "Allow one more round" Approve Cancel "Do not merge" "I will look" "I will merge it" "Land anyway" Resume Retry Stop "Try again"
+  "Allow one more round" Approve Cancel "Close the issue" "Do not merge" "I will look" "I will merge it" "Keep it open" "Land anyway" Resume Retry Stop "Try again"
 ]
 
 # A brief's title once it is done, while it is under way and, where the first would claim too
@@ -128,7 +129,9 @@ def outcome-words [report: record]: nothing -> any {
     }
     "plan" => (if ($report.slices? | default 1) > 1 {
       $"needs ($report.slices) pull requests"
-    } else if $report.recommend? not-in [null none] { $"go ahead, as a ($report.recommend) job" })
+    } else if $report.recommend? not-in [null none] {
+      $"go ahead, as a ($report.recommend) job"
+    } else if $report.recommend? == "none" and $report.slices? == 0 { "nothing to change" })
     "investigate" => (if $report.fix? == "yes" { "found something to fix" } else if $report.fix? == "no" { "nothing to fix" })
   }
 }

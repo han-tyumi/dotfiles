@@ -697,6 +697,7 @@ def report-cases []: nothing -> list<any> {
     }]
     ["a review report" review {} [] {verdict: pass, sha: $SHA, must: 0, should: 1, nit: 2, ran: pass}]
     ["a plan report" plan {} [] {recommend: standard, slices: "0"}]
+    ["a plan report with nothing to change" plan {Recommend: none} [] {recommend: none, slices: "0"}]
     ["an investigate report" investigate {} [] {fix: yes, recommend: routine}]
     ["a blocked implement report" implement ($unbuilt | insert Outcome blocked) [] {outcome: blocked, pr: none}]
     ["a RECLASSIFY report" implement ($unbuilt | insert Class "RECLASSIFY complex") [] {class: "RECLASSIFY complex"}]
@@ -733,6 +734,9 @@ def report-cases []: nothing -> list<any> {
     ["a short Head" implement {Head: "1111111"} [] sha]
     ["a short Reviewed-sha" review {Reviewed-sha: "1111111"} [] sha]
     ["Recommend epic" plan {Recommend: epic} [] row]
+    ["a done plan of pull requests without a row" plan {Recommend: none, Slices: "2"} [] role-line]
+    ["a done plan without Slices" plan {Recommend: none, Slices: none} [] role-line]
+    ["a done investigate report without a row" investigate {Recommend: none} [] role-line]
     ["a plan report that reclassifies" plan {Class: "RECLASSIFY complex"} [] header-line]
     ["an investigate report that reclassifies" investigate {Class: "RECLASSIFY complex"} [] header-line]
     ["a review report that reclassifies" review {Class: "RECLASSIFY complex"} [] header-line]
@@ -1233,6 +1237,9 @@ const PLANNING = [$JOB "dispatch k=1 role=plan row=job"]
 const PLAN = "report k=1 role=plan path=C:/work/1-plan.md recommend=standard slices=0"
 const PLANNED = [...$PLANNING $PLAN]
 const EPIC = [$JOB "dispatch k=1 role=plan row=epic"]
+const ISSUE_JOB = "job repo=octo-dev/widgets issue=https://github.com/octo-dev/widgets/issues/5 login=octo-dev previous=none kind=change"
+const UNCHANGED = "report k=1 role=plan path=C:/work/1-plan.md recommend=none slices=0"
+const UNCHANGED_ISSUE = [$ISSUE_JOB "dispatch k=1 role=plan row=job" $UNCHANGED]
 const INVESTIGATING = [$JOB "dispatch k=1 role=investigate row=any"]
 const NOT_FIXED = "report k=1 role=investigate path=C:/work/1-investigate.md recommend=routine fix=no"
 const CONSULTED = [$CONSULT "dispatch k=1 role=plan row=job" $PLAN]
@@ -1401,6 +1408,13 @@ def transition-cases []: nothing -> list<any> {
     ["the same, resumed" [...$oversized ...(asked with-you Resume)] {} {action: start, role: plan, row: job, hint: "blocked C:/work/1-plan.md"}]
     ["the same for a consult" [...($CONSULTED | drop 1) ($PLAN | str replace slices=0 slices=2)] {} {action: ask, code: consult}]
     ["a consult's plan" $CONSULTED {} {action: ask, code: consult}]
+    ["a typed request that needs no change" [...$PLANNING $UNCHANGED] {} {action: close, how: answered}]
+    ["the same, with an older note" [...$PLANNING $NOTE $UNCHANGED] {} {action: start, role: plan, row: job}]
+    ["the same, with a newer note" [...$PLANNING $UNCHANGED $NOTE] {} {action: start, role: plan, row: job}]
+    ["an issue that needs no change" $UNCHANGED_ISSUE {} {action: ask, code: no-change}]
+    ["the same, with a note" [...$UNCHANGED_ISSUE $NOTE] {} {action: start, role: plan, row: job}]
+    ["the same, once its owner is asked" [...$UNCHANGED_ISSUE {ask: no-change}] {} {action: wait-owner}]
+    ["a consult that needs no change" [...($CONSULTED | drop 1) $UNCHANGED] {} {action: ask, code: consult}]
     ["an epic plan" [...$EPIC "report k=1 role=plan recommend=standard slices=3"] {} {action: epic}]
     ["an epic plan without slices" [...$EPIC "report k=1 role=plan recommend=standard slices=0"] {} {action: ask, code: blocked}]
     ["an epic plan with a note" [...$EPIC $NOTE "report k=1 role=plan recommend=standard slices=3"] {} {action: start, role: plan, row: epic}]
@@ -1568,6 +1582,11 @@ def answer-cases []: nothing -> list<any> {
     ["Cancel" [...$PASSED ...(asked stalled Cancel)] $answered $abandoned]
     ["I will do it" [...$PASSED ...(asked null "I will do it")] $answered {action: close, how: answered}]
     ["Done on a consult" [...$CONSULTED ...(asked consult Done)] $answered {action: close, how: answered}]
+    ["Close the issue" [...$UNCHANGED_ISSUE ...(asked no-change "Close the issue")] $answered {action: close, how: answered}]
+    ["Keep it open" [...$UNCHANGED_ISSUE ...(asked no-change "Keep it open")] $answered {action: close, how: answered}]
+    ["words on no-change" [...$UNCHANGED_ISSUE ...(asked no-change "Try it with a long list")] $answered {action: owner-answered, answer: "Try it with a long list", code: no-change}]
+    ["those words, saved as a note for a new planner" [...$UNCHANGED_ISSUE ...(asked no-change "Try it with a long list") $NOTE] {} {action: start, role: plan, row: job}]
+    ["Close the issue on another ask is words" [...$UNCHANGED_ISSUE ...(asked with-you "Close the issue")] $answered {action: owner-answered, answer: "Close the issue", code: with-you}]
     ["Create the issues on another ask is words" [...$PASSED ...(asked with-you "Create the issues")] $answered {action: owner-answered, answer: "Create the issues", code: with-you}]
     ["Retry on another ask is words" [...$IMPLEMENTING $BLOCKED ...(asked blocked Retry)] $answered {action: owner-answered, answer: Retry, code: blocked}]
     ["Retry on the lead's own ask" [...$PASSED ...(asked null Retry)] $answered {action: owner-answered, question: $LEAD_QUESTION, answer: Retry}]
@@ -3618,10 +3637,13 @@ def record-cases []: nothing -> list<any> {
     ["a pull request of another repo" $IMPLEMENTING (job-report implement {PR: "https://github.com/acme/tools/pull/7"}) pr]
     ["a pull request that is no URL" $IMPLEMENTING (job-report implement {PR: "--web"}) pr]
     ["another pull request than the recorded one" $IMPLEMENTED (job-report implement {PR: "https://github.com/octo-dev/widgets/pull/8"}) pr]
+    ["a consult's plan without a row" ($CONSULTED | drop 1) (job-report plan {Recommend: none}) role-line]
+    ["an epic plan without a row" $EPIC (job-report plan {Recommend: none}) role-line]
+    ["a rethink without a row" $RETHINKING (job-report plan {Recommend: none} "Item: 12  Start: 3") role-line]
   ] | each-case "record rejects" {|case|
     let run = run-factory $RECORD {steps: $case.steps, files: {"report.md": $case.text}}
     assert-ended $run 0 {recorded: false}
-    let k = if $case.steps == $REVIEWED { 2 } else { 1 }
+    let k = $case.steps | where {|step| ($step | describe) == "string" and $step starts-with "dispatch " } | length
     assert equal $run.changes [$"orca bot item comment 12 --text FACTORY malformed k=($k) reason=($case.reason) --json"]
   }
   let foreign = [
@@ -4590,6 +4612,16 @@ def look-first-cases []: nothing -> list<any> {
       assert ($"orca worktree rm --worktree ($JOB_TREE) --delete-branch --json" in $run.changes)
       assert (facts-written $run | any {|fact| $fact starts-with "closed how=answered" })
       assert not ($run.calls | any {|call| $call has "worker-start" })
+    }}
+    {name: "next: a plan with nothing to change ends a typed request, and asks about an issue", run: {||
+      for case in [
+        [job action];
+        [$JOB {action: close, how: answered}] [$ISSUE_JOB {action: ask, code: no-change}]
+      ] {
+        let planning = started [$case.job] plan job
+        let planned = record-of $planning.steps plan {Recommend: none, Next: "It works."} {} "Item: 12  Start: 1"
+        do $next $planned $case.action
+      }
     }}
     {name: "ask: a plan of several pull requests says so to its owner", run: {||
       let planning = started [$JOB] plan job
@@ -5795,6 +5827,22 @@ def ask-cases []: nothing -> list<any> {
       assert-ended $run 0 {asked: true}
       assert ($run.changes.0 has "--ask Item 12 is with you. Tell Pallas what to do next. Resume when ready? ") $run.changes.0
     }}
+    {name: "ask: an issue that needs no change is shown with the planner's whole finding", run: {||
+      let finding = $"The settings are saved and come back after a restart, so your issue is done. ($next_line)"
+      let steps = [$ISSUE_JOB $"dispatch k=1 role=plan row=job ($IN_FOLDER)" ($UNCHANGED | str replace "C:/work/1-plan.md" "<dir>/report.md")]
+      let run = run-factory [ask "--item" "12" "--code" no-change] {
+        steps: $steps, files: {"report.md": (job-report plan {Recommend: none, Next: $finding})}
+      }
+      assert-ended $run 0 {asked: true, code: no-change}
+      assert equal $run.changes [
+        ([
+          $"orca bot item set 12 --status needs-you --comment-file ($run.folder)/state/bodies/12-ask.md --file ($run.folder)/report.md"
+          "--ask Nothing needs changing for issue #5. Close it? --option Close the issue --option Keep it open --recommended 1 --json"
+        ] | str join " ")
+        "orca bot item comment 12 --text FACTORY ask code=no-change --json"
+      ]
+      assert equal (open --raw $"($run.folder)/state/bodies/12-ask.md" | split row "\n\n" | first) $finding
+    }}
     {name: "ask: the comment holds what is known of the job, then the given text", run: {||
       let steps = $PASSED | str replace "role=implement path" "role=implement assumptions=2 path"
       let run = run-factory [ask "--item" "12" "--code" block "--comment-file" "<dir>/words.md"] {
@@ -5840,6 +5888,8 @@ def ask-cases []: nothing -> list<any> {
         [flags steps];
         [["--code" merge] $PASSED] [["--code" budget] $PASSED] [["--code" budget "--cap" escalation] $PASSED]
         [["--code" checks] [$JOB]] [["--code" blocked] [$JOB]] [["--code" hello] $PASSED]
+        [["--code" no-change] $PASSED] [["--code" no-change] [...$PLANNING $UNCHANGED]]
+        [["--code" no-change] [$ISSUE_JOB ...($PLANNED | skip 1)]]
       ] {
         let run = run-factory [ask "--item" "12" ...$case.flags] {steps: $case.steps}
         assert equal $run.exit_code 2
@@ -6674,6 +6724,11 @@ def answered-cases []: nothing -> list<any> {
         ["Done on a consult" [...$CONSULTED ...(asked consult Done)] true]
         ["a consult without its answer" $INVESTIGATED_CONSULT false]
         ["a plan" $PLANNED false]
+        ["a typed request that needs no change" [...$PLANNING $UNCHANGED] true]
+        ["one that words came after" [...$PLANNING $UNCHANGED $NOTE] false]
+        ["an issue that needs no change" $UNCHANGED_ISSUE false]
+        ["one that its owner keeps open" [...$UNCHANGED_ISSUE ...(asked no-change "Keep it open")] true]
+        ["one that its owner wrote words on" [...$UNCHANGED_ISSUE ...(asked no-change "Close it, please")] false]
         ["an investigation" $looked true]
         ["one that wants a fix" [...$INVESTIGATING ($NOT_FIXED | str replace "fix=no" "fix=yes")] false]
         ["one whose owner said Build it" [...$looked "kind kind=change"] false]
@@ -6743,6 +6798,53 @@ def answered-cases []: nothing -> list<any> {
       assert-ended $refused 6 {refused: item_has_open_work}
       assert equal $refused.changes [$left]
     }}
+    {name: "close --answered: a typed request that needs no change ends with the planner's finding", run: {||
+      let planned = [$JOB $"dispatch k=1 role=plan row=job ($IN_FOLDER)" ($UNCHANGED | str replace "C:/work/1-plan.md" "<dir>/report.md")]
+      let report = job-report plan {Recommend: none, Next: "The settings come back after a restart."}
+      let run = run-close answered {steps: $planned, files: {"report.md": $report}}
+      let finding = "No change made: The settings come back after a restart."
+      assert-ended $run 0 {closed: true}
+      assert equal ($run.printed.notes | first) $finding
+      assert ($"orca bot item done 12 --note ($finding) --json" in $run.changes)
+      assert not ($run.changes | any {|change| $change has "gh issue" })
+    }}
+    {name: "close --answered: an issue is closed only when its owner chose that", run: {||
+      let planned = [$ISSUE_JOB $"dispatch k=1 role=plan row=job ($IN_FOLDER)" ($UNCHANGED | str replace "C:/work/1-plan.md" "<dir>/report.md")]
+      let files = {"report.md": (job-report plan {Recommend: none, Next: "The settings come back after a restart."})}
+      let close_issue = "gh issue close 5 -R octo-dev/widgets --reason completed"
+      let done = "orca bot item done 12 --note No change made: The settings come back after a restart. --json"
+      let end = {|steps, answer, status = "in-progress"|
+        run-close answered {steps: [...$planned ...$steps], files: $files, answers: {"gh issue close": $answer}, extra: {status: $status}}
+      }
+      let issue_writes = {|run| $run.changes | where $it starts-with "gh " }
+      let gone = "^The worktree "
+      let own_notes = {|run| $run.printed.notes | where $it !~ $gone }
+
+      let agreed = do $end (asked no-change "Close the issue") (reply "")
+      assert-ended $agreed 0 {closed: true}
+      assert equal (do $issue_writes $agreed) [$close_issue]
+      assert ($done in $agreed.changes)
+      assert equal (do $own_notes $agreed) []
+
+      let kept = do $end (asked no-change "Keep it open") (reply "")
+      assert-ended $kept 0 {closed: true}
+      assert equal (do $issue_writes $kept) []
+      assert ($done in $kept.changes)
+
+      let refused = do $end (asked no-change "Close the issue") (reply "" 1 "no access")
+      assert-ended $refused 0 {closed: true}
+      assert ($done in $refused.changes)
+      let told = do $own_notes $refused | first
+      assert ($told starts-with "The issue https://github.com/octo-dev/widgets/issues/5 was not closed: ") $told
+      assert ($told has "no access") $told
+
+      for steps in [(asked null "I will do it") [...(asked no-change "Close the issue") ...(asked with-you "I will do it")]] {
+        let run = do $end $steps (reply "")
+        assert-ended $run 0 {closed: true}
+        assert equal (do $issue_writes $run) []
+      }
+      assert equal (do $issue_writes (do $end (asked no-change "Close the issue") (reply "") done)) []
+    }}
     {name: "close --answered: an investigator's report is on the item already", run: {||
       let steps = [
         $JOB "dispatch k=1 role=investigate row=any worktree=id:repo-1::<dir>/tree"
@@ -6799,7 +6901,6 @@ def changed-output-cases []: nothing -> list<any> {
   }
 }
 
-const ISSUE_JOB = "job repo=octo-dev/widgets issue=https://github.com/octo-dev/widgets/issues/5 login=octo-dev previous=none kind=change"
 const ISSUE_MAIL = {"handoff.md": $ISSUE_BODY, "done.md": "It reads an empty list.\n"}
 const VIEW_ISSUE = "gh issue view 5 -R octo-dev/widgets --json"
 const LIST_LINKING = "orca bot item list --bot Pallas --link https://github.com/octo-dev/widgets/issues/5 --json"
@@ -7183,6 +7284,7 @@ def dry-run-cases []: nothing -> list<any> {
     ["job, sent again" [job "--resend" "<dir>/state/handoffs/20260105-090000-abcd.md"] {files: $SAVED_JOB} ["orchestration send"]]
     ["note" $NOTE_WORDS {files: $ADDED} ["bot item comment"]]
     ["close, answered" [close "--item" "12" "--answered"] {steps: [...$BLOCKED_JOB ...(asked null "I will do it")], from_copy: true} ["orchestration worker-release" "worktree rm" "bot item done" "bot item comment"]]
+    ["close, with the issue" [close "--item" "12" "--answered"] {steps: [...$UNCHANGED_ISSUE ...(asked no-change "Close the issue")], from_copy: true} ["orchestration worker-release" "issue close 5" "worktree rm" "bot item done" "bot item comment"]]
     ["wait" $WAIT ($PENDING | insert answers {"orca automations list": (mixed-automations)}) ["bot item set" "automations remove" "automations remove" "automations create" "bot item comment"]]
     ["wait, after no runner took the checks" $WAIT $UNSTARTED ["run rerun 501 --failed" "bot item set" "automations create" "bot item comment"]]
     ["ask" [ask "--item" "12" "--code" block] {steps: $PASSED} ["bot item set" "bot item comment"]]

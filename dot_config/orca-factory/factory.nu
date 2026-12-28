@@ -926,6 +926,11 @@ def "main record" [
       }
     }
 
+    # Only the check of a request can end with nothing to change.
+    if $given.role == "plan" and $given.outcome == "done" and $given.recommend == "none" and not (needs-no-change $job $given) {
+      return (do $reject role-line)
+    }
+
     let follow_up = $job.followups | where to == $given.role | last | get -o n | default 0
     let commit = $given.sha? | default $given.head?
     let is_recorded = $job.reports | any {|entry|
@@ -1432,6 +1437,10 @@ def ask-form [state: record, code: string, details: record]: nothing -> record {
       })
       options: ["I will look" Stop]
     }
+    "no-change" => {
+      question: $"Nothing needs changing for issue #((issue-place $state.source).number). Close it?"
+      options: ["Close the issue" "Keep it open"]
+    }
     "malformed" => {question: $"A worker's report on item ($item) cannot be read.", options: ["I will look" Stop]}
     "start-failed" => {question: $"A worker did not start on item ($item). Retry?", options: [Retry Stop]}
     "lost-contact" => {question: $"A worker on item ($item) lost contact. Retry?", options: [Retry "I will look" Stop]}
@@ -1657,6 +1666,9 @@ def "main ask" [
     }
     let report = $job.reports | last
     if $report == null and $code == "blocked" { misuse "The ask blocked needs a report." }
+    if $code == "no-change" and (not (needs-no-change $job $report) or (issue-place $job.source) == null) {
+      misuse "The ask no-change needs an issue that its planner found nothing to change for."
+    }
 
     # Only one question needs the live pull request. Every other ask goes out without it when
     # GitHub cannot be read.
@@ -1674,7 +1686,7 @@ def "main ask" [
       let words = $"No missed line is left to ask about: ($job.pr.url) is closed, moved after its review or meets its definition of done."
       stop 6 {refused: $words} $words
     }
-    let finding = if $code == "blocked" { next-line (report-file $job $report) }
+    let finding = if $code in [blocked no-change] { next-line (report-file $job $report) }
     let next = $finding | default "see its report." | shortened 80
     let fields = match $code {
       "budget" => {cap: $cap}
@@ -1971,6 +1983,17 @@ def cancel-item [context: record, item: int, reason: string] {
   if not $forced.ok { stop 6 {refused: $forced.error.code} (orca-words $forced) }
 }
 
+# Closes a job's issue as completed when its owner chose that, and returns what went wrong, or null.
+def close-issue [context: record, state: record]: nothing -> any {
+  let ask = $state.asks | last
+  let place = issue-place $state.source
+  if $ask.code? != "no-change" or $ask.answer?.text? != "Close the issue" or $place == null { return null }
+  let problem = write-as-factory $context $state [
+    issue close $"($place.number)" "-R" $place.repo "--reason" completed
+  ]
+  if $problem != null { $"The issue ($place.url) was not closed: ($problem)" }
+}
+
 # What to tell the owner of words that no worker was sent before the job ended.
 def undelivered-words [state: record]: nothing -> list<string> {
   $state.undelivered_notes | each {|note| $"No worker was sent your words in ($note.path)." }
@@ -2040,15 +2063,19 @@ def "main close" [
       let report = $job.reports | last
       let report_file = report-file $job $report
       let next = next-line $report_file
-      let no_change = if $report.role? == "investigate" and $report.fix == "no" {
+      let is_unchanged = ($report.role? == "investigate" and $report.fix == "no") or (needs-no-change $job $report)
+      let no_change = if $is_unchanged {
         $"No change made: ($next | default 'see the report on the item.')"
       }
       if not $job.closed and $report_file != null and $report.role == "implement" {
         change-item $context [comment $"($item)" "--text" "Implement report" "--file" $report_file] | ignore
       }
-      let notes = $ended ++ (remove-worktrees $context $job)
+      let unclosed = if not $job.closed { close-issue $context $job }
+      let notes = [$unclosed ...$ended ...(remove-worktrees $context $job)] | compact
       if not $job.closed { finish-item $context $item ($no_change | default $next | default "Left to my owner") }
-      [$no_change] | compact | append $notes
+
+      # The ask has shown the owner what the planner found.
+      if ($job.asks | last).code? == "no-change" { $notes } else { [$no_change ...$notes] | compact }
     } else {
       let ground = abandon-ground $context $job
       if $ground == null {

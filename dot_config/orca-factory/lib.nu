@@ -663,11 +663,15 @@ export def parse-report [text: string, expected: list<string>]: nothing -> recor
   let role_values = $role_keys | reduce --fold {} {|key, values|
     $values | insert $key (header-value $header $key)
   }
+
+  # A planner that finds nothing to change recommends no row, since no pull request follows.
+  let needs_nothing = $start.role == "plan" and $role_values.Slices == "0"
   for key in $role_keys {
     let value = $role_values | get $key
     let is_allowed = match $key {
       _ if ($value | default "") == "" => false
       _ if $key in [Findings Ran] => true
+      "Recommend" if $value == "none" and $needs_nothing => true
       _ if $value == "none" => $may_be_none
       "Slices" => ($value =~ '^\d+$')
       "Fix" => ($value in [yes no])
@@ -785,6 +789,13 @@ export def is-oversized-plan [state: record, report: any]: nothing -> bool {
   if $report.role? != "plan" or $report.outcome? != "done" or $state.kind == "consult" { return false }
   let row = $state.dispatches | where role == "plan" | last | get row
   $row != "epic" and $report.slices > 1
+}
+
+# Whether a planner that checked a request found nothing to change. Only the row `job` checks one.
+export def needs-no-change [state: record, report: any]: nothing -> bool {
+  if $report.role? != "plan" or $report.outcome? != "done" or $report.recommend? != "none" { return false }
+  let row = $state.dispatches | where role == "plan" | last | get row
+  $row == "job" and $state.kind != "consult"
 }
 
 # Whether the owner answered `Resume` to an ask about this blocked report: one that was
@@ -1629,7 +1640,12 @@ def ask-action [code: string, cap: any = null]: nothing -> record {
 
 # Whether the owner's answer to an ask ends the job as answered.
 def is-answered-done [ask: record]: nothing -> bool {
-  $ask.answer.text == "I will do it" or ($ask.code == "consult" and $ask.answer.text == "Done")
+  let ending = match $ask.code {
+    "consult" => [Done]
+    "no-change" => ["Close the issue" "Keep it open"]
+    _ => []
+  }
+  $ask.answer.text in ["I will do it" ...$ending]
 }
 
 # Whether an investigator's report is all that its job was for.
@@ -1638,7 +1654,8 @@ def is-investigation-enough [state: record, report: record]: nothing -> bool {
 }
 
 # Whether a job may be closed as answered: its owner's answer to the newest ask says so and no
-# worker was sent on since, or an investigation is enough and nothing was asked for since.
+# worker was sent on since, or an investigation is enough, or a typed request needs no change,
+# and nothing was asked for since. An issue that needs none is the owner's to close or to keep.
 export def is-answered-job [state: record]: nothing -> bool {
   let ask = $state.asks | last
   if $ask.answer? != null and (is-answered-done $ask) {
@@ -1646,7 +1663,10 @@ export def is-answered-job [state: record]: nothing -> bool {
   }
   let report = $state.reports | last
   if $report == null or ($state.undelivered_notes | is-not-empty) { return false }
-  $report.order > $state.newest.brief_order and (is-investigation-enough $state $report)
+  let is_enough = (is-investigation-enough $state $report) or (
+    (needs-no-change $state $report) and (issue-place $state.source) == null
+  )
+  $report.order > $state.newest.brief_order and $is_enough
 }
 
 # What the owner's answer to the newest ask calls for, or null when the job goes on from
@@ -1784,6 +1804,11 @@ def decide [state: record, pr: any, answered: bool, now: datetime]: nothing -> r
       return {action: epic}
     }
     if $state.kind == "consult" { return (ask-action consult) }
+    if (needs-no-change $state $report) {
+      if $has_note { return (start-action $state $newest.role --row $newest.row) }
+      if (is-answered-job $state) { return {action: close, how: answered} }
+      return (ask-action no-change)
+    }
     let row = if $plan_row == "rethink" { higher-row $report.recommend $state.implement_row } else { $report.recommend }
     return (start-action $state implement --row $row --hint $report.path)
   }
