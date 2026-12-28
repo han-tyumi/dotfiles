@@ -34,7 +34,7 @@ const POLICY_CHOICES = {
 # The keys an owner's or a repo's row may set, and those only a repo's row may.
 const OWNER_ROW_KEYS = [
   landing intake merge_method protected_extra os events maintenance auto_admit
-  request_comments lenses_off pr_feedback
+  request_comments lenses_off pr_feedback review_min
 ]
 const REPO_ONLY_KEYS = [check_command changelog title_pattern lens_extra]
 
@@ -147,6 +147,7 @@ def has-known-values [merged: record]: nothing -> bool {
     and (is-list-from $merged.auto_admit $UPKEEP_KINDS)
     and (is-list-from $merged.lenses_off ($LENS_KEYS ++ ($lens_extra | columns)))
     and (is-text-list ($merged.protected_extra? | default []))
+    and ($merged.review_min? == null or $merged.review_min in $REVIEW_ROWS)
     and (is-text ($merged.check_command? | default ""))
     and (is-text ($merged.changelog? | default ""))
     and (is-text $title_pattern)
@@ -403,11 +404,12 @@ export def review-row [
 }
 
 # The review row a job's pull request asks for. A small job whose change is wide is reviewed
-# like a standard one.
-def job-review-row [state: record, pr: record]: nothing -> string {
+# like a standard one. `floor` is the lowest row the repo takes, or null.
+def job-review-row [state: record, pr: record, --floor: string]: nothing -> string {
   let is_wide = ($pr.changed_files? | default 0) > $SMALL_JOB_FILE_LIMIT
   let row = if $is_wide and $state.classified_row in [trivial routine] { "standard" } else { $state.classified_row }
-  review-row $row ($state.escalated or $state.rethought) (reported-risk $state) $pr.protected_hits $pr.tags $state.kind
+  let computed = review-row $row ($state.escalated or $state.rethought) (reported-risk $state) $pr.protected_hits $pr.tags $state.kind
+  if $floor != null and (row-rank $floor) > (row-rank $computed) { $floor } else { $computed }
 }
 
 # What a brief's closing block tells a worker on this model and effort, or null.
@@ -951,9 +953,12 @@ def report-standing [
 #   shown on the item, and `replied`, those that record an answer the factory posted there.
 # - `caps`: how often each was used and raised. `header` and `nudge` are counted for the
 #   newest dispatch. A wait that ran checks again counts as one of the `reruns`, not of the
-#   `waits`. An implementer started after a pass that left findings counts as a `polish`,
+#   `waits`. A reviewer sent on for a conflict update alone does not count as one of the
+#   `reviews`. An implementer started after a pass that left findings counts as a `polish`,
 #   unless it carries out a rethink: one started between a rethink and the next verdict. The
 #   polishes are counted from the owner's newest words on: what those ask for is new work.
+# - `is_conflict_update`: whether a reviewer sent on now would have only a conflict update to
+#   judge (`is-conflict-update`).
 export def parse-state [item: record]: nothing -> record {
   let read = read-events $item.events
   let comments = $read.comments
@@ -1009,9 +1014,10 @@ export def parse-state [item: record]: nothing -> record {
       brief_order: $newest_brief.order, brief_at: $newest_brief.at, followup: $newest_brief.followup
     }
   }
-  let review_brief = $dispatches | where role == "review"
+  let review_briefs = $dispatches | where role == "review"
     | append ($followups | where to == "review" and kind in [rereview dod])
-    | sort-by order | last
+    | sort-by order
+  let review_brief = $review_briefs | last
 
   mut classified_row: any = null
   mut row_before: any = null
@@ -1057,9 +1063,16 @@ export def parse-state [item: record]: nothing -> record {
       not ($is_after_rethink and ($judged_rethink == null or $worker.order < $judged_rethink))
     }
   }
+  let conflict_facts = {
+    sent: ($implements | insert followup null
+      | append ($followups | where to == "implement" | rename --column {kind: followup}) | sort-by order)
+    ending: ($review_briefs ++ $notes | get order)
+  }
+  let counted_rereviews = $followups | where kind == "rereview"
+    | where {|rereview| not (is-conflict-update $conflict_facts $rereview.order) }
   let used = {
     dispatches: ($dispatches | length)
-    reviews: (($dispatches | where role == "review" | length) + (do $followup_count rereview))
+    reviews: (($dispatches | where role == "review" | length) + ($counted_rereviews | length))
     waits: ($waits | where shape? != "rerun" | length)
     reruns: ($waits | where shape? == "rerun" | length)
     fix: (do $followup_count fix)
@@ -1120,6 +1133,7 @@ export def parse-state [item: record]: nothing -> record {
     rethink: $rethink
     rethought: ($rethink != null and ($implements | any {|dispatch| $dispatch.order > $rethink.order }))
     review_brief: $review_brief
+    is_conflict_update: (is-conflict-update $conflict_facts (($comments | last | get -o order | default (-1)) + 1))
     verdicts: $verdicts
     rounds: $rounds
     changes: ($verdicts | where verdict == "changes" | length)
@@ -1132,6 +1146,18 @@ export def parse-state [item: record]: nothing -> record {
       {cap: $cap, used: $count, raised: $raised}
     } | reduce --fold {} {|entry, caps| $caps | insert $entry.cap ($entry | reject cap) })
   }
+}
+
+# Whether a conflict update is all that a reviewer sent on at the place `order` has to judge:
+# the newest work the implementers were given before it is a conflict follow-up, and neither a
+# review nor words of the owner came in between.
+#
+# `facts` is {sent, ending}: `sent` is every brief of an implementer in order, each with its
+# `followup`, and `ending` the places of the reviewers' briefs and of the owner's notes.
+def is-conflict-update [facts: record, order: int]: nothing -> bool {
+  let newest = $facts.sent | where order < $order | last
+  if $newest.followup? != "conflict" { return false }
+  $facts.ending | where {|place| $place > $newest.order and $place < $order } | is-empty
 }
 
 # The place of the owner's newest words among an item's events, -1 without any.
@@ -1699,10 +1725,12 @@ def decide [state: record, pr: any, answered: bool, now: datetime]: nothing -> r
 # The next look at a pull request that was reviewed before: by the same reviewer, or by a new
 # one when the job now asks for a higher review row.
 def rereview-action [state: record, pr: record, policy: record]: nothing -> record {
-  let wanted = job-review-row $state $pr
+  let wanted = job-review-row $state $pr --floor $policy.review_min?
   let given = $state.dispatches | where role == "review" | last | get row
   if (row-rank $wanted) > (row-rank $given) { return (start-action $state review) }
-  if (is-under-cap $state $policy reviews) { return (followup-action $state $pr review rereview) }
+  if $state.is_conflict_update or (is-under-cap $state $policy reviews) {
+    return (followup-action $state $pr review rereview)
+  }
   ask-action budget reviews
 }
 
@@ -1728,11 +1756,11 @@ def has-rethink-left [state: record, policy: record]: nothing -> bool {
   $state.rethink == null and (is-under-cap $state $policy dispatches --more 3)
 }
 
-# Whether a pass still leaves findings after the last round for them, so that a fresh planner
-# is to look for the cause.
+# Whether a pass still leaves a `should` after the last round for its findings, so that a fresh
+# planner is to look for the cause. Nits alone go to the owner with the merge ask.
 export def is-rethink-due [state: record, policy: record]: nothing -> bool {
   if (is-under-cap $state $policy polish) or not (has-rethink-left $state $policy) { return false }
-  has-open-findings $state $policy
+  (finding-count (newest-verdict $state) [should]) > 0 and (has-open-findings $state $policy)
 }
 
 # Whether a pass's findings are still to be answered: a round or a rethink is due, or a
@@ -3545,7 +3573,7 @@ export def followup-plan [state: record, policy: record, to: string, kind: strin
     return {exit: 2, reason: $"The kind ($kind) goes to the job's newest worker, in the role ($state.newest.role)."}
   }
   let cap = match $kind {
-    "rereview" => "reviews"
+    "rereview" => (if not $state.is_conflict_update { "reviews" })
     "owner" => (if $state.kind == "consult" { "consult" })
     _ => $kind
   }
@@ -3576,6 +3604,9 @@ export def followup-plan [state: record, policy: record, to: string, kind: strin
 
   let n = ($state.followups | length) + 1
   let is_rereview = $kind == "rereview"
+
+  # Words of the owner that the reviewer has not seen take a look at more than the update.
+  let is_update_only = $is_rereview and $state.is_conflict_update and $facts.notes == []
   let lenses = if $is_rereview { [] } else { expected-lenses $state $worker }
   let text = match $kind {
     "fix" => $"Findings: `($verdict.path)`. PR: `($state.pr.url)`. Fix every finding: each `must`, `should` and `nit`. Leave a `should` or a `nit` only when its fix would be wrong or can't be made in this pull request yet. Give the reason under `## Left open` in your report and under `## Decisions` in the pull request's description, as for a `must` you believe is wrong: the reviewer judges it. Push what you changed, and report with the head as it is then. A finding left with its reason is no `Outcome: blocked`."
@@ -3595,6 +3626,7 @@ export def followup-plan [state: record, policy: record, to: string, kind: strin
       (if $to == "implement" { replies-line $state.undelivered_notes })
       (if $to == "implement" { "Do it, push, and report with the new head." } else { "Answer in a new report file, and report." })
     ] | compact | str join "\n\n")
+    "rereview" if $is_update_only => $"PR: `($state.pr.url)`. Branch: `($state.pr.branch)`. The pull request had conflicts with `($state.pr.base)`, and the implementer was sent to resolve them. Fetch, judge only that update, and report: whether the conflicts were resolved so that what each side intended still holds, and whether anything changed beyond resolving them. Anything beyond that is a `must`. Raise no new finding, not even a `must`, on a part the update did not touch. Your findings in `($verdict.path)` are handled as your role file says."
     "rereview" => ([
       $"PR: `($state.pr.url)`. Branch: `($state.pr.branch)`. Fetch, review the head as it is now against your findings in `($verdict.path)`, and report. For a finding that nothing was pushed for, judge the reason that the description's `## Decisions` gives."
       (if $facts.notes != [] {
@@ -3709,7 +3741,7 @@ export def start-plan [state: record, policy: record, flags: record, facts: reco
     if $row_above == null { return {exit: 2, reason: $"There is no row above ($state.implement_row)."} }
     $row_above
   } else if $role == "review" {
-    job-review-row $state $facts.pr
+    job-review-row $state $facts.pr --floor $policy.review_min?
   } else {
     $flags.row?
   }

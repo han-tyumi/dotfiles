@@ -308,6 +308,8 @@ def policy-cases []: nothing -> list<any> {
     ["a string for auto_admit" {auto_admit: pins}]
     ["a boolean for request_comments" {request_comments: true}]
     ["a boolean for pr_feedback" {pr_feedback: true}]
+    ["an unknown row for review_min" {review_min: medium}]
+    ["a list for review_min" {review_min: [deep]}]
     ["a string for lenses_off" {lenses_off: docs}]
     ["a string for protected_extra" {protected_extra: "locks/**"}]
     ["a number in protected_extra" {protected_extra: [1]}]
@@ -361,6 +363,20 @@ def policy-cases []: nothing -> list<any> {
       assert equal $result.protected [
         ".github/**" "**/AGENTS.md" "**/CLAUDE.md" "**/.claude/**" "**/.agents/**" "**/.mcp.json" "locks/**"
       ]
+    }}
+    {name: "policy-for: review_min has no default, and an owner's or a repo's row sets it", run: {||
+      assert equal (repo-policy).review_min? null
+      for row in [light deep risk] {
+        assert-holds (repo-policy {review_min: $row}) {excluded: false, review_min: $row}
+      }
+      let floor_of = {|repo_row|
+        let policy = with-rows {owners: {octo-dev: {review_min: deep}}, repos: {$REPO: $repo_row}}
+        (policy-for $policy $REPO $CONTEXT).review_min
+      }
+      assert equal (do $floor_of {}) deep
+      assert equal (do $floor_of {review_min: light}) light
+      assert (is-valid-owner-row (with-rows {owners: {octo-dev: {review_min: deep}}}) octo-dev)
+      assert not (is-valid-owner-row (with-rows {owners: {octo-dev: {review_min: medium}}}) octo-dev)
     }}
     {name: "policy-for: an excluded repo keeps its maintenance, issues read as report", run: {||
       let maintenance = {|row| (repo-policy $row).maintenance }
@@ -754,10 +770,28 @@ def state-cases []: nothing -> list<any> {
   }
 
   let raised = {|cap| [{ask: budget, fields: $"cap=($cap)"} {answer: "Allow one more round"}] }
+  let to_conflict = ["dispatch k=1 role=implement row=standard" "dispatch k=2 role=review row=deep"]
+  let conflict = "followup n=1 kind=conflict to=implement k=1"
+  let rereview = "followup n=2 kind=rereview to=review k=2"
+  let note = "note n=1 path=a.md"
   let counts = [
     [name steps cap used];
     ["dispatches" ["dispatch k=1 role=implement row=standard" "dispatch k=2 role=review row=deep"] dispatches 2]
     ["reviews" ["dispatch k=1 role=review row=deep" "followup n=1 kind=rereview to=review k=1"] reviews 2]
+    ["reviews, after a conflict update" [...$to_conflict $conflict $rereview] reviews 1]
+    ["reviews, with one conflict update judged twice" [...$to_conflict $conflict $rereview ($rereview | str replace n=2 n=3)] reviews 2]
+    ["reviews, after two conflict updates" [
+      ...$to_conflict $conflict $rereview "followup n=3 kind=conflict to=implement k=1" ($rereview | str replace n=2 n=4)
+    ] reviews 1]
+    ["reviews, after a conflict update that a new reviewer judged" [...$to_conflict $conflict "dispatch k=3 role=review row=risk" ($rereview | str replace k=2 k=3)] reviews 3]
+    ["reviews, after a conflict update and a note" [...$to_conflict $conflict $note $rereview] reviews 2]
+    ["reviews, after a note and a conflict update" [...$to_conflict $note $conflict $rereview] reviews 1]
+    ["reviews, after a conflict update and failed checks" [
+      ...$to_conflict $conflict "followup n=2 kind=checks to=implement k=1" ($rereview | str replace n=2 n=3)
+    ] reviews 2]
+    ["reviews, after a conflict update and a new implementer" [
+      ...$to_conflict $conflict "dispatch k=3 role=implement row=standard" $rereview
+    ] reviews 2]
     ["waits" ["wait n=1" "wait n=2"] waits 2]
     ["waits, one of them written twice" ["wait n=1 by=9:00" "wait n=1 by=9:00"] waits 1]
     ["waits, with one number for two" ["wait n=1 by=9:00" "wait n=1 by=9:10"] waits 2]
@@ -1271,6 +1305,9 @@ def transition-cases []: nothing -> list<any> {
   }
   let changed_after = [...$RESTARTED "followup n=3 kind=rereview to=review k=2" $CHANGES]
   let rereviewed = 1..6 | each {|n| [$"followup n=($n) kind=rereview to=review k=2" ($PASSED_WITH_SHOULD | last)] } | flatten
+  let six_passes = 1..6 | each {|n| [$"followup n=($n) kind=rereview to=review k=2" $PASS] } | flatten
+  let conflict_update = ["followup n=7 kind=conflict to=implement k=1" $DONE]
+  let passed_with_nit = [...($passed_thrice | drop 1) $"($PASS) nit=1"]
   let answered_late = [
     ...$PASSED ...(1..5 | each {|n| [$"followup n=($n) kind=rereview to=review k=2" $PASS] } | flatten)
     "followup n=6 kind=rereview to=review k=2" $CHANGES "followup n=7 kind=fix to=implement k=1" $DONE
@@ -1366,6 +1403,11 @@ def transition-cases []: nothing -> list<any> {
     ["a light review of 16 files, at a new head" $light_routine {pr: {head: $NEW_SHA, changed_files: 16}} $review]
     ["a light review of 15 files, at a new head" $light_routine {pr: {head: $NEW_SHA, changed_files: 15}} $rereview]
     ["a new head after a review" $PASSED {pr: {head: $NEW_SHA}} $rereview]
+    ["a new head under a floor for the review row" $light_routine {pr: {head: $NEW_SHA}, row: {review_min: deep}} $review]
+    ["a new head under a floor the reviewer meets" $PASSED {pr: {head: $NEW_SHA}, row: {review_min: deep}} $rereview]
+    ["a new head when the reviews are spent" [...$PASSED ...$six_passes] {pr: {head: $NEW_SHA}} {action: ask, code: budget, cap: reviews}]
+    ["the same, after a conflict update" [...$PASSED ...$six_passes ...$conflict_update] {pr: {head: $NEW_SHA}} $rereview]
+    ["the same, with a new head after its review" [...$PASSED ...$six_passes ...$conflict_update "followup n=8 kind=rereview to=review k=2" $PASS] {pr: {head: $NEW_SHA}} {action: ask, code: budget, cap: reviews}]
     ["a new head that raises the review row" $PASSED {pr: {head: $NEW_SHA, protected_hits: ["AGENTS.md"]}} $review]
     ["the first changes, answered by an implementer started in the lost one's place" [...$FAULTED "dispatch k=3 role=implement row=standard" ($DONE | str replace k=1 k=3)] {} $rereview]
     ["the first changes, answered when the reviews are spent" $answered_late {} {action: ask, code: budget, cap: reviews}]
@@ -1426,7 +1468,10 @@ def transition-cases []: nothing -> list<any> {
     ["the second round, with nothing pushed" $polished_again {} {action: land}]
     ["the second round, with a new head" $polished_again {pr: {head: $NEW_SHA}} $rereview]
     ["a third pass that left a should" $passed_thrice {} $rethink]
-    ["the same, before failed checks" $passed_thrice $failed $rethink]
+    ["a third pass that left a should and a nit" [...($passed_thrice | drop 1) $"($PASS) should=1 nit=1"] {} $rethink]
+    ["a third pass that left only a nit" $passed_with_nit {} {action: land}]
+    ["the same, with a conflict" $passed_with_nit {pr: {mergeable: CONFLICTING}} {action: followup, to: implement, kind: conflict}]
+    ["a third pass that left a should, before failed checks" $passed_thrice $failed $rethink]
     ["the same, when the implementer has ended" $passed_thrice $stopped $rethink]
     ["the same, with three dispatches left" (do $after_others 3 $passed_thrice) {} $rethink]
     ["the same, with two dispatches left" (do $after_others 4 $passed_thrice) {} {action: land}]
@@ -1808,6 +1853,14 @@ def start-cases []: nothing -> list<any> {
       assert equal (plan-of $ROUTINE {role: review} {pr: {changed_files: 16, tags: (path-tags ["docs/a.md"] (repo-policy))}}).row light
       assert equal (plan-of $IMPLEMENTED {role: review} {pr: {changed_files: 16}}).row deep
       assert equal (plan-of $IMPLEMENTED {role: review} {pr: {paths: ["docs/a.md"]}}).row light
+    }}
+    {name: "start-plan: a review's row is no lower than the repo's floor, and may be higher", run: {||
+      let row_of = {|steps, floor| (plan-of $steps {role: review} {row: {review_min: $floor}}).row }
+      assert equal (do $row_of $ROUTINE light) light
+      assert equal (do $row_of $ROUTINE deep) deep
+      assert equal (do $row_of $ROUTINE risk) risk
+      assert equal (do $row_of $IMPLEMENTED light) deep
+      assert equal (do $row_of [...($IMPLEMENTED | first 3) $"($DONE) risk=auth"] deep) risk
     }}
     {name: "start-plan: a Fable row runs on its fallback while the gate holds", run: {||
       let options = {pr: {protected_hits: ["AGENTS.md"]}}
@@ -3695,7 +3748,8 @@ def next-cases []: nothing -> list<any> {
         assert-holds $run.printed {action: $case.action}
         assert equal $run.changes []
       }
-      for steps in [[...$restarting ($RESTARTED | last)] [...$polishing $DONE]] {
+      let left_a_nit = [...$PASSED_WITH_SHOULD ...($twice | drop 1) $"($PASS) nit=1"]
+      for steps in [[...$restarting ($RESTARTED | last)] [...$polishing $DONE] $left_a_nit] {
         let run = run-factory $NEXT ($draft | insert steps $steps)
         assert-ended $run 0 {action: land}
         assert equal $run.changes ["gh pr ready 7 -R octo-dev/widgets"]
@@ -4524,6 +4578,38 @@ def followup-cases []: nothing -> list<any> {
       assert equal (facts-written $run) [
         "followup n=1 kind=rereview to=review k=2 receipt=mail fail=none lenses=none dropped=none need_ran=no"
       ]
+    }}
+    {name: "followup: a rereview after a conflict update alone judges only that update", run: {||
+      let updated = [...$PASSED "followup n=1 kind=conflict to=implement k=1" $DONE]
+      let run = run-factory (followup rereview review) {steps: $updated}
+      assert-ended $run 0 {n: 2, kind: rereview}
+      assert equal (text-sent $run 2) $"PR: `($PR_URL)`. Branch: `fix-parser`. The pull request had conflicts with `main`, and the implementer was sent to resolve them. Fetch, judge only that update, and report: whether the conflicts were resolved so that what each side intended still holds, and whether anything changed beyond resolving them. Anything beyond that is a `must`. Raise no new finding, not even a `must`, on a part the update did not touch. Your findings in `($REVIEW_REPORT)` are handled as your role file says."
+
+      let checked = [...$updated "followup n=2 kind=checks to=implement k=1" $DONE]
+      let judged = [...$updated "followup n=2 kind=rereview to=review k=2" $PASS]
+      for steps in [$checked $judged [...$updated $NOTE]] {
+        let run = run-factory (followup rereview review) {steps: $steps}
+        assert-ended $run 0 {kind: rereview}
+        let text = text-sent $run $run.printed.n
+        assert ($text has "review the head as it is now against your findings") $text
+        assert not ($text has "judge only that update") $text
+      }
+    }}
+    {name: "followup: a rereview after a conflict update still names the owner's words the reviewer has not seen", run: {||
+      let folder = mktemp --tmpdir-path $env.CASE_FOLDERS --directory
+      let note_file = $folder | path join "1.md" | str replace --all '\' '/'
+      "Show an empty string too.\n" | save $note_file
+      let steps = [
+        ...$PASSED $"note n=1 path=($note_file) refs=c31" "followup n=1 kind=owner to=implement k=1" $DONE
+        "followup n=2 kind=conflict to=implement k=1" $DONE
+      ]
+      let text = text-sent (run-factory (followup rereview review) {steps: $steps}) 3
+      assert ($text has "review the head as it is now against your findings") $text
+      assert ($text has "check that the head does it.\nShow an empty string too.") $text
+    }}
+    {name: "followup: a rereview after a conflict update is sent when the reviews are spent", run: {||
+      let spent = [...$PASSED ...$rereviewed "followup n=7 kind=conflict to=implement k=1" $DONE]
+      assert-ended (run-factory (followup rereview review) {steps: $spent}) 0 {n: 8, kind: rereview}
     }}
     {name: "followup: a refused send writes no comment and is exit 1", run: {||
       let answers = {"orca orchestration send": (declined consumer_fenced)}

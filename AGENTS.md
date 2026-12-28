@@ -268,7 +268,8 @@ worktrees, and brings you each finished pull request to approve or to merge your
   untracked file on the machine. A tracked fragment names public repos only; a private
   repo's row, and the `[rates]` table, go in `repos.local.toml`, so no tracked file
   names a private repo or holds a cost figure. A row takes effect at the next
-  `apploi -c`, and only for a repo Orca lists. A repo with no row takes no job and no
+  `apploi -c`, and only for a repo Orca lists. A row's `review_min` sets the lowest review
+  level its jobs get. A repo with no row takes no job and no
   upkeep; a repo given a row in both a fragment and `repos.local.toml` is a TOML error
   that stops every script until one row goes. `doctor.nu --repo <owner>/<name>` prints
   what a repo lacks before it joins. In `personal`'s fragment the dotfiles row
@@ -301,7 +302,7 @@ worktrees, and brings you each finished pull request to approve or to merge your
   review merges it, at the reviewed commit only: a new commit, a note or further work after
   it takes the approval back. A review's findings, small ones too, go back to the worker
   before you are asked. When a second review in a row asks for changes, or two rounds after
-  a pass still leave findings, a fresh planner steps back once: it looks for the cause and
+  a pass still leave more than nits, a fresh planner steps back once: it looks for the cause and
   decides whether the work carries on, restarts another way or needs your choice (your
   answer then goes to a new planner). Both counts start anew when you add something. The ask
   begins with what happened on the job, then says where the work differs from what was asked,

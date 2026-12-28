@@ -78,6 +78,9 @@ pr_feedback = "off"
 lenses_off = []
 protected = [".github/**", "**/AGENTS.md", "**/CLAUDE.md", "**/.claude/**", "**/.agents/**", "**/.mcp.json"]
 
+# A row may also set `review_min`, the lowest review row its jobs get: "light", "deep" or
+# "risk". A job that asks for a higher one gets that. Without the key there is no floor.
+
 [kinds]
 ci-red = { role = "implement", row = "routine" }
 pins = { role = "implement", row = "trivial" }
