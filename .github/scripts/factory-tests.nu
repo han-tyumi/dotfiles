@@ -5781,6 +5781,20 @@ def ask-cases []: nothing -> list<any> {
         assert (($shown | split chars | length) <= 80)
       }
     }}
+    {name: "ask: the comment of a blocked worker begins with its whole reason", run: {||
+      let steps = [$JOB $"dispatch k=1 role=implement row=standard ($IN_FOLDER)" $"($BLOCKED) path=<dir>/report.md"]
+      let comment = {|report|
+        let run = run-factory [ask "--item" "12" "--code" blocked] {steps: $steps, files: {"report.md": $report}}
+        open --raw $"($run.folder)/state/bodies/12-ask.md" | split row "\n\n" | first
+      }
+      assert equal (do $comment $blocked_report) $next_line
+      assert ((do $comment "Not a report.\n") starts-with "Done means: ")
+    }}
+    {name: "ask: only a job with a pull request is told to merge or close one", run: {||
+      let run = run-factory [ask "--item" "12" "--code" with-you] {steps: $PLANNED}
+      assert-ended $run 0 {asked: true}
+      assert ($run.changes.0 has "--ask Item 12 is with you. Tell Pallas what to do next. Resume when ready? ") $run.changes.0
+    }}
     {name: "ask: the comment holds what is known of the job, then the given text", run: {||
       let steps = $PASSED | str replace "role=implement path" "role=implement assumptions=2 path"
       let run = run-factory [ask "--item" "12" "--code" block "--comment-file" "<dir>/words.md"] {

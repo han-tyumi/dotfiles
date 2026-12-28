@@ -1441,7 +1441,7 @@ def ask-form [state: record, code: string, details: record]: nothing -> record {
     }
     "stalled" => {question: $"Item ($item) stalled. Resume or cancel?", options: [Resume Cancel]}
     "with-you" => {
-      question: $"Item ($item) is with you. Tell ($details.bot) what to do next, or merge or close the PR. Resume when ready?"
+      question: $"Item ($item) is with you. Tell ($details.bot) what to do next(if $state.pr != null { ', or merge or close the PR' }). Resume when ready?"
       options: [Resume Stop]
     }
     _ => { misuse $"There is no ask code ($code)." }
@@ -1674,9 +1674,8 @@ def "main ask" [
       let words = $"No missed line is left to ask about: ($job.pr.url) is closed, moved after its review or meets its definition of done."
       stop 6 {refused: $words} $words
     }
-    let next = if $code == "blocked" {
-      next-line (report-file $job $report) | default "see its report." | shortened 80
-    }
+    let finding = if $code == "blocked" { next-line (report-file $job $report) }
+    let next = $finding | default "see its report." | shortened 80
     let fields = match $code {
       "budget" => {cap: $cap}
       "dod" => {sha: $pr.head, line: ($missed | str join ",")}
@@ -1691,7 +1690,7 @@ def "main ask" [
       pr: $pr
       before: (if ($doubts | is-not-empty) {
         $"These records on the item do not count, since they contradict each other or what Orca holds: ($doubts | str join '; ')."
-      })
+      } else { $finding })
       after: (if $comment_file != null { open --raw $comment_file | into string | str trim })
       report: ($job.reports | last)
     })
