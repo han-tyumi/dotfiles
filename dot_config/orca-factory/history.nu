@@ -194,7 +194,7 @@ def work-steps [state: record, reports: list<any>]: nothing -> list<any> {
 
 # The buttons under an ask. Orca lists them after its question, as the last lines of the text,
 # whose own lists, such as a review's findings, come before the question.
-def buttons-of [ask: record]: nothing -> list<string> {
+export def buttons-of [ask: record]: nothing -> list<string> {
   $ask.question | default "" | str trim --right | lines | reverse | take while {|line| $line =~ '^   - ' }
   | parse --regex '^   - (?<label>.+?)( \(recommended\))?\s*$' | get label
 }
@@ -203,7 +203,7 @@ def buttons-of [ask: record]: nothing -> list<string> {
 def short-line []: any -> string { default "" | str trim | str replace --all --regex '\s+' ' ' | shortened $WORDS_LENGTH }
 
 # Whether an answer is in the owner's own words, and not one of the buttons.
-def is-own-words [ask: record]: nothing -> bool { ($ask.answer.text? | default "" | str trim) not-in (buttons-of $ask) }
+export def is-own-words [ask: record]: nothing -> bool { ($ask.answer.text? | default "" | str trim) not-in (buttons-of $ask) }
 
 # What the owner was asked and what they answered.
 def ask-steps [state: record]: nothing -> list<any> {

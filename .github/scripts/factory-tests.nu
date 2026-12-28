@@ -6667,10 +6667,41 @@ def closing-cases []: nothing -> list<any> {
     }}
     {name: "close --abandoned: without a ground nothing ends", run: {||
       let bot_answer = [{ask: block} {actor: bot, chat: $JOB_CHAT, text: Stop, answering: true} {moved: true}]
-      for steps in [$PASSED [...$PASSED ...(asked block "I will look")] [...$PASSED {note: Stop}] [...$PASSED ...$bot_answer] [$JOB]] {
+      let look = [{ask: block, question: "What now?\n   - I will look"} {answer: "I will look"}]
+      for steps in [$PASSED [...$PASSED ...$look] [...$PASSED {note: Stop}] [...$PASSED ...$bot_answer] [$JOB]] {
         let run = run-close abandoned {steps: $steps, states: {ctx_1: working}}
         assert-ended $run 6 {refused: "nothing says the job is abandoned"}
         assert equal $run.changes []
+      }
+    }}
+    {name: "close --abandoned: the owner's words on the newest ask are its ground, until a worker is sent on", run: {||
+      let words = asked blocked "That is all.\nYou can close it."
+      let stopped = [...$BLOCKED_JOB ...$words]
+      let run = run-close abandoned {steps: $stopped}
+      assert-ended $run 0 {closed: true}
+      assert equal (do $cancels $run) ["orca bot item cancel 12 --reason My owner answered: That is all. You can close it. --json"]
+
+      let kept = run-close abandoned {steps: [...$PASSED ...(asked with-you "Never mind")]}
+      assert-ended $kept 0 {closed: true}
+      assert ($kept_pr in $kept.printed.notes)
+      assert not ($kept.changes | any {|change| $change starts-with "gh " })
+
+      let long = run-close abandoned {steps: [...$BLOCKED_JOB ...(asked blocked (1..60 | each { "stop" } | str join " "))]}
+      assert ((do $cancels $long | first | str length) < 280)
+
+      let item = build-item $stopped
+      let unlisted = $item | update events { each {|event| if $event.ask? == true { $event | update text "Which way?" } else { $event } } }
+      for case in [
+        [name options];
+        ["a start since" {steps: [...$stopped "dispatch k=2 role=implement row=complex"]}]
+        ["a follow-up since" {steps: [...$stopped "followup n=1 kind=owner to=implement k=1"]}]
+        ["a newer ask" {steps: [...$stopped {ask: with-you}]}]
+        ["a button" {steps: [...$BLOCKED_JOB ...(asked blocked Yes)]}]
+        ["buttons that are not known" {steps: $stopped, extra: ($unlisted | select events)}]
+      ] {
+        let refused = run-close abandoned $case.options
+        assert equal $refused.printed {refused: "nothing says the job is abandoned"} $case.name
+        assert equal $refused.changes [] $case.name
       }
     }}
     {name: "close --abandoned: only an open pull request is cancelled over", run: {||

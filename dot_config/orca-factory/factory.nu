@@ -1932,10 +1932,22 @@ def read-worktrees [state: record]: nothing -> record {
   {kept: ($worktrees.kept? | compact), uncommitted: ($worktrees.uncommitted? | compact)}
 }
 
-# Why a job may be closed as abandoned, or null.
+# The owner's own words on the newest ask, or null once a worker was started or sent anything
+# since. An ask whose buttons are not known gives none, since its answer may be a button.
+def last-words [state: record]: nothing -> any {
+  let ask = $state.asks | last
+  if $ask.answer? == null or (buttons-of $ask | is-empty) or not (is-own-words $ask) { return null }
+  let is_acted_on = $state.dispatches ++ $state.followups | any {|brief| $brief.order > $ask.answer.order }
+  if not $is_acted_on { $ask.answer.text }
+}
+
+# Why a job may be closed as abandoned, or null. Whether the owner's own words ask for the end
+# of the job is for the lead to read.
 def abandon-ground [context: record, state: record]: nothing -> any {
   let refusal = $state.refusals | last
   if $refusal != null { return $"My owner answered: ($refusal.text)" }
+  let words = last-words $state
+  if $words != null { return $"My owner answered: ($words | one-line | shortened 200)" }
   if $state.pr != null and (read-pr-state $context $state.pr.url) == "CLOSED" { return "The pull request was closed." }
   let rows = (read-repo $context $state.repo $state.login).policy
   if $rows.excluded { return $"The policy excludes the repo: ($rows.reason)" }
