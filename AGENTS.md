@@ -334,7 +334,7 @@ worktrees, and brings you each finished pull request to approve or to merge your
   posts again, as the newest comment there, each time the work is ready for you. That
   one holds no words of a worker's or of yours: it only counts a review's findings, and the
   findings themselves stay in Orca. A copy of each recorded report stays in
-  `~/.local/state/orca-factory/reports/<item>/` after the job's worktrees are gone.
+  `~/.local/state/orca-factory/reports/<item>/` until 90 days after the job closed.
 - **The check before the work** — a job that is not small, mechanical or already well
   specified starts with a planner that asks whether the problem is real, whether the request
   names its cause and what the simplest correct fix is. A bug with no known cause starts with
@@ -352,7 +352,8 @@ worktrees, and brings you each finished pull request to approve or to merge your
   repo's settings instead, with content type `application/json` and the same two events. A
   repo with both starts the automation twice for each event.
 - **Your side** — the digest is posted on the `Factory digest` item when something
-  changed since the last one, and on the week's first run; the factory's own asks
+  changed since the last one, and on the week's first run, which also shows where the
+  usage of the jobs closed in the 7 days before went; the factory's own asks
   arrive on the `Factory health` item. `nu ~/.config/orca-factory/upkeep.nu hold on`
   pauses intake, upkeep, the digest and the sweep's detectors (`hold off` lets them go,
   `hold status` reads it); jobs already running carry on. After 7 days a hold fails the

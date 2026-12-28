@@ -153,7 +153,9 @@ def current-row [requested: string, file: string = 'C:\Users\dev\widgets\mise.to
 # `hold`, whether a hold file is there; `identity`, what the identity script prints, by
 # default `claude-code:test-model`, or `identity_script`, the whole script; `rates`, the
 # policy's `[rates]`; `usage`, the usage readings file; `transcripts`, by session id, the
-# lines of its transcript under the `--projects` folder a digest reads.
+# lines of its transcript under the `--projects` folder a digest reads, and `lead_transcripts`,
+# alike, those of the bot's own chats; `kept_reports`, by name, when that folder of kept reports
+# last changed.
 #
 # The result holds the exit code, both outputs, the `printed` lines as records, the `calls`
 # as command lines, the `changes` among them, the `detector` state after the run (and the
@@ -246,9 +248,17 @@ def run-detect [arguments: list<string>, options: record = {}]: nothing -> recor
     mkdir ($"($state)/($file.name)" | path dirname)
     $file.content | save --force --raw $"($state)/($file.name)"
   }
-  for session in ($options.transcripts? | default {} | transpose name rows) {
-    mkdir $"($folder)/projects/C--Users-dev-widgets"
-    $session.rows | each {|row| $row | to json --raw } | str join "\n" | save --force $"($folder)/projects/C--Users-dev-widgets/($session.name).jsonl"
+  let lead_folder = project-folder $"~/.orca/bots/($env.SHIPPED_POLICY.factory.bot_folder)"
+  for project in [[name sessions]; ["C--Users-dev-widgets" $options.transcripts?] [$lead_folder $options.lead_transcripts?]] {
+    for session in ($project.sessions | default {} | transpose name rows) {
+      mkdir $"($folder)/projects/($project.name)"
+      $session.rows | each {|row| $row | to json --raw } | str join "\n" | save --force $"($folder)/projects/($project.name)/($session.name).jsonl"
+    }
+  }
+  for kept in ($options.kept_reports? | default {} | transpose name changed_at) {
+    mkdir $"($state)/reports/($kept.name)"
+    "A report.\n" | save $"($state)/reports/($kept.name)/1-implement-f0.md"
+    touch --modified --timestamp $kept.changed_at $"($state)/reports/($kept.name)"
   }
   let detect_flags = if ($arguments | first) == "digest" { ["--projects" $"($folder)/projects"] } else {
     [
@@ -1664,6 +1674,33 @@ def digest-cases []: nothing -> list<any> {
       let tried = run-detect [digest "--dry-run" "--now" $later] {answers: (digest-answers)}
       assert equal [$tried.exit_code $tried.printed.0.dry_run] [0 true] $tried.stderr
     }}
+    {name: "digest: the first digest of a week removes the kept reports of items closed over 90 days ago, and no others", run: {||
+      let long_ago = $TUESDAY - 91day
+      let unreadable = {call: "orca bot item show 14", replies: [(reply "" 1 "orca: no such item\n")]}
+      let options = {
+        answers: ([$unreadable] ++ (digest-answers {"13": {}} {
+          "11": {closed_at: $long_ago}, "12": {closed_at: ($TUESDAY - 89day)}, "15": {closed_at: $long_ago}, "17": {closed_at: $long_ago}
+        }))
+        state_files: {"upkeep/digest.json": {}}, state_text: {"reports/16": "A file."}
+        kept_reports: {
+          "11": $long_ago, "12": $long_ago, "13": $long_ago, "14": $long_ago, "015": $long_ago, "15-old": $long_ago, "17": ($TUESDAY - 89day)
+        }
+      }
+      let kept = {|run| ls $"($run.state)/reports" | get name | path basename | sort }
+      let all = ["015" "11" "12" "13" "14" "15-old" "16" "17"]
+      let run = run-digest [digest] $options
+      assert equal [$run.exit_code $run.printed.0.posted] [0 true] $run.stderr
+      assert equal (do $kept $run) ($all | where $it != "11")
+      assert str contains $run.stderr "The reports of item 14 were kept: "
+      assert not ("orca bot item show 17 --json" in $run.calls) ($run.calls | str join "\n")
+      let tried = run-digest [digest "--dry-run"] $options
+      assert equal (do $kept $tried) $all
+      assert equal ($tried.stderr | lines | where {|line| $line starts-with "Would remove" }) [$"Would remove ($tried.state)/reports/11."]
+      let checked = run-digest [digest "--check"] $options
+      assert equal (do $kept $checked) $all
+      let later = run-digest [digest] ($options | reject state_files)
+      assert equal [$later.exit_code (do $kept $later)] [0 $all] $later.stderr
+    }}
   ]
 }
 
@@ -1740,6 +1777,179 @@ def looking-job []: nothing -> record {
     dispatches: [(fit-dispatch ctx_11 {role: plan, row: job}) (fit-dispatch inv_11 {role: investigate, row: any})]
     reports: [{role: plan, dispatch: ctx_11, session: (session-id 11)} {role: investigate, dispatch: inv_11, session: (session-id 12)}]
   }
+}
+
+# A state's start, follow-up and report of the usage cases, each placed `hour` hours into the
+# job's work: hours are the order of its comments too.
+def usage-start [hour: int, dispatch: string, changes: record = {}]: nothing -> record {
+  fit-dispatch $dispatch | merge {k: $hour, retry_of: none, order: $hour, at: (usage-time $hour)} | merge $changes
+}
+
+def usage-followup [hour: int, k: int, kind: string]: nothing -> record { {k: $k, kind: $kind, order: $hour, at: (usage-time $hour)} }
+
+def usage-report [hour: int, dispatch: string, session: int, changes: record = {}]: nothing -> record {
+  {role: implement, dispatch: $dispatch, session: (session-id $session), order: $hour, at: (usage-time $hour)} | merge $changes
+}
+
+def usage-time [hour: any]: nothing -> datetime { $MONDAY - 2day + ($hour * 1hr) }
+
+# A response on Opus `hour` hours into the job's work, of so many output tokens.
+def usage-response [session: int, hour: any, output: int]: nothing -> record {
+  response {session: (session-id $session), timestamp: (time-text (usage-time $hour)), usage: {output_tokens: $output}}
+}
+
+# What `job-steps` tells of a job, as `<session number> <part> <kind> <hour it ended>`.
+def steps-of [job: record]: nothing -> list<string> {
+  job-steps $job | each {|step|
+    let ended = if $step.until == null { "open" } else { ($step.until - (usage-time 0)) / 1hr | into int }
+    $"($step.session | split row '-' | last | into int) ($step.part) ($step.kind) ($ended)"
+  }
+}
+
+# A job that is built, reviewed, fixed and reviewed again: the build on session `item` with its
+# reports at the hours 2 and 6, the review on session `item + 50` at 4 and 8.
+def usage-job [item: int, changes: record = {}]: nothing -> record {
+  let review = $item + 50
+  fit-job $item {
+    dispatches: [(usage-start 1 ctx_1) (usage-start 3 rev_1 {role: review, row: deep})]
+    followups: [(usage-followup 5 1 fix) (usage-followup 7 3 rereview)]
+    reports: [
+      (usage-report 2 ctx_1 $item) (usage-report 4 rev_1 $review {role: review, verdict: changes})
+      (usage-report 6 ctx_1 $item) (usage-report 8 rev_1 $review {role: review, verdict: pass})
+    ]
+  } | merge $changes
+}
+
+def usage-cases []: nothing -> list<any> {
+  let snapshot = $FIT_SNAPSHOT
+  [
+    {name: "job-steps: each report closes a step of the kind that opened it, and a review again has the builder's", run: {||
+      assert equal (steps-of (usage-job 1)) ["1 build first 2" "1 build fix 6" "51 review first 4" "51 review fix 8"]
+      let kinds = [polish checks conflict owner dod]
+      let rounds = $kinds | each {|kind| usage-job 1 {followups: [(usage-followup 5 1 $kind) (usage-followup 7 3 rereview)]} | steps-of $in }
+      assert equal $rounds ($kinds | each {|kind| ["1 build first 2" $"1 build ($kind) 6" "51 review first 4" $"51 review ($kind) 8"] })
+      assert equal (steps-of (usage-job 1 {followups: [(usage-followup 7 3 rereview)]}) | last) "51 review rereview 8"
+    }}
+    {name: "job-steps: asking for a report again opens no step, a second follow-up joins the open one, and work with no report stays open", run: {||
+      let again = usage-job 1 {followups: [(usage-followup 5 1 header)]}
+      assert equal (steps-of $again) ["1 build first 2" "1 build first 6" "51 review first 4" "51 review first 8"]
+      let job = usage-job 1 {
+        followups: [(usage-followup 3 1 fix) (usage-followup 5 1 owner) (usage-followup 9 1 conflict) (usage-followup 10 1 nudge)]
+      }
+      assert equal (steps-of $job | where $it =~ build) ["1 build first 2" "1 build fix 6" "1 build conflict open"]
+    }}
+    {name: "job-steps: a later start has the kind of what called for it, and a rethink is one of its own", run: {||
+      let later = {|start, changes|
+        let job = usage-job 1 {followups: []}
+        steps-of ($job | merge {
+          dispatches: ($job.dispatches | append (usage-start 10 ctx_2 $start))
+          reports: ($job.reports | append (usage-report 12 ctx_2 3 {role: ($start.role? | default implement)}))
+        } | merge $changes) | last
+      }
+      let review = {|verdict| {
+        reports: [(usage-report 2 ctx_1 1) (usage-report 4 rev_1 51 {role: review, verdict: $verdict}) (usage-report 12 ctx_2 3)]
+      } }
+      assert equal (do $later {} (do $review changes)) "3 build fix 12"
+      assert equal (do $later {} (do $review pass)) "3 build polish 12"
+      assert equal (do $later {} (do $review block)) "3 build restart 12"
+      assert equal (do $later {} (do $review pass | insert notes [{order: 9}])) "3 build owner 12"
+      assert equal (do $later {role: plan, row: rethink} {}) "3 plan rethink 12"
+      assert equal (do $later {role: plan, row: job} {}) "3 plan first 12"
+      assert equal (do $later {role: review, row: deep} {followups: [(usage-followup 5 1 conflict)]}) "3 review conflict 12"
+      assert equal (do $later {retry_of: ctx_1} {followups: [(usage-followup 5 1 checks)]}) "3 build checks 12"
+    }}
+    {name: "job-steps: a report that names no session tells no step, and the next one keeps its kind", run: {||
+      let job = usage-job 1
+      let unnamed = $job | update reports {|all| $all.reports | update 0.session none }
+      assert equal (steps-of $unnamed) ["1 build fix 6" "51 review first 4" "51 review fix 8"]
+      assert equal (job-steps (usage-job 1 {dispatches: [], followups: [], reports: []})) []
+    }}
+    {name: "usage-lines: the tokens are split by the time of each report, and the shares add up", run: {||
+      let rows = [
+        (usage-response 1 1.5 300) (usage-response 1 2 100) (usage-response 1 5.5 150) (usage-response 1 6.5 50)
+        (usage-response 51 3.5 200) (usage-response 51 7.5 200)
+      ]
+      assert equal (usage-lines [(usage-job 1)] {rows: $rows, lead_rows: [], snapshot: $snapshot}) [
+        "Usage by role: build 60%, review 40%." "Rework: 40% of the jobs' usage (fix 40%)."
+      ]
+      let lead_rows = [(usage-response 9 1 1000)]
+      assert equal (usage-lines [(usage-job 1)] {rows: $rows, lead_rows: $lead_rows, snapshot: $snapshot}) [
+        "Usage by role: lead chats 50%, build 30%, review 20%." "Rework: 40% of the jobs' usage (fix 40%)."
+      ]
+      let untimed = $rows | update timestamp null
+      assert equal (usage-lines [(usage-job 1)] {rows: $untimed, lead_rows: [], snapshot: $snapshot} | last) "Rework: 0% of the jobs' usage."
+    }}
+    {name: "usage-lines: a share that rounds to 0 is left out, and rethinks are told apart from the rework", run: {||
+      let job = usage-job 1
+      let rethought = $job | merge {
+        dispatches: ($job.dispatches | append (usage-start 9 plan_1 {role: plan, row: rethink}))
+        followups: ($job.followups | append (usage-followup 11 1 conflict))
+        reports: ($job.reports ++ [(usage-report 10 plan_1 3 {role: plan}) (usage-report 12 ctx_1 1)])
+      }
+      let rows = [
+        (usage-response 1 1.5 7000) (usage-response 1 5.5 1000) (usage-response 1 11.5 30) (usage-response 51 3.5 1470) (usage-response 3 9.5 500)
+      ]
+      assert equal (usage-lines [$rethought] {rows: $rows, lead_rows: [], snapshot: $snapshot}) [
+        "Usage by role: build 80%, review 15%, plan 5%." "Rework: 10% of the jobs' usage (fix 10%); rethinks 5%."
+      ]
+    }}
+    {name: "usage-lines: Fable counts as often as the cost proxy counts it, and a model with no price not at all", run: {||
+      let rows = [
+        (usage-response 1 1.5 900) (usage-response 51 3.5 100 | update model claude-fable-test) (usage-response 51 3.6 9000 | update model mystery)
+      ]
+      assert equal (usage-lines [(usage-job 1)] {rows: $rows, lead_rows: [], snapshot: $snapshot} | first) "Usage by role: build 60%, review 40%."
+    }}
+    {name: "usage-lines: the three largest jobs are named with their asks, once two jobs closed", run: {||
+      let ask = ask-of e5 $MONDAY
+      let jobs = [(usage-job 1) (usage-job 2 {asks: [$ask]}) (usage-job 3 {asks: [$ask $ask]}) (usage-job 4)]
+      let rows = [(usage-response 1 1 100) (usage-response 2 1 400) (usage-response 3 1 300) (usage-response 4 1 200)]
+      let largest = {|jobs, rows| usage-lines $jobs {rows: $rows, lead_rows: [], snapshot: $snapshot} | get -o 2 }
+      assert equal (do $largest $jobs $rows) "Largest: item 2 40% (1 ask), item 3 30% (2 asks), item 4 20% (0 asks)."
+      assert equal (do $largest ($jobs | first 2) ($rows | first 1)) "Largest: item 1 100% (0 asks)."
+      assert equal (do $largest ($jobs | first 1) ($rows | first 1)) null
+    }}
+    {name: "usage-lines: no job, or no tokens of one, adds no line; the week's lines hold them after its first", run: {||
+      let lead_rows = [(usage-response 9 1 1000)]
+      assert equal (usage-lines [] {rows: [], lead_rows: $lead_rows, snapshot: $snapshot}) []
+      assert equal (usage-lines [(usage-job 1)] {rows: [], lead_rows: $lead_rows, snapshot: $snapshot}) []
+      assert equal (usage-lines [(usage-job 1)] {rows: [(usage-response 1 1 0)], lead_rows: $lead_rows, snapshot: $snapshot}) []
+      let facts = digest-facts {now: $MONDAY, usage_lines: ["Usage by role: build 100%."], fit: {lines: ["Routing-fit 2026-W03: 0 flags."]}}
+      let lines = (digest-lines $facts {digest_at: null}).lines
+      let place = $lines | enumerate | where {|entry| $entry.item starts-with "This week:" } | first | get index
+      assert equal ($lines | skip ($place + 1) | first 2) ["Usage by role: build 100%." "Routing-fit 2026-W03: 0 flags."]
+    }}
+    {name: "project-folder: every character but a letter or a digit becomes a dash", run: {||
+      assert str contains (project-folder "/home/dev_1/.orca/bots/pallas") "-home-dev-1--orca-bots-pallas"
+    }}
+    {name: "digest: the first digest of a week tells where the usage went, with the lead's chats inside the 7 days", run: {||
+      let texts = [
+        "FACTORY job repo=octo-dev/widgets issue=none login=octo-dev previous=none kind=change"
+        "FACTORY dispatch k=1 role=implement row=routine model=opus effort=high dispatch=ctx_1 task=task_1 worktree=id:tree-1 created=yes state=ready lenses=none dropped=none need_ran=no fallback=none stopped=none retry_of=none"
+        $"FACTORY report k=1 role=implement f=0 outcome=done class=ok risk=none assumptions=1 lenses=none session=(session-id 1) path=C:/work/report.md dispatch=ctx_1"
+        "FACTORY closed how=merged"
+      ]
+      let link = {kind: dispatch, ref: ctx_1, latest: null, state: null, active: null, report: null}
+      let line = {|id, at, output|
+        {
+          type: assistant, timestamp: (time-text $at), requestId: $"req-($id)", effort: high
+          message: {id: $"msg-($id)", model: claude-opus-test, usage: {input_tokens: 0, output_tokens: $output}}
+        }
+      }
+      let options = {
+        answers: (digest-answers {} {"7": {closed_at: ($MONDAY - 1day), texts: $texts, links: [$link]}})
+        snapshot: {prices: $FIT_PRICES, rates: {fable_weight: 3}, aliases: $FIT_ALIASES}, state_files: {"upkeep/digest.json": {}}
+        transcripts: {(session-id 1): [(do $line 1 ($MONDAY - 1day) 3000)], (session-id 2): [(do $line 2 ($MONDAY - 1day) 9000)]}
+        lead_transcripts: {(session-id 3): [(do $line 3 ($MONDAY - 1day) 1000) (do $line 4 ($MONDAY - 9day) 5000)]}
+      }
+      let lines = {|run| $run.printed.0.lines | where {|line| $line =~ '^(Usage|Rework|Largest)' } }
+      let shown = run-digest [digest "--dry-run" "--now" (time-text $MONDAY)] $options
+      assert equal (do $lines $shown) ["Usage by role: build 75%, lead chats 25%." "Rework: 0% of the jobs' usage."] $shown.stderr
+      let alone = run-digest [digest "--dry-run" "--now" (time-text $MONDAY)] ($options | reject lead_transcripts)
+      assert equal (do $lines $alone | first) "Usage by role: build 100%." $alone.stderr
+      let later = run-digest [digest "--dry-run"] ($options | update state_files {"upkeep/digest.json": {digest_at: $LAST_DIGEST}})
+      assert equal (do $lines $later) [] $later.stderr
+    }}
+  ]
 }
 
 def fit-cases []: nothing -> list<any> {
@@ -2121,7 +2331,7 @@ def main [] {
   $env.CASE_FOLDERS = $folder
   $env.REAL_GIT_EXEC_PATH = ^git --exec-path | str trim
 
-  let cases = [(helper-cases) (routing-cases) (detect-cases) (weekly-cases) (digest-cases) (fit-cases)] | flatten
+  let cases = [(helper-cases) (routing-cases) (detect-cases) (weekly-cases) (digest-cases) (usage-cases) (fit-cases)] | flatten
   let failures = $cases | par-each --keep-order {|case|
     try { do $case.run; null } catch {|problem| {name: $case.name, problem: ($problem.rendered? | default $problem.msg)} }
   } | compact

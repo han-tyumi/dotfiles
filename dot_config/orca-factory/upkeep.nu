@@ -53,6 +53,9 @@ const EMPTY_DETECTOR = {last_run: null, last_error: null, consecutive_errors: 0,
 # counts, when the last digest was posted and what it showed of the weekly hold and red CI.
 const EMPTY_DIGEST = {last_run: null, last_error: null, consecutive_errors: 0, digest_at: null, weekly_hold: false, red: []}
 
+# How long the copies of a job's reports are kept after its item closed.
+const REPORTS_KEPT = 90day
+
 # The standing item the digest is posted on.
 const DIGEST_TITLE = "Factory digest"
 
@@ -591,10 +594,13 @@ def state-records [context: record, folder: string]: nothing -> record {
   {records: $records, failures: $failures}
 }
 
-# The routing-fit of the first digest of a week, as {fit, error}: `routing-fit`'s result, read
+# The weekly reading of the first digest of a week, as {fit, usage_lines, failures}:
+# `routing-fit`'s result, or null, and what `usage-lines` returns for the week's jobs, read
 # from the jobs closed in the 28 days before `facts.now` and on or after the time in
 # `<state>/routing-fit/from` when that file exists, and from one read of the transcripts of
-# the week's jobs' sessions and of every session whose file changed in the 7 days.
+# the week's jobs' sessions and of every session whose file changed in the 7 days. The lead's
+# chats are the sessions among the latter that ran in the bot's own folder. Usage that cannot
+# be told leaves the routing-fit whole.
 def read-fit [context: record, facts: record]: nothing -> record {
   try {
     let now = $facts.now
@@ -626,8 +632,16 @@ def read-fit [context: record, facts: record]: nothing -> record {
       fable_point: $context.policy.rates?.fable_point?, earlier: $earlier
       from: $from, file: (if $context.dry_run { null } else { $"($folder)/($week).md" })
     }
-    {fit: ($fit | insert week $week), error: null}
-  } catch {|problem| {fit: null, error: ($problem.msg | one-line)} }
+    let usage = try {
+      let lead_folder = project-folder $"~/.orca/bots/($context.policy.factory.bot_folder)"
+      let lead_sessions = $changed | where {|file| ($file.name | path dirname | path basename) == $lead_folder } | each {|file|
+        $file.name | path parse | get stem
+      }
+      let lead_rows = $in_window | where {|row| $row.session in $lead_sessions and $row.session not-in $job_sessions }
+      {lines: (usage-lines $week_jobs {rows: $job_rows, lead_rows: $lead_rows, snapshot: (read-snapshot $context.routing)}), failures: []}
+    } catch {|problem| {lines: [], failures: [$"digest: usage: ($problem.msg | one-line)"]} }
+    {fit: ($fit | insert week $week), usage_lines: $usage.lines, failures: $usage.failures}
+  } catch {|problem| {fit: null, usage_lines: [], failures: [$"digest: routing-fit: ($problem.msg | one-line)"]} }
 }
 
 # Saves a week's routing-fit as `<state>/routing-fit/<yyyy>-W<ww>.md`, the table, and `.json`,
@@ -640,9 +654,28 @@ def save-fit [context: record, fit: record] {
   {flags: $fit.flags, footer: $fit.footer} | to json | save --force --raw $"($folder)/($fit.week).json"
 }
 
-# What the digest reads, as {facts, failures}: the facts `digest-lines` takes, and what could
-# not be read but leaves the digest whole. The bot's jobs are read whole or the digest fails.
-# With `with_fit`, the first digest of a week also reads the routing-fit and saves its files.
+# Removes the kept reports of each item closed for longer than `REPORTS_KEPT`: the folders under
+# `<state>/reports/` named after an item. A folder changed since then is of no such item, and
+# is passed over without asking Orca. An item that cannot be read keeps its reports.
+def prune-reports [context: record, now: datetime] {
+  let root = $"($context.state)/reports"
+  if not ($root | path exists) { return }
+  let closed_before = $now - $REPORTS_KEPT
+  let folders = ls $root | where {|entry| $entry.type == "dir" and $entry.modified < $closed_before } | get name | path basename
+  for number in ($folders | where {|name| $name =~ '^[1-9][0-9]*$' }) {
+    try {
+      let item = read-item $context.orca ($number | into int)
+      if $item.status not-in [done canceled] or $item.closed_at == null or $item.closed_at >= $closed_before { continue }
+      let folder = $"($root)/($number)"
+      if $context.dry_run { print --stderr $"Would remove ($folder)." } else { rm --recursive --force $folder }
+    } catch {|problem| print --stderr $"The reports of item ($number) were kept: ($problem.msg | one-line)" }
+  }
+}
+
+# What the digest reads, as {facts, failures, is_first_of_week}: the facts `digest-lines` takes,
+# and what could not be read but leaves the digest whole. The bot's jobs are read whole or the
+# digest fails. With `with_fit`, the first digest of a week also reads the routing-fit and saves
+# its files; `is_first_of_week` says so.
 def digest-facts [context: record, facts: record]: nothing -> record {
   let now = $facts.now
   let since = try { $facts.last.digest_at | into datetime } catch { null }
@@ -656,11 +689,11 @@ def digest-facts [context: record, facts: record]: nothing -> record {
 
   # Nothing writes `<state>/tags/` until the lenses are built; the reader waits for them.
   let tags = state-records $context tags
-  let fit = if $is_fit_week { read-fit $context {now: $now, jobs: $read_jobs} } else { {fit: null, error: null} }
-  let fit_error = if $fit.fit == null { $fit.error } else {
-    try { save-fit $context $fit.fit; null } catch {|problem| $problem.msg | one-line }
+  let fit = if $is_fit_week { read-fit $context {now: $now, jobs: $read_jobs} } else { {fit: null, usage_lines: [], failures: []} }
+  let unsaved = if $fit.fit == null { [] } else {
+    try { save-fit $context $fit.fit; [] } catch {|problem| [$"digest: routing-fit: ($problem.msg | one-line)"] }
   }
-  mut failures = $health.failures ++ $tags.failures ++ (if $fit_error != null { [$"digest: routing-fit: ($fit_error)"] } else { [] })
+  mut failures = $health.failures ++ $tags.failures ++ $fit.failures ++ $unsaved
   mut findings = []
   mut counts: any = null
   for kind in $DETECTORS {
@@ -702,9 +735,10 @@ def digest-facts [context: record, facts: record]: nothing -> record {
       now: $now, jobs: $jobs, health: ($health.records | get read), findings: $findings, heads: $heads, counts: $counts
       usage: (usage-facts $context $now), tags: $reviews
       path_tags: ($context.policy.path_tags? | default {} | columns), lens_extra: $lens_extra
-      fable_point: $context.policy.rates?.fable_point?, fit: $fit.fit
+      fable_point: $context.policy.rates?.fable_point?, fit: $fit.fit, usage_lines: $fit.usage_lines
     }
     failures: $failures
+    is_first_of_week: $is_fit_week
   }
 }
 
@@ -759,6 +793,7 @@ def save-digest [context: record, run: record] {
 # whole. It prints how many lines it posted; a dry run prints the lines. The first digest of an
 # ISO week adds the routing-fit's lines and, outside a dry run, saves its table and flags under
 # `<state>/routing-fit/`, even when the post then fails; a dry run prints the table on stderr.
+# Once posted, it also removes the kept reports of items closed for longer than `REPORTS_KEPT`.
 def "main digest" [
   --check
   --now: string  # The time the digest is written at, by default now; for a test or a trial. A time later than the clock needs --dry-run.
@@ -814,6 +849,7 @@ def "main digest" [
   let kept = $ran | merge $digest.keep | upsert digest_at (time-text $digest_at)
   save-digest $context {record: $kept, failures: $read.failures, is_clean: true}
   do $shown {posted: (not $dry_run), item: $posted.item, lines: (if $dry_run { $digest.lines } else { $digest.lines | length })}
+  if $read.is_first_of_week { prune-reports $context $at }
 }
 
 def "main hold" [] {

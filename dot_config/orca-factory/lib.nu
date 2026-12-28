@@ -2873,10 +2873,11 @@ export def is-week-first [since: any, now: datetime]: nothing -> bool {
   $since == null or $since < (week-start $now)
 }
 
-# The weekly lines of the 7 days before `facts.now`: the flow of the jobs closed in them, the
-# routing-fit lines when `facts.fit` holds `routing-fit`'s result, the lenses the reviews ran and
-# dropped, and the tags that no review named. `facts` is what `digest-lines` takes. Nothing
-# writes `<state>/tags/` until the lenses are built, so the tag line waits for them.
+# The weekly lines of the 7 days before `facts.now`: the flow of the jobs closed in them, where
+# their usage went (`facts.usage_lines`), the routing-fit lines when `facts.fit` holds
+# `routing-fit`'s result, the lenses the reviews ran and dropped, and the tags that no review
+# named. `facts` is what `digest-lines` takes. Nothing writes `<state>/tags/` until the lenses
+# are built, so the tag line waits for them.
 def week-lines [facts: record]: nothing -> list<string> {
   let week_start = $facts.now - 7day
   let closed = $facts.jobs | where {|job| $job.closed and $job.closed_at != null and $job.closed_at >= $week_start }
@@ -2897,7 +2898,7 @@ def week-lines [facts: record]: nothing -> list<string> {
   mut lines = [
     $"This week: ($closed | length) jobs closed, ($merged | length) merged, ($median), ($fix_rounds) fix rounds, ($asks) asks raised."
   ]
-  $lines = $lines ++ ($facts.fit?.lines? | default [])
+  $lines = $lines ++ ($facts.usage_lines? | default []) ++ ($facts.fit?.lines? | default [])
   let briefs = $facts.jobs | each {|job|
     ($job.dispatches | where {|dispatch| $dispatch.role? == "review" }) ++ ($job.followups | where {|followup| $followup.to? == "review" and $followup.lenses? != null })
   } | flatten | where {|brief| $brief.at >= $week_start }
@@ -3039,6 +3040,147 @@ export def job-starts [job: record]: nothing -> list<any> {
 # A whole-number percent, or a dash for none of none.
 def share-text [part: number, whole: number]: nothing -> string {
   if $whole == 0 { "-" } else { $"(($part * 100 / $whole) | math round)%" }
+}
+
+# The part of a job's usage that each role's work counts for.
+const USAGE_PARTS = {plan: plan, implement: build, investigate: build, review: review}
+
+# How the usage lines name each kind of step after a role's first pass. `rereview` is a review
+# again with no builder's round before it, and `restart` a new worker that no review and no words
+# of the owner's called for.
+const REWORK_NAMES = {
+  fix: "fix", polish: "polish", checks: "checks", conflict: "conflict", dod: "definition of done", owner: "your changes"
+  rereview: "re-reviews", restart: "restarts"
+}
+
+# What each start and each follow-up of a job began, oldest first, as {order, dispatch, role,
+# kind}: `first` for a role's first pass, `rethink`, or a key of `REWORK_NAMES`. A review after
+# the first has the kind of the builder's round it judges, and a retry that of the start it
+# retries. A new implementer stands in for a follow-up when a review's findings or the owner's
+# words came last. A follow-up that only asks for a report again begins nothing.
+def job-rounds [job: record]: nothing -> list<any> {
+  let reports = $job.reports ++ ($job.unconfirmed? | default []) | sort-by order
+  let starts = $job.dispatches | each {|start| {order: $start.order, start: $start, followup: null} }
+  let sent = $job.followups | where kind not-in [header nudge] | each {|followup|
+    let start = $job.dispatches | where k == $followup.k | get -o 0
+    if $start != null { {order: $followup.order, start: $start, followup: $followup.kind} }
+  } | compact
+  mut rounds = []
+  for brief in ($starts ++ $sent | sort-by order) {
+    let start = $brief.start
+    let built = $rounds | where role == "implement" | last | get -o kind | default first
+    let review_again = if $built == "first" { "rereview" } else { $built }
+    let retried = $rounds | where dispatch == $start.retry_of? | last
+    let before = $reports | where order < $brief.order
+    let kind = if $brief.followup == "rereview" { $review_again } else if $brief.followup != null {
+      $brief.followup
+    } else if $retried != null { $retried.kind } else if $start.row? == "rethink" { "rethink" } else if $start.role not-in $before.role? {
+      "first"
+    } else if $start.role == "review" { $review_again } else if $start.role != "implement" { "restart" } else {
+      let newest = $before | last
+      if ($job.notes? | default [] | any {|note| $note.order > $newest.order }) { "owner" } else {
+        match [$newest.role $newest.verdict?] { [review changes] => "fix", [review pass] => "polish", _ => "restart" }
+      }
+    }
+    $rounds = $rounds | append {order: $brief.order, dispatch: $start.dispatch, role: $start.role, kind: $kind}
+  }
+  $rounds
+}
+
+# The steps of a job's sessions, each {session, until, part, kind}: `until` is when the report
+# that closed the step was recorded, or null for work that no report closed, `part` one of
+# `USAGE_PARTS`, and `kind` that of `job-rounds`. The steps of one session are in order.
+export def job-steps [job: record]: nothing -> list<any> {
+  let rounds = job-rounds $job
+  let reports = $job.reports ++ ($job.unconfirmed? | default []) | sort-by order
+  $job.dispatches | each {|start|
+    let own = $rounds | where dispatch == $start.dispatch
+    let part = $USAGE_PARTS | get -o $start.role | default $start.role
+    mut kind = $own | first | get kind
+    mut last_order = $start.order
+    mut session: any = null
+    mut steps = []
+    for report in ($reports | where {|report| $report.dispatch? == $start.dispatch }) {
+      let after = $last_order
+      $kind = $own | where order > $after and order < $report.order | get -o 0.kind | default $kind
+      $last_order = $report.order
+      if $report.session? in [null none] { continue }
+      $session = $report.session
+      $steps = $steps | append {session: $session, until: $report.at, part: $part, kind: $kind}
+    }
+    let after = $last_order
+    let open_kind = $own | where order > $after | get -o 0.kind
+    if $session != null and $open_kind != null {
+      $steps = $steps | append {session: $session, until: null, part: $part, kind: $open_kind}
+    }
+    $steps
+  } | flatten
+}
+
+# The step of a session that a response is part of: the first that ended no earlier than it, else
+# the last. A response with no time counts for the first step.
+def step-at [steps: list<any>, timestamp: any]: nothing -> record {
+  let at = text-time $timestamp
+  if $at == null { return ($steps | first) }
+  $steps | where {|step| $step.until == null or $step.until >= $at } | get -o 0 | default ($steps | last)
+}
+
+# The shares of a whole as `<name> <percent>`, largest first, without those that round to 0.
+# `parts` are {name, dollars}, and a name's parts are added together.
+def share-words [parts: list<any>, whole: number]: nothing -> list<string> {
+  if ($parts | is-empty) { return [] }
+  $parts | group-by name | items {|name, own| {name: $name, dollars: ($own | get dollars | math sum)} }
+  | where {|part| ($part.dollars * 100 / $whole | math round) > 0 } | sort-by dollars --reverse
+  | each {|part| $"($part.name) (share-text $part.dollars $whole)" }
+}
+
+# Where the usage of some closed jobs went, as at most three lines for the digest: the share of
+# each role and of the lead's chats, the share of the work after each role's first pass, and the
+# largest jobs. `jobs` are their states, and `facts` is {rows, lead_rows, snapshot}: the
+# `read-transcripts` rows of the jobs' sessions, those of the lead's chats, and the Snapshot.
+#
+# A share is one of the cost proxy that `routing-fit` weighs a row with, and no line holds an
+# amount. A sum of a model that the Snapshot does not price is left out. Only the first line
+# counts the lead's chats: the shares of the other two are of the jobs' own usage.
+export def usage-lines [jobs: list<any>, facts: record]: nothing -> list<string> {
+  let steps = $jobs | each {|job| job-steps $job | each {|step| $step | insert item $job.item } } | flatten
+  if ($steps | is-empty) or ($facts.rows | is-empty) { return [] }
+  let rows_by_session = $facts.rows | group-by session
+
+  # A step's label in place of the session makes `sum-tokens` sum each step apart.
+  let labelled = $steps | group-by session | items {|session, own|
+    $rows_by_session | get -o $session | default [] | each {|row|
+      let step = step-at $own $row.timestamp?
+      $row | update session $"($step.item)|($step.part)|($step.kind)"
+    }
+  } | flatten
+  let sums = sum-tokens ($labelled ++ ($facts.lead_rows | update session "|lead chats|")) | each {|sum|
+    let label = $sum.session | split row "|"
+    {item: $label.0, name: $label.1, kind: $label.2, dollars: (sum-dollars $sum $facts.snapshot --weighted)}
+  } | where dollars != null
+  let job_sums = $sums | where item != ""
+  let whole = $job_sums | get dollars | append 0 | math sum
+  if $whole == 0 { return [] }
+
+  let rework = $job_sums | where kind in $REWORK_NAMES | each {|sum| {name: ($REWORK_NAMES | get $sum.kind), dollars: $sum.dollars} }
+  let kinds = share-words $rework $whole
+  let rethinks = share-words ($job_sums | where kind == "rethink" | update name "rethinks") $whole
+  let rework_share = share-text ($rework | get dollars | append 0 | math sum) $whole
+  let by_kind = if $kinds == [] { "" } else { $" \(($kinds | str join ', ')\)" }
+  let after_first = [$"Rework: ($rework_share) of the jobs' usage($by_kind)" ...$rethinks] | str join "; "
+  let lines = [$"Usage by role: (share-words $sums ($sums | get dollars | math sum) | str join ', ')." $"($after_first)."]
+  if ($jobs | length) < 2 { return $lines }
+  let largest = $jobs | each {|job|
+    let own = $job_sums | where item == $"($job.item)" | update name $"item ($job.item)"
+    let asks = $job.asks | length
+    {dollars: ($own | get dollars | append 0 | math sum), words: (share-words $own $whole), asks: $"($asks) ask(if $asks != 1 { 's' })"}
+  } | where words != [] | sort-by dollars --reverse | first 3 | each {|job| $"($job.words.0) \(($job.asks)\)" }
+  $lines | append $"Largest: ($largest | str join ', ')."
+}
+
+# The name of the folder that holds Claude Code's transcripts of the sessions in a folder.
+export def project-folder [folder: string]: nothing -> string {
+  $folder | path expand | str replace --all --regex '[^A-Za-z0-9]' '-'
 }
 
 def dollars-text [dollars: any]: nothing -> string {
@@ -3255,7 +3397,8 @@ def fit-line [flag: string]: nothing -> string {
 # gives it or null when it could not be read; the two counts (`counts` of the `pins` file, or
 # null); `usage-gate`'s record; the reviews of `<state>/tags/`, each {repo, at, matched,
 # extra}; the policy's `[path_tags]` names, each repo's `lens_extra` names by repo, and
-# `rates.fable_point`; and `fit`, `routing-fit`'s result or null. `usage` may carry
+# `rates.fable_point`; `fit`, `routing-fit`'s result or null; and `usage_lines`, what
+# `usage-lines` returns. `usage` may carry
 # `is_known` false: its weekly reading has no reset time and has gone stale, and the hold
 # stays as `last` had it. `last` is what
 # `<state>/upkeep/digest.json` holds: {digest_at, weekly_hold, red}.
