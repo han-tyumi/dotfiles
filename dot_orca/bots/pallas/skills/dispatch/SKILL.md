@@ -85,6 +85,7 @@ Other wakes (first matching row):
 | A bug with no known cause, or a "why" question | investigate, `any` |
 | Mechanical: rename, typo, formatting, bump | implement, `trivial` |
 | Writing or rewording docs or prose, beyond a typo | implement, `routine` |
+| Well specified but large: more than about ten separate changes, or more than one module | implement, `standard` |
 | Well specified, one module | implement, `routine` |
 | Anything else, from an ordinary change to unclear scope, architecture or more than one PR (the planner checks the request before anything is built) | plan, `job` |
 
