@@ -802,6 +802,15 @@ def state-cases []: nothing -> list<any> {
     ["reviews, after a conflict update and a new implementer" [
       ...$to_conflict $conflict "dispatch k=3 role=implement row=standard" $rereview
     ] reviews 2]
+    ["reviews, after the owner's words and a conflict update" [
+      ...$to_conflict $note "followup n=1 kind=owner to=implement k=1" ($conflict | str replace n=1 n=2) ($rereview | str replace n=2 n=3)
+    ] reviews 2]
+    ["reviews, after a round of findings and a conflict update" [
+      ...$to_conflict "followup n=1 kind=fix to=implement k=1" ($conflict | str replace n=1 n=2) ($rereview | str replace n=2 n=3)
+    ] reviews 2]
+    ["reviews, after a round of smaller findings and a conflict update" [
+      ...$to_conflict "followup n=1 kind=polish to=implement k=1" ($conflict | str replace n=1 n=2) ($rereview | str replace n=2 n=3)
+    ] reviews 2]
     ["waits" ["wait n=1" "wait n=2"] waits 2]
     ["waits, one of them written twice" ["wait n=1 by=9:00" "wait n=1 by=9:00"] waits 1]
     ["waits, with one number for two" ["wait n=1 by=9:00" "wait n=1 by=9:10"] waits 2]
@@ -2262,6 +2271,8 @@ def carry-cases []: nothing -> list<any> {
     ["two updates before one review" [...$agreed $UPDATING $UPDATED ...$at_third] ($CARRYING | update pr.head $third_sha)]
     ["a merge ask at the new head" [...$agreed ...$CARRIED {ask: merge, fields: $"sha=($NEW_SHA)"}] $CARRYING]
     ["changes asked for before it" [...$agreed ...$CARRIED] ($CARRYING | insert pr.reviews [(approval {state: CHANGES_REQUESTED, at: $START})])]
+    ["words of the owner's from before it" [...$PASSED {note: "Hold on."} $ask {answer: Approve} ...$CARRIED] $CARRYING]
+    ["earlier work that was reported" [...$PASSED "followup n=3 kind=dod to=implement k=1" $"report k=1 f=3 role=implement head=($SHA)" $ask {answer: Approve} ...$CARRIED] $CARRYING]
   ] | each-case "land-decision carries an approval over" {|case|
     assert equal (do $decide $case.steps $case.options) $carried
   }
@@ -2288,11 +2299,67 @@ def carry-cases []: nothing -> list<any> {
     ["another ask" [...(asked with-you Resume) ...$CARRIED]]
     ["another ask that is open" [...$CARRIED {ask: with-you}]]
     ["a merge that GitHub refused" [...(asked merge-refused "Try again") ...$CARRIED]]
+    ["a second reply to its ask" [{answer: "Wait, not yet", asks_ago: 0} ...$CARRIED]]
+    ["a second reply to its ask, during the update" [$UPDATING $UPDATED {answer: "Wait, not yet", asks_ago: 0} $LOOKING_AGAIN $PASSED_AGAIN]]
+    ["a second reply to its ask, after the update" [...$CARRIED {answer: "Wait, not yet", asks_ago: 0}]]
+    ["a plain comment of the owner's" [{note: "Hold on, not yet."} ...$CARRIED]]
+    ["a plain comment of the owner's, after the update" [...$CARRIED {note: "Hold on, not yet."}]]
+    ["a second update that nobody reported" [$UPDATING $UPDATED "followup n=3 kind=conflict to=implement k=1" "followup n=4 kind=rereview to=review k=2" $PASSED_AGAIN]]
     ["other words on a merge ask" [...$CARRIED ...(asked merge "Tell me more" $"sha=($NEW_SHA)")]]
   ] | each-case "land-decision takes an approval back after" {|case|
     assert equal (do $decide [...$agreed ...$case.steps] $CARRYING) $raised
   }
-  $kept ++ $lost ++ [
+
+  # The approval comes after the work was sent, and before or without its report.
+  let unreported = [
+    [name brief];
+    ["the owner's words" [$NOTE "followup n=3 kind=owner to=implement k=1"]]
+    ["a round of smaller findings" ["followup n=3 kind=polish to=implement k=1"]]
+  ] | each-case "land-decision: an approval does not carry work that was under way for" {|case|
+    let sent = [...$PASSED $ask ...$case.brief]
+    assert equal (do $decide [...$sent {answer: Approve} ...$CARRIED] $CARRYING) $raised
+    let sent_at = build-item $sent | get events | last | get at
+    assert equal (do $decide [...$sent ...$CARRIED] ($on_github | update pr.reviews.0.at $sent_at)) $raised
+    let reported = [...$sent $"report k=1 f=3 role=implement head=($third_sha)" {answer: Approve} ...$CARRIED]
+    assert equal (do $decide $reported $CARRYING) $raised
+  }
+
+  let unmoved = [$UPDATING $"report k=1 f=1 role=implement head=($SHA)"]
+  let looked_again = [...$unmoved $LOOKING_AGAIN $"report k=2 f=2 role=review verdict=pass sha=($SHA)"]
+  let same_head = [
+    [name since];
+    ["with no new review" $unmoved]
+    ["that was reviewed again" $looked_again]
+  ] | each-case "land-decision: an approval holds through an update that moved nothing" {|case|
+    let steps = [...$agreed ...$case.since]
+    let options = {row: $CARRYING.row}
+    let on_github = {row: $CARRYING.row, pr: {reviews: [(approval {at: $approved_at})]}}
+    assert equal (do $decide $steps $options) ($carried | update carried null)
+    assert equal (do $decide [...$PASSED ...$case.since] $on_github) {decision: merge, approved: github, carried: null}
+    assert equal (next-of $steps $options) {action: land}
+    assert equal (do $decide $steps {}) $raised
+    assert equal (do $decide [...$PASSED ...$case.since] ($on_github | reject row)) $raised
+  }
+  let same_head_lost = [
+    [name since];
+    ["an update still under way" [$UPDATING]]
+    ["a second update still under way" [...$unmoved "followup n=3 kind=conflict to=implement k=1"]]
+    ["a review still under way" [...$unmoved $LOOKING_AGAIN]]
+    ["an update that went to another head and back" [$UPDATING $UPDATED ...$looked_again]]
+    ["a nit in the new review" [...($looked_again | drop 1) $"($looked_again | last) nit=1"]]
+    ["a comment of the owner's" [...$unmoved {note: "Hold on."}]]
+  ] | each-case "land-decision takes an approval back at its own head after" {|case|
+    assert equal (do $decide [...$agreed ...$case.since] {row: $CARRYING.row}).approved null
+  }
+  $kept ++ $lost ++ $unreported ++ $same_head ++ $same_head_lost ++ [
+    {name: "land-decision: an update that Orca does not bear out carries no approval", run: {||
+      let steps = [...$agreed ...$CARRIED]
+      let sent = {ctx_1: (job-report implement {Head: $third_sha})}
+      let state = build-state $steps --row $CARRYING.row --extra (links-with $steps $sent)
+      assert equal ($state.unconfirmed | get role) [implement]
+      assert equal (do $decide $steps ($CARRYING | insert sent $sent)) $raised
+      assert equal (do $decide [...$PASSED ...$CARRIED] ($on_github | insert sent $sent)) $raised
+    }}
     {name: "land-decision: an approval carries only in a repo that says so", run: {||
       let steps = [...$agreed ...$CARRIED]
       assert equal (do $decide $steps ($CARRYING | reject row)) $raised
@@ -2322,6 +2389,8 @@ def carry-cases []: nothing -> list<any> {
       assert equal (do $decide [...$agreed ...$CARRIED ...(asked merge "Do not merge" $"sha=($NEW_SHA)")] $CARRYING).decision declined
       assert equal (do $decide [...$agreed ...(asked merge "Do not merge" $"sha=($SHA)") ...$CARRIED] $CARRYING).decision declined
       assert equal (do $decide [...$agreed {answer: Stop, asks_ago: 0} ...$CARRIED] $CARRYING).decision declined
+      let agreed_later = [...$PASSED ...(asked merge "Do not merge" $"sha=($SHA)") $ask {answer: Approve} ...$CARRIED]
+      assert equal (do $decide $agreed_later $CARRYING) $carried
       let unreviewed = [...$agreed ...$CARRIED ...($at_third | first 2)]
       assert equal (land-of $unreviewed ($CARRYING | update pr.head $third_sha)) {
         decision: refuse, reason: "the pull request moved after its review"
@@ -4551,6 +4620,7 @@ def look-first-cases []: nothing -> list<any> {
 
 def followup-cases []: nothing -> list<any> {
   let failing = {checks: fail}
+  let conflicting = {mergeable: CONFLICTING}
   let send_again = ("Send it again. The file must begin with the FACTORY-REPORT header with every line your role file lists "
     + "(a review: `Findings`, `Ran`, and a `Lenses` answer for each lens this header names); every sha is the full 40 "
     + "characters; worker_done must carry `--report-path`.")
@@ -4559,7 +4629,7 @@ def followup-cases []: nothing -> list<any> {
     ["fix" implement {steps: $FAULTED} "dispatch:ctx_1 --item 12" $"Findings: `($REVIEW_REPORT)`. PR: `($PR_URL)`. Fix every finding: each `must`, `should` and `nit`. Leave a `should` or a `nit` only when its fix would be wrong or can't be made in this pull request yet. Give the reason under `## Left open` in your report and under `## Decisions` in the pull request's description, as for a `must` you believe is wrong: the reviewer judges it. Push what you changed, and report with the head as it is then. A finding left with its reason is no `Outcome: blocked`."]
     ["polish" implement {steps: $PASSED_WITH_SHOULD} "dispatch:ctx_1 --item 12" $"Your change passed its review. Findings: `($REVIEW_REPORT)`. PR: `($PR_URL)`. Fix every finding before your owner is asked to merge, each `should` and each `nit`, and change nothing else. Leave a `should` or a `nit` only when its fix would be wrong or can't be made in this pull request yet. Give the reason under `## Left open` in your report and under `## Decisions` in the pull request's description. Push what you changed, and report with the head as it is then. A finding left with its reason is no `Outcome: blocked`."]
     ["checks" implement {steps: $PASSED, pr: $failing} "dispatch:ctx_1 --item 12" $"These checks failed on `($PR_URL)`: `test`. Change only what makes them fail, push, and report with the new head. If a check's log cannot be read, or its cause is not in the repo, change nothing and report `Outcome: blocked`, with the reason in `Next`."]
-    ["conflict" implement {steps: $PASSED} "dispatch:ctx_1 --item 12" $"`($PR_URL)` conflicts with `main`. Merge `origin/main` into your branch, resolve, push, and report with the new head. Do not rebase."]
+    ["conflict" implement {steps: $PASSED, pr: $conflicting} "dispatch:ctx_1 --item 12" $"`($PR_URL)` conflicts with `main`. Merge `origin/main` into your branch, resolve, push, and report with the new head. Do not rebase."]
     ["rereview" review {steps: $PASSED} "dispatch:ctx_2 --item 12" $"PR: `($PR_URL)`. Branch: `fix-parser`. Fetch, review the head as it is now against your findings in `($REVIEW_REPORT)`, and report. For a finding that nothing was pushed for, judge the reason that the description's `## Decisions` gives."]
     ["header" review {steps: $REJECTED} "dispatch:ctx_2 --item 12" $"Your report was rejected: `sha`. `Head` and `Reviewed-sha` are the full 40 characters from `git rev-parse HEAD`. ($send_again)"]
     ["nudge" review {steps: $REVIEWED, states: {ctx_2: working}} "dispatch:ctx_2" "You stopped without worker_done. Continue, then report."]
@@ -4609,6 +4679,8 @@ def followup-cases []: nothing -> list<any> {
     ["a conflict without a pull request" (followup conflict implement) {steps: $IMPLEMENTING} 2 {refused: "The kind conflict needs a recorded pull request."}]
     ["a header without a rejected report" (followup header review) {steps: $REVIEWED} 2 {refused: "The kind header needs a rejected report."}]
     ["checks that fail no more" (followup checks implement) {steps: $PASSED} 6 {refused: $"No check fails on ($PR_URL) now."}]
+    ["a conflict that is gone" (followup conflict implement) {steps: $PASSED} 6 {refused: $"GitHub reports no conflict on ($PR_URL) now."}]
+    ["a conflict that GitHub is not sure of" (followup conflict implement) {steps: $PASSED, pr: {mergeable: UNKNOWN}} 6 {refused: $"GitHub reports no conflict on ($PR_URL) now."}]
     ["a worker that the item lost" (followup conflict implement) {steps: $PASSED, extra: {links: [$PR_LINK]}} 6 {refused: "The worker ctx_1 has ended or is lost, so nothing is sent to it."}]
   ] | each-case "followup refuses" {|case|
     let run = run-factory $case.arguments $case.options
@@ -4663,12 +4735,12 @@ def followup-cases []: nothing -> list<any> {
     }}
     {name: "followup: goes to the link's latest id with --item", run: {||
       let links = [[kind ref latest state]; [dispatch ctx_1 ctx_8 completed] [dispatch ctx_2 null completed]]
-      let run = run-factory (followup conflict implement) {steps: $PASSED, extra: {links: $links}}
+      let run = run-factory (followup conflict implement) {steps: $PASSED, extra: {links: $links}, pr: $conflicting}
       assert ($run.changes.0 starts-with "orca orchestration send --to dispatch:ctx_8 --item 12 --subject conflict 1 ")
     }}
     {name: "followup: goes to the role's newest worker", run: {||
       let steps = [...$IMPLEMENTING ...$ESCALATED $PR "report k=2 role=implement"]
-      let run = run-factory (followup conflict implement) {steps: $steps}
+      let run = run-factory (followup conflict implement) {steps: $steps, pr: $conflicting}
       assert ($run.changes.0 has " --to dispatch:ctx_2 --item 12 ")
       assert equal $run.printed.k 2
     }}
@@ -4704,7 +4776,7 @@ def followup-cases []: nothing -> list<any> {
     {name: "followup: Allow one more round raises fix, checks, conflict and reviews", run: {||
       for case in $raisable {
         let steps = [...$case.steps ...($again | update 0.fields $"cap=($case.cap)")]
-        assert-ended (run-factory (followup $case.kind $case.to) {steps: $steps, pr: $failing}) 0 {kind: $case.kind}
+        assert-ended (run-factory (followup $case.kind $case.to) {steps: $steps, pr: ($failing | merge $conflicting)}) 0 {kind: $case.kind}
       }
       for case in $fixed {
         let steps = [...$case.steps ...($again | update 0.fields $"cap=($case.cap)")]
@@ -4715,7 +4787,7 @@ def followup-cases []: nothing -> list<any> {
       let steps = [...$PASSED "followup n=1 kind=rereview to=review k=2" $PASS]
       for word in [follow_up reopened] {
         let answers = {"orca orchestration send": (accepted {delivery: $word, dispatchId: ctx_8})}
-        let run = run-factory (followup conflict implement) {steps: $steps, answers: $answers}
+        let run = run-factory (followup conflict implement) {steps: $steps, answers: $answers, pr: $conflicting}
         assert-ended $run 0 {n: 2, receipt: $word}
         assert equal (facts-written $run) [$"followup n=2 kind=conflict to=implement k=1 receipt=($word) fail=none"]
       }
@@ -4732,7 +4804,7 @@ def followup-cases []: nothing -> list<any> {
       let updated = [...$PASSED "followup n=1 kind=conflict to=implement k=1" $DONE]
       let run = run-factory (followup rereview review) {steps: $updated}
       assert-ended $run 0 {n: 2, kind: rereview}
-      assert equal (text-sent $run 2) $"PR: `($PR_URL)`. Branch: `fix-parser`. The pull request had conflicts with `main`, and the implementer was sent to resolve them. Fetch, judge only that update, and report: whether the conflicts were resolved so that what each side intended still holds, and whether anything changed beyond resolving them. Anything beyond that is a `must`. Raise no new finding, not even a `must`, on a part the update did not touch. Your findings in `($REVIEW_REPORT)` are handled as your role file says."
+      assert equal (text-sent $run 2) $"PR: `($PR_URL)`. Branch: `fix-parser`. The pull request had conflicts with `main`, and the implementer was sent to resolve them. Fetch, judge only that update, and report. It is everything from `($SHA)`, the commit you last judged, to the head, whoever committed it. Say whether the conflicts were resolved so that what each side intended still holds, and whether anything changed beyond merging `main` and resolving them. Anything beyond that is a `must`. Raise no new finding, not even a `must`, on a part the update did not touch. Your findings in `($REVIEW_REPORT)` are handled as your role file says."
 
       let checked = [...$updated "followup n=2 kind=checks to=implement k=1" $DONE]
       let judged = [...$updated "followup n=2 kind=rereview to=review k=2" $PASS]
@@ -4814,13 +4886,13 @@ def followup-cases []: nothing -> list<any> {
       assert equal (run-factory (followup nudge implement) $options).exit_code 6
       assert-ended (run-factory $RETRY_IMPLEMENT $options) 0 {k: 2}
     }}
-    {name: "followup: no kind but checks needs GitHub", run: {||
+    {name: "followup: a message to a worker needs no GitHub, but for checks, a conflict and a missed line", run: {||
       let answers = {"gh ": (reply "" 1 "no network")}
       for case in [
         [kind to options];
         [nudge implement {steps: $IMPLEMENTING, states: {ctx_1: working}}]
         [header implement {steps: [...$IMPLEMENTING "malformed k=1 reason=pr"]}]
-        [fix implement {steps: $FAULTED}] [conflict implement {steps: $PASSED}] [rereview review {steps: $PASSED}]
+        [fix implement {steps: $FAULTED}] [rereview review {steps: $PASSED}]
       ] {
         let run = run-factory (followup $case.kind $case.to) ($case.options | insert answers $answers)
         assert-ended $run 0 {kind: $case.kind}
@@ -4835,11 +4907,13 @@ def followup-cases []: nothing -> list<any> {
       assert equal (do $status $waiting) ["orca bot item set 12 --status in-progress --json"]
       assert equal (do $status (run-factory (followup fix implement) {steps: $FAULTED})) []
     }}
-    {name: "followup: only failed checks need the pull request as it is now", run: {||
+    {name: "followup: failed checks and a conflict need the pull request as it is now", run: {||
       let answers = {"gh pr view": (reply "{}" 1 "no network")}
       assert equal (run-factory (followup fix implement) {steps: $FAULTED, answers: $answers}).exit_code 0
-      let checks = run-factory (followup checks implement) {steps: $PASSED, answers: $answers}
-      assert-holds $checks {exit_code: 1, stdout: "", changes: []}
+      for kind in [checks conflict] {
+        let run = run-factory (followup $kind implement) {steps: $PASSED, answers: $answers}
+        assert-holds $run {exit_code: 1, stdout: "", changes: []}
+      }
     }}
     {name: "record: a follow-up's report is compared with the link's newest body", run: {||
       let report = job-report review {Reviewed-sha: $NEW_SHA}

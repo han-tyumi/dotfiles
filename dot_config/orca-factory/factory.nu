@@ -1232,7 +1232,7 @@ def "main followup" [
     let plan = followup-plan $job $place.policy $to $kind {
       home: ("~" | path expand | slashed)
       bodies: $"($context.state)/bodies"
-      pr: (if $kind in [checks dod] and $job.pr != null { read-pr $gh $job.pr.url $place.policy })
+      pr: (if $kind in [checks conflict dod] and $job.pr != null { read-pr $gh $job.pr.url $place.policy })
       notes: (match $kind {
         "owner" => (read-notes $job.undelivered_notes)
         "rereview" => (read-notes $words_since_review)

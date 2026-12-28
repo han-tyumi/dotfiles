@@ -77,8 +77,10 @@ request_comments = "none"
 pr_feedback = "off"
 
 # Whether your approval outlives a new commit: "off" asks you again for each one, and "conflict"
-# keeps it through an update that only resolved conflicts with the base and passed review again
-# with nothing found. Anything else that happens after the approval takes it back.
+# keeps it through an update that only resolved conflicts with the base and, when it moved the
+# head, passed review again with nothing found. Anything else that happens after the approval
+# takes it back, a comment of yours on the item too, and so does work that was still under way
+# when you gave it.
 carry_approval = "off"
 lenses_off = []
 protected = [".github/**", "**/AGENTS.md", "**/CLAUDE.md", "**/.claude/**", "**/.agents/**", "**/.mcp.json"]

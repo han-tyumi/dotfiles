@@ -804,10 +804,14 @@ def is-resumed [state: record, report: record]: nothing -> bool {
 # moment wrote it: the chat that made the item, then each chat that took it over. A
 # `SWEEP` comment counts from any chat of the bot, and so does an owner's refusal, whichever
 # chat raised the ask it answers.
+#
+# `other_words` holds what the owner wrote that is not the first answer to an ask that counts:
+# a further reply, a reply to any other ask, or a plain comment.
 def read-events [events: list<any>]: nothing -> record {
   mut owning_chat: any = null
   mut newest_ask_id: any = null
   mut refusals = []
+  mut other_words = []
   mut comments = []
   mut sweeps = []
   mut asks = []
@@ -831,12 +835,15 @@ def read-events [events: list<any>]: nothing -> record {
       if $event.actor == "owner" {
         if $event.text in $REFUSALS { $refusals = ($refusals | append {...$place, text: $event.text}) }
         let answer = {...$place, text: $event.text, late: ($event.answers != $newest_ask_id)}
+        let is_first_answer = $asks | any {|ask| $ask.id == $event.answers and $ask.answer == null }
+        if not $is_first_answer { $other_words = ($other_words | append {...$place, text: $event.text}) }
         $asks = ($asks | each {|ask|
           if $ask.id == $event.answers and $ask.answer == null { $ask | update answer $answer } else { $ask }
         })
       }
       continue
     }
+    if $event.actor == "owner" { $other_words = ($other_words | append {...$place, text: $event.text}) }
     if $event.actor != "bot" { continue }
 
     let marker = $event.text | parse --regex '^(?<family>FACTORY|SWEEP) (?<kind>[a-z]+)(?:\s|$)' | get -o 0
@@ -861,7 +868,7 @@ def read-events [events: list<any>]: nothing -> record {
       $asks = ($asks | drop 1 | append $named)
     }
   }
-  {comments: $comments, sweeps: $sweeps, asks: $asks, refusals: $refusals}
+  {comments: $comments, sweeps: $sweeps, asks: $asks, refusals: $refusals, other_words: $other_words}
 }
 
 # The fields of every comment of one kind, in order, beside where each stands.
@@ -950,6 +957,8 @@ def report-standing [
 #   whether an implementer was started after it.
 # - `escalated`: whether an implementer was started one row up.
 # - `refusals`: every answer by the owner that refuses, on an ask of any chat.
+# - `other_words`: what the owner wrote on the item besides the first `answer` of each of the
+#   `asks`, plain comments included, each {order, at, text}.
 # - `surfaced`: the comments that record what others wrote on the pull request and the owner was
 #   shown on the item, and `replied`, those that record an answer the factory posted there.
 # - `recorded`: every comment that counts, of any kind, in order, as {order, at, comment, fields}.
@@ -1069,7 +1078,8 @@ export def parse-state [item: record]: nothing -> record {
   let conflict_facts = {
     sent: ($implements | insert followup null
       | append ($followups | where to == "implement" | rename --column {kind: followup}) | sort-by order)
-    ending: ($review_briefs ++ $notes | get order)
+    reviewed: ($review_briefs | get order)
+    noted: ($notes | get order)
   }
   let counted_rereviews = $followups | where kind == "rereview"
     | where {|rereview| not (is-conflict-update $conflict_facts $rereview.order) }
@@ -1132,6 +1142,7 @@ export def parse-state [item: record]: nothing -> record {
     escalations: $escalations
     asks: $asks
     refusals: $read.refusals
+    other_words: $read.other_words
     settled: (comments-of $comments settled)
     sweeps: $read.sweeps
     newest: $newest
@@ -1154,15 +1165,17 @@ export def parse-state [item: record]: nothing -> record {
 }
 
 # Whether a conflict update is all that a reviewer sent on at the place `order` has to judge:
-# the newest work the implementers were given before it is a conflict follow-up, and neither a
-# review nor words of the owner came in between.
+# every brief the implementers were given since the reviewers' last one is a conflict
+# follow-up, and no words of the owner came after the newest of them.
 #
-# `facts` is {sent, ending}: `sent` is every brief of an implementer in order, each with its
-# `followup`, and `ending` the places of the reviewers' briefs and of the owner's notes.
+# `facts` is {sent, reviewed, noted}: `sent` is every brief of an implementer in order, each
+# with its `followup`, `reviewed` the places of the reviewers' briefs in order, and `noted`
+# those of the owner's notes.
 def is-conflict-update [facts: record, order: int]: nothing -> bool {
-  let newest = $facts.sent | where order < $order | last
-  if $newest.followup? != "conflict" { return false }
-  $facts.ending | where {|place| $place > $newest.order and $place < $order } | is-empty
+  let reviewed_at = $facts.reviewed | where $it < $order | last | default (-1)
+  let unjudged = $facts.sent | where order > $reviewed_at and order < $order
+  if ($unjudged | is-empty) or ($unjudged | any {|brief| $brief.followup != "conflict" }) { return false }
+  $facts.noted | where $it > ($unjudged | last).order and $it < $order | is-empty
 }
 
 # The place of the owner's newest words among an item's events, -1 without any.
@@ -1227,13 +1240,27 @@ def keeps-approval [entry: record]: nothing -> bool {
   }
 }
 
-# Whether an approval of an earlier head holds at the head that the pull request has now.
-# `approval` is {sha, at, is_later}, where the closure `is_later` tells whether something came
-# after it.
+# Whether the implementers had reported all they were sent by the time of an approval, and had
+# moved nothing since the review `judged` that it rests on. Work still under way then could land
+# in a later update, where the owner never agreed to it. `approval` is as in `is-carried`.
+def is-settled-work [state: record, judged: record, approval: record]: nothing -> bool {
+  let is_later = $approval.is_later
+  let workers = $state.dispatches | where role == "implement"
+  let brief = $workers ++ ($state.followups | where to == "implement")
+    | where {|brief| not (do $is_later $brief) } | sort-by order | last
+  let reports = $state.reports | where {|report| $report.role == "implement" and not (do $is_later $report) }
+  let has_reported = $brief == null or ($reports | any {|report| $report.k? == $brief.k and $report.order > $brief.order })
+  $has_reported and ($reports | where order > $judged.order | all {|report| $report.head? == $approval.sha })
+}
+
+# Whether an approval that conflict updates came after holds at the head that the pull request
+# has now. `approval` is {sha, at, is_later}, where the closure `is_later` tells whether
+# something came after it.
 def is-carried [state: record, pr: record, approval: record]: nothing -> bool {
   let is_later = $approval.is_later
   let judged = $state.rounds | where {|round| not (do $is_later $round) } | last
   if $judged.verdict? != "pass" or $judged.sha? != $approval.sha { return false }
+  if not (is-settled-work $state $judged $approval) { return false }
 
   let since = $state.recorded | where {|entry| do $is_later $entry }
   if not ($since | all {|entry| keeps-approval $entry }) { return false }
@@ -1241,35 +1268,44 @@ def is-carried [state: record, pr: record, approval: record]: nothing -> bool {
   let asked_at = $state.asks | where {|ask| (is-merge-ask $state $ask) and $ask.sha == $approval.sha } | last | get -o order | default (-1)
   let is_refused = $state.refusals | any {|refusal| $refusal.order > $asked_at or (do $is_later $refusal) }
   let is_changed = $pr.reviews | any {|review| $review.state == "CHANGES_REQUESTED" and $review.at > $approval.at }
-  let has_other_words = $state.asks | any {|ask|
+  let has_other_words = ($state.other_words | any {|words| do $is_later $words }) or ($state.asks | any {|ask|
     let is_other_ask = (do $is_later $ask) and not (is-merge-ask $state $ask)
     $is_other_ask or ($ask.answer != null and $ask.answer.text != "Approve" and (do $is_later $ask.answer))
-  }
+  })
   if $is_refused or $is_changed or $has_other_words { return false }
+  if ($state.unconfirmed | any {|report| do $is_later $report }) { return false }
 
-  # The head must be one that an implementer reported after it was sent to resolve conflicts: any
-  # other commit is somebody else's, or work that was under way when the approval was given.
-  let sent = $since | where {|entry| $entry.comment == "followup" and $entry.fields.kind == "conflict" } | get -o 0
-  let reports = $since | where comment == "report" | each {|entry| {order: $entry.order, ...$entry.fields} }
+  # The head must be the one that an implementer reported last, after every request to resolve
+  # conflicts: any other commit is somebody else's, or work that is still under way.
+  let followups = $since | where comment == "followup"
+  let conflicts = $followups | where fields.kind == "conflict"
+  let reports = $state.reports | where {|report| do $is_later $report }
   let updates = $reports | where role == "implement"
-  if $sent == null or ($updates | any {|report| $report.order < $sent.order }) { return false }
+  if ($conflicts | is-empty) or ($updates | is-empty) { return false }
+  if ($updates | first).order < ($conflicts | first).order or ($updates | last).order < ($conflicts | last).order { return false }
   let heads = $updates | each {|report| $report.head? }
+  if ($heads | last) != $pr.head { return false }
+
+  # An update that moved nothing leaves the reviewer nothing to look at again.
+  let is_unmoved = $pr.head == $approval.sha
+  if $is_unmoved and ($heads | any {|head| $head != $pr.head }) { return false }
+  let to_judge = if $is_unmoved { $followups | where fields.to == "review" } else { $followups }
   let verdict = newest-verdict $state
   (
-    $pr.head in $heads
-    and ($reports | where role == "review" | all {|report| $report.sha? in [$approval.sha ...$heads] })
+    ($reports | where role == "review" | all {|report| $report.sha? in [$approval.sha ...$heads] })
     and $verdict.verdict? == "pass" and $verdict.sha == $pr.head
-    and ($since | where comment == "followup" | all {|entry| $entry.order < $verdict.order })
+    and ($to_judge | all {|entry| $entry.order < $verdict.order })
   )
 }
 
-# The owner's approval of an earlier head that carries over to the head the pull request has now,
-# as {sha, by} with `by` one of `ask` and `github`, or null. It does so in a repo whose policy
-# has `carry_approval = "conflict"`, when all that came after it is updates that resolved
-# conflicts with the base, each reviewed again with nothing found (`keeps-approval`), and the
-# last of them is the head. Anything else that was sent, asked, refused or said since takes the
-# approval back. `pr` is {head, reviews}, of what `read-pr` returns, and `context` is {policy}:
-# the repo's policy.
+# The owner's approval that carries over the conflict updates since to the head the pull request
+# has now, as {sha, by} with `sha` the head that was approved and `by` one of `ask` and `github`,
+# or null. It does so in a repo whose policy has `carry_approval = "conflict"`, when all that
+# came after it is updates that resolved conflicts with the base, the last of them is the head,
+# and what they moved was reviewed again with nothing found (`keeps-approval`). Anything else
+# that was sent, asked, refused or said since takes the approval back, and so does work that was
+# under way when it was given. `pr` is {head, reviews}, of what `read-pr` returns, and `context`
+# is {policy}: the repo's policy.
 export def carried-approval [state: record, pr: record, context: record]: nothing -> any {
   if $context.policy?.carry_approval? != "conflict" or $state.pr == null { return null }
   if ($state.undelivered_notes ++ $state.disputed | is-not-empty) { return null }
@@ -1287,7 +1323,7 @@ export def carried-approval [state: record, pr: record, context: record]: nothin
     })
   ] | compact
   $approvals | where {|approval|
-    $approval.sha != null and $approval.sha != $pr.head and (is-carried $state $pr $approval)
+    $approval.sha != null and (is-carried $state $pr $approval)
   } | get -o 0 | if $in != null { $in | select sha by }
 }
 
@@ -3625,11 +3661,12 @@ export def unchanged-report [state: record, sha: string]: nothing -> any {
 # `context` is {policy}: the repo's policy.
 #
 # The owner approves on the ask or by a review on GitHub, at this head or at an earlier one that
-# `carried-approval` carries over to it. A refusal holds until a merge ask at
-# this head is raised after it. Nothing merges while another ask is open, while a record is
-# disputed or words of the owner wait for a worker, or on an `Approve` that a newer start,
-# follow-up, note, ask about a missed line or review that asks for changes has left behind. An
-# ask is a merge ask only when its question is the one that names the pull request and the head.
+# `carried-approval` carries over to it. A refusal holds until a merge ask at this head is
+# raised after it, or an approval given after it carries over to this head. Nothing merges while
+# another ask is open, while a record is disputed or words of the owner wait for a worker, or on
+# an `Approve` that a newer start, follow-up, note, ask about a missed line or review that asks
+# for changes has left behind, unless it carries over. An ask is a merge ask only when its
+# question is the one that names the pull request and the head.
 export def land-decision [state: record, pr: record, context: record]: nothing -> record {
   let verdict = newest-verdict $state
   let sha = $verdict.sha?
@@ -3662,10 +3699,15 @@ export def land-decision [state: record, pr: record, context: record]: nothing -
   let question = merge-question $pr.number $sha
   let ask = $state.asks | where code == "merge" and sha == $sha and prompt == $question | last
   let asked_at = $ask.order? | default (-1)
-  if ($state.refusals | any {|refusal| $refusal.order > $asked_at }) { return {decision: declined, sha: $sha} }
+
+  # An approval that carries was given after every refusal, which a head without an ask of its
+  # own cannot tell.
+  let carried = carried-approval $state $pr $context
+  if $carried == null and ($state.refusals | any {|refusal| $refusal.order > $asked_at }) {
+    return {decision: declined, sha: $sha}
+  }
 
   let is_open = $ask != null and $ask == (open-ask $state)
-  let carried = carried-approval $state $pr $context
   let is_other_ask_open = $state.question != null and $state.question != $ask.id? and $carried == null
   let sent_since = $state.dispatches ++ $state.followups ++ $state.notes ++ ($state.asks | where code == "dod")
     | where {|comment| $comment.order > ($ask.answer?.order? | default $asked_at) }
@@ -3678,7 +3720,7 @@ export def land-decision [state: record, pr: record, context: record]: nothing -
   } else if (is-owner-approved $state $pr) {
     {approved: github, carried: null}
   } else if $carried != null {
-    {approved: $carried.by, carried: $carried.sha}
+    {approved: $carried.by, carried: (if $carried.sha != $sha { $carried.sha })}
   }
   if $approval != null and not $is_other_ask_open {
     return ({decision: merge, sha: $sha, is_repeat: false} | merge $approval)
@@ -3828,8 +3870,8 @@ def replies-line [notes: list<any>]: nothing -> any {
 # `cap` or `reason`.
 #
 # `policy` is what `policy-for` returns. `facts` is {home, bodies, pr, notes, answers, others}: `bodies`
-# is the folder for body files, `pr` what `read-pr` returns, needed only by the kinds `checks`
-# and `dod`, and `notes` the text of each note that the message hands on: the undelivered ones
+# is the folder for body files, `pr` what `read-pr` returns, needed only by the kinds `checks`,
+# `conflict` and `dod`, and `notes` the text of each note that the message hands on: the undelivered ones
 # for the kind `owner`, and for `rereview` those from the pull request since the reviewer's
 # last brief. `answers` is what `answers-text` returns for the latter. `others` is what other
 # people wrote on the pull request, each {ref, login, url}, for the kind `owner`.
@@ -3868,6 +3910,9 @@ export def followup-plan [state: record, policy: record, to: string, kind: strin
   if $lacking != null { return {exit: 2, reason: $"The kind ($kind) needs ($lacking)."} }
   let failed_checks = $facts.pr?.failed_checks? | default []
   if $kind == "checks" and $failed_checks == [] { return {exit: 6, reason: $"No check fails on ($state.pr.url) now."} }
+  if $kind == "conflict" and $facts.pr?.mergeable? != "CONFLICTING" {
+    return {exit: 6, reason: $"GitHub reports no conflict on ($state.pr.url) now."}
+  }
   if $kind == "owner" and $facts.notes == [] { return {exit: 6, reason: "No words of the owner wait for a worker."} }
   let missed = if $kind == "dod" { missed-lines $state $facts.pr $policy | get -o 0 }
   if $kind == "dod" and $missed.to? != $to {
@@ -3902,7 +3947,7 @@ export def followup-plan [state: record, policy: record, to: string, kind: strin
       (if $to == "implement" { replies-line $state.undelivered_notes })
       (if $to == "implement" { "Do it, push, and report with the new head." } else { "Answer in a new report file, and report." })
     ] | compact | str join "\n\n")
-    "rereview" if $is_update_only => $"PR: `($state.pr.url)`. Branch: `($state.pr.branch)`. The pull request had conflicts with `($state.pr.base)`, and the implementer was sent to resolve them. Fetch, judge only that update, and report: whether the conflicts were resolved so that what each side intended still holds, and whether anything changed beyond resolving them. Anything beyond that is a `must`. Raise no new finding, not even a `must`, on a part the update did not touch. Your findings in `($verdict.path)` are handled as your role file says."
+    "rereview" if $is_update_only => $"PR: `($state.pr.url)`. Branch: `($state.pr.branch)`. The pull request had conflicts with `($state.pr.base)`, and the implementer was sent to resolve them. Fetch, judge only that update, and report. It is everything from `($verdict.sha)`, the commit you last judged, to the head, whoever committed it. Say whether the conflicts were resolved so that what each side intended still holds, and whether anything changed beyond merging `($state.pr.base)` and resolving them. Anything beyond that is a `must`. Raise no new finding, not even a `must`, on a part the update did not touch. Your findings in `($verdict.path)` are handled as your role file says."
     "rereview" => ([
       $"PR: `($state.pr.url)`. Branch: `($state.pr.branch)`. Fetch, review the head as it is now against your findings in `($verdict.path)`, and report. For a finding that nothing was pushed for, judge the reason that the description's `## Decisions` gives."
       (if $facts.notes != [] {
