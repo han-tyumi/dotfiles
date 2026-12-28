@@ -189,6 +189,22 @@ def cases []: nothing -> list<any> {
         assert equal $step.title $case.title
       }
     }}
+    {name: "history-steps: an approval that the asks do not tell of", run: {||
+      let ready = mended
+      let tell = {|merged|
+        let state = $ready | merge {merged: ({order: 14, at: (time-of 14)} | merge $merged), closed: true, closed_how: merged, closed_at: (time-of 15)}
+        steps-of $state | skip ((steps-of $ready) | length) | select title public_title
+      }
+      let end = {title: "Merged", public_title: null}
+      assert equal (do $tell {approved: github}) [{title: "You approved it on GitHub", public_title: "The owner approved it on GitHub"} $end]
+      assert equal (do $tell {approved: ask, carried: "abc1234def"}) [
+        {title: "Merged on your approval of abc1234, carried over a conflict update", public_title: "Merged on the owner's approval of abc1234, carried over a conflict update"}
+        $end
+      ]
+      assert equal (do $tell {approved: github, carried: "abc1234def"} | first).title "Merged on your approval on GitHub of abc1234, carried over a conflict update"
+      assert equal (do $tell {approved: ask}) [$end]
+      assert equal (steps-of ($ready | insert merged null)) (steps-of $ready)
+    }}
     {name: "history-steps: the owner's own words stay out of the public title", run: {||
       let asks = [(ask 1 merge Approve) (ask 3 merge "Use the blue one.") (ask 5 budget Stop) (ask 7 null "Blue.") (ask 9 merge-refused)]
       let steps = steps-of ($STATE | update asks $asks) | skip 1

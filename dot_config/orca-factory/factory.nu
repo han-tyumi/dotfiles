@@ -1739,6 +1739,16 @@ def merge-pr [context: record, state: record, policy: record, pr: record, sha: s
   }
 }
 
+# Records how a merge was approved, for the job's history. `landing` is what `land-decision`
+# returned. The merge is done, so what goes wrong here is only told.
+def record-merge [context: record, item: int, landing: record] {
+  let carried = if $landing.carried != null { {carried: $landing.carried} } else { {} }
+  let fields = {sha: $landing.sha, approved: $landing.approved} | merge $carried
+  try { record-done $context $item merged $fields "The pull request was merged" } catch {|problem|
+    print --stderr ($problem.msg | one-line)
+  }
+}
+
 # Asks the job's owner for a review of its pull request on GitHub, which can approve it there.
 # GitHub takes no review of an author's own pull request, so one that the owner's account
 # opened asks for none. Returns what went wrong, or nothing.
@@ -1794,7 +1804,11 @@ def "main land" [
     let comments = $look.comments?
     match $landing.decision {
       "refuse" => { stop 6 {refused: $landing.reason} $landing.reason }
-      "merge" => { show $context (merge-pr $context $job $rows $pr $landing.sha) }
+      "merge" => {
+        let outcome = merge-pr $context $job $rows $pr $landing.sha
+        if $outcome.decision == "merged" { record-merge $context $item $landing }
+        show $context $outcome
+      }
       "raise" => {
         let waived = dod-check $job $pr $rows | get line
         let unchanged = unchanged-report $job $landing.sha
@@ -2079,11 +2093,10 @@ def stall-facts [context: record, usage: any]: nothing -> record {
 }
 
 # Whether anything on a job's pull request waits to be taken up. Not when it cannot be read,
-# which is told.
+# which is told. `policy` is the policy of the job's repo.
 def has-new-comments [context: record, state: record, policy: record]: nothing -> bool {
-  let rows = policy-for $policy $state.repo {login: $state.login, path: null, os: $nu.os-info.name}
   try {
-    let comments = read-comments $context $state $rows
+    let comments = read-comments $context $state $policy
     $comments != null and (new-feedback $state $comments | values | any {|fresh| $fresh != [] })
   } catch {|problem|
     print --stderr $"The comments on the pull request of item ($state.item) were not read: ($problem.msg | one-line)"
@@ -2097,10 +2110,13 @@ def item-lines [context: record, facts: record, number: int]: nothing -> list<an
   let state = $job.state
   if not (is-job-item $state) { return [] }
   let standing = if $state.pr != null { try { read-pr-standing $context $state.pr.url } catch { null } }
-  let pr = if $standing != null {
-    $standing | insert has_feedback ($standing.state == "OPEN" and (has-new-comments $context $state $facts.policy))
+  let rows = if $standing != null {
+    policy-for $facts.policy $state.repo {login: $state.login, path: null, os: $nu.os-info.name}
   }
-  let reason = stalled-reason $job ($facts | insert pr $pr)
+  let pr = if $standing != null {
+    $standing | insert has_feedback ($standing.state == "OPEN" and (has-new-comments $context $state $rows))
+  }
+  let reason = stalled-reason $job ($facts | merge {pr: $pr, rows: $rows})
   let line = {item: $number, title: $state.title}
   let reasons = if $reason != null { [($line | merge $reason)] } else { [] }
   $reasons ++ (unrecorded-links $job | each {|dispatch| $line | merge {reason: unrecorded, dispatch: $dispatch} })

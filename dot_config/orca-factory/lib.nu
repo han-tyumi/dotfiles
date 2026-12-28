@@ -29,12 +29,13 @@ const POLICY_CHOICES = {
   maintenance: [off report issues]
   request_comments: [none owner]
   pr_feedback: [off on]
+  carry_approval: [off conflict]
 }
 
 # The keys an owner's or a repo's row may set, and those only a repo's row may.
 const OWNER_ROW_KEYS = [
   landing intake merge_method protected_extra os events maintenance auto_admit
-  request_comments lenses_off pr_feedback review_min
+  request_comments lenses_off pr_feedback review_min carry_approval
 ]
 const REPO_ONLY_KEYS = [check_command changelog title_pattern lens_extra]
 
@@ -951,6 +952,8 @@ def report-standing [
 # - `refusals`: every answer by the owner that refuses, on an ask of any chat.
 # - `surfaced`: the comments that record what others wrote on the pull request and the owner was
 #   shown on the item, and `replied`, those that record an answer the factory posted there.
+# - `recorded`: every comment that counts, of any kind, in order, as {order, at, comment, fields}.
+# - `merged`: the comment that says how the merge of the pull request was approved, or null.
 # - `caps`: how often each was used and raised. `header` and `nudge` are counted for the
 #   newest dispatch. A wait that ran checks again counts as one of the `reruns`, not of the
 #   `waits`. A reviewer sent on for a conflict update alone does not count as one of the
@@ -1123,6 +1126,8 @@ export def parse-state [item: record]: nothing -> record {
     undelivered_notes: ($notes | where order > $delivered)
     surfaced: (comments-of $comments surfaced)
     replied: (comments-of $comments replied)
+    recorded: $comments
+    merged: (comments-of $comments merged | last)
     waits: $waits
     escalations: $escalations
     asks: $asks
@@ -1196,6 +1201,101 @@ export def is-owner-approved [state: record, pr: record]: nothing -> bool {
   let sent = $state.dispatches ++ $state.followups ++ $state.notes ++ ($state.asks | where code not-in [merge merge-refused])
   let words = $state.asks | get answer | compact | where text not-in ["Approve" "Try again"]
   ($state.undelivered_notes | is-empty) and ($sent ++ $words | all {|event| $event.at <= $review.at })
+}
+
+# Whether an ask is the one for the merge of the job's pull request at the head it names.
+def is-merge-ask [state: record, ask: record]: nothing -> bool {
+  $ask.code == "merge" and $ask.sha != null and $ask.prompt == (merge-question $state.pr.number $ask.sha)
+}
+
+# Whether a comment written after an approval leaves it standing: one that sends the implementer
+# to resolve conflicts, sends the reviewer to look again, waits for checks, names a merge ask, or
+# records a report that went well and, for a review, found nothing at all.
+def keeps-approval [entry: record]: nothing -> bool {
+  let fields = $entry.fields
+  match $entry.comment {
+    "wait" => true
+    "ask" => ($fields.code? == "merge")
+    "followup" => ([$fields.kind? $fields.to?] in [[conflict implement] [rereview review]])
+    "report" => (
+      $fields.outcome? == "done" and $fields.class? == "ok" and (
+        $fields.role? == "implement"
+        or ($fields.role? == "review" and $fields.verdict? == "pass" and (finding-count $fields [must should nit]) == 0)
+      )
+    )
+    _ => false
+  }
+}
+
+# Whether an approval of an earlier head holds at the head that the pull request has now.
+# `approval` is {sha, at, is_later}, where the closure `is_later` tells whether something came
+# after it.
+def is-carried [state: record, pr: record, approval: record]: nothing -> bool {
+  let is_later = $approval.is_later
+  let judged = $state.rounds | where {|round| not (do $is_later $round) } | last
+  if $judged.verdict? != "pass" or $judged.sha? != $approval.sha { return false }
+
+  let since = $state.recorded | where {|entry| do $is_later $entry }
+  if not ($since | all {|entry| keeps-approval $entry }) { return false }
+
+  let asked_at = $state.asks | where {|ask| (is-merge-ask $state $ask) and $ask.sha == $approval.sha } | last | get -o order | default (-1)
+  let is_refused = $state.refusals | any {|refusal| $refusal.order > $asked_at or (do $is_later $refusal) }
+  let is_changed = $pr.reviews | any {|review| $review.state == "CHANGES_REQUESTED" and $review.at > $approval.at }
+  let has_other_words = $state.asks | any {|ask|
+    let is_other_ask = (do $is_later $ask) and not (is-merge-ask $state $ask)
+    $is_other_ask or ($ask.answer != null and $ask.answer.text != "Approve" and (do $is_later $ask.answer))
+  }
+  if $is_refused or $is_changed or $has_other_words { return false }
+
+  # The head must be one that an implementer reported after it was sent to resolve conflicts: any
+  # other commit is somebody else's, or work that was under way when the approval was given.
+  let sent = $since | where {|entry| $entry.comment == "followup" and $entry.fields.kind == "conflict" } | get -o 0
+  let reports = $since | where comment == "report" | each {|entry| {order: $entry.order, ...$entry.fields} }
+  let updates = $reports | where role == "implement"
+  if $sent == null or ($updates | any {|report| $report.order < $sent.order }) { return false }
+  let heads = $updates | each {|report| $report.head? }
+  let verdict = newest-verdict $state
+  (
+    $pr.head in $heads
+    and ($reports | where role == "review" | all {|report| $report.sha? in [$approval.sha ...$heads] })
+    and $verdict.verdict? == "pass" and $verdict.sha == $pr.head
+    and ($since | where comment == "followup" | all {|entry| $entry.order < $verdict.order })
+  )
+}
+
+# The owner's approval of an earlier head that carries over to the head the pull request has now,
+# as {sha, by} with `by` one of `ask` and `github`, or null. It does so in a repo whose policy
+# has `carry_approval = "conflict"`, when all that came after it is updates that resolved
+# conflicts with the base, each reviewed again with nothing found (`keeps-approval`), and the
+# last of them is the head. Anything else that was sent, asked, refused or said since takes the
+# approval back. `pr` is {head, reviews}, of what `read-pr` returns, and `context` is {policy}:
+# the repo's policy.
+export def carried-approval [state: record, pr: record, context: record]: nothing -> any {
+  if $context.policy?.carry_approval? != "conflict" or $state.pr == null { return null }
+  if ($state.undelivered_notes ++ $state.disputed | is-not-empty) { return null }
+  let merge_asks = $state.asks | where {|ask| is-merge-ask $state $ask }
+  if $state.question != null and $state.question not-in $merge_asks.id? { return null }
+
+  let agreed = $merge_asks | where answer.text? == "Approve" and answer.late? == false | last
+  let review = owner-review $state $pr
+  let approvals = [
+    (if $agreed != null {
+      {sha: $agreed.sha, by: ask, at: $agreed.answer.at, is_later: {|event| $event.order > $agreed.answer.order }}
+    })
+    (if $review.state? == "APPROVED" {
+      {sha: $review.sha, by: github, at: $review.at, is_later: {|event| $event.at > $review.at }}
+    })
+  ] | compact
+  $approvals | where {|approval|
+    $approval.sha != null and $approval.sha != $pr.head and (is-carried $state $pr $approval)
+  } | get -o 0 | if $in != null { $in | select sha by }
+}
+
+# Whether the owner's approval lets the pull request merge with no answer to an open ask: one
+# given on GitHub at the head it has now, or one that carries over to it. `context` is {policy}:
+# the repo's policy.
+export def has-approval [state: record, pr: record, context: record]: nothing -> bool {
+  (is-owner-approved $state $pr) or (carried-approval $state $pr $context) != null
 }
 
 # The records behind a doubt that the owner was not asked about yet, in words: what is
@@ -1577,7 +1677,7 @@ def decide [state: record, pr: any, answered: bool, now: datetime]: nothing -> r
     # The question of a merge lists what others wrote on the pull request.
     let surfaced = if $open_ask.code == "merge" { $state.surfaced } else { [] }
     let news = $state.notes ++ $state.reports ++ $state.malformed ++ $surfaced | where order > $open_ask.order
-    let is_approved = $open_ask.code == "merge" and $pr != null and (is-owner-approved $state $pr)
+    let is_approved = $open_ask.code == "merge" and $pr != null and (has-approval $state $pr {policy: $policy})
     if ($news | is-empty) and not $is_approved { return {action: wait-owner} }
   }
 
@@ -1834,13 +1934,14 @@ export def next-action [
   let action = if $state.closed { {action: none} } else { decide $state $pr $answered $now }
 
   # A nudged job that has written nothing since asks its owner, unless it is over, already
-  # waits for the owner or has the owner's approval on GitHub, which a new ask would undo.
+  # waits for the owner or has an approval that a new ask would undo: one given on GitHub, or one
+  # that carries over an update.
   let nudged_at = $state.sweeps | where comment == "nudge" | last | get -o order | default (-1)
   if $stalled and $state.last_order <= $nudged_at {
     let stands = (
       $action.action in [none wait-owner ask]
       or ($action.action == "close" and $action.how != "answered")
-      or ($action.action == "land" and $pr != null and (is-owner-approved $state $pr))
+      or ($action.action == "land" and $pr != null and (has-approval $state $pr {policy: $state.policy}))
     )
     if not $stands { return (ask-action stalled) }
   }
@@ -1893,10 +1994,11 @@ export def is-job-item [state: record]: nothing -> bool {
 
 # Why the sweep lists an open job item, as {reason, nudged, sent, parked, nudged_at}, or
 # null when it lists none. `job` is what `job-record` returns. `facts` is {chats, home,
-# work, pr, weekly_hold, now}: the ids of the bot's chats that are not closed, the id of the
+# work, pr, rows, weekly_hold, now}: the ids of the bot's chats that are not closed, the id of the
 # Home chat or null, the rows of `list-work`, the recorded pull request's {state, head,
-# reviews, has_feedback} or null, and whether the weekly hold is on. A job item that Home owns is
-# `orphaned`: Home runs no job, and holds one only after taking it over to cancel it.
+# reviews, has_feedback} or null, the policy of the job's repo or null, and whether the weekly
+# hold is on. A job item that Home owns is `orphaned`: Home runs no job, and holds one only after
+# taking it over to cancel it.
 #
 # `nudged` counts the `SWEEP nudge` and `SWEEP refused` comments since the item's newest
 # `FACTORY` comment, `sent` the nudges among them, and `nudged_at` is the time of the newest
@@ -1912,7 +2014,7 @@ export def stalled-reason [job: record, facts: record]: nothing -> any {
     "orphaned"
   } else if $facts.pr.state? in [MERGED CLOSED] and $open_ask.code? != "script-error" {
     "landed"
-  } else if $facts.pr != null and $open_ask.code? == "merge" and (is-owner-approved $state $facts.pr) {
+  } else if $facts.pr != null and $open_ask.code? == "merge" and (has-approval $state $facts.pr {policy: $facts.rows?}) {
     "approved"
   } else if ($facts.pr.has_feedback? | default false) {
     "feedback"
@@ -3495,10 +3597,13 @@ export def unchanged-report [state: record, sha: string]: nothing -> any {
 # `raise` (the merge ask), `asked` or `declined`, with the reviewed `sha`. An ask that is still
 # open is raised again when the owner was shown what others wrote on the pull request since,
 # as the ask lists it. `is_repeat` tells such a `raise` from one that has something to approve.
+# A `merge` says where it was `approved`, on the `ask` or on `github`, and `carried` is the head
+# that approval names when it is an earlier one, or null.
 #
 # `context` is {policy}: the repo's policy.
 #
-# The owner approves on the ask or by a review on GitHub. A refusal holds until a merge ask at
+# The owner approves on the ask or by a review on GitHub, at this head or at an earlier one that
+# `carried-approval` carries over to it. A refusal holds until a merge ask at
 # this head is raised after it. Nothing merges while another ask is open, while a record is
 # disputed or words of the owner wait for a worker, or on an `Approve` that a newer start,
 # follow-up, note, ask about a missed line or review that asks for changes has left behind. An
@@ -3538,20 +3643,26 @@ export def land-decision [state: record, pr: record, context: record]: nothing -
   if ($state.refusals | any {|refusal| $refusal.order > $asked_at }) { return {decision: declined, sha: $sha} }
 
   let is_open = $ask != null and $ask == (open-ask $state)
-  let is_other_ask_open = $state.question != null and $state.question != $ask.id?
+  let carried = carried-approval $state $pr $context
+  let is_other_ask_open = $state.question != null and $state.question != $ask.id? and $carried == null
   let sent_since = $state.dispatches ++ $state.followups ++ $state.notes ++ ($state.asks | where code == "dod")
     | where {|comment| $comment.order > ($ask.answer?.order? | default $asked_at) }
   let review = owner-review $state $pr
   let is_taken_back = $review.state? == "CHANGES_REQUESTED" and $ask.answer? != null and $review.at > $ask.answer.at
   let is_outdated = $is_taken_back or ($sent_since ++ $state.undelivered_notes | is-not-empty)
-  let decision = if $is_other_ask_open {
-    "raise"
+  let is_agreed = $ask.answer?.text? == "Approve" and not $ask.answer.late and not $is_outdated
+  let approval = if $is_agreed {
+    {approved: ask, carried: null}
   } else if (is-owner-approved $state $pr) {
-    "merge"
-  } else if $ask == null {
+    {approved: github, carried: null}
+  } else if $carried != null {
+    {approved: $carried.by, carried: $carried.sha}
+  }
+  if $approval != null and not $is_other_ask_open {
+    return ({decision: merge, sha: $sha, is_repeat: false} | merge $approval)
+  }
+  let decision = if $is_other_ask_open or $ask == null {
     "raise"
-  } else if $ask.answer.text? == "Approve" and not $ask.answer.late and not $is_outdated {
-    "merge"
   } else if $is_open and ($state.surfaced | all {|comment| $comment.order < $ask.order }) {
     "asked"
   } else {

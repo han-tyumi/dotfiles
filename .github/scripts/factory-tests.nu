@@ -310,6 +310,8 @@ def policy-cases []: nothing -> list<any> {
     ["a boolean for pr_feedback" {pr_feedback: true}]
     ["an unknown row for review_min" {review_min: medium}]
     ["a list for review_min" {review_min: [deep]}]
+    ["a boolean for carry_approval" {carry_approval: true}]
+    ["an unknown word for carry_approval" {carry_approval: any}]
     ["a string for lenses_off" {lenses_off: docs}]
     ["a string for protected_extra" {protected_extra: "locks/**"}]
     ["a number in protected_extra" {protected_extra: [1]}]
@@ -398,6 +400,14 @@ def policy-cases []: nothing -> list<any> {
       }
       assert equal ($env.SHIPPED_POLICY.rates | columns) []
     }}
+    {name: "policy-for: carry_approval is off, and an owner's or a repo's row turns it on", run: {||
+      assert equal (repo-policy).carry_approval off
+      assert equal (repo-policy {carry_approval: conflict}).carry_approval conflict
+      let owners = {octo-dev: {carry_approval: conflict}}
+      assert equal (policy-for (with-rows {owners: $owners, repos: {$REPO: {}}}) $REPO $CONTEXT).carry_approval conflict
+      let left_out = with-rows {owners: $owners, repos: {$REPO: {carry_approval: off}}}
+      assert equal (policy-for $left_out $REPO $CONTEXT).carry_approval off
+    }}
     {name: "load-policy: the shipped policy holds every table and key", run: {||
       let policy = $env.SHIPPED_POLICY
       assert equal ($policy | columns) [factory defaults kinds path_tags routing lead runs rates]
@@ -407,7 +417,7 @@ def policy-cases []: nothing -> list<any> {
         digest_time intake_label claimed_label tested_orca_version
       ]
       assert equal ($policy.defaults | columns) [
-        landing intake merge_method os events maintenance auto_admit request_comments pr_feedback lenses_off protected
+        landing intake merge_method os events maintenance auto_admit request_comments pr_feedback carry_approval lenses_off protected
       ]
       assert equal ($policy.routing | columns) [implement investigate plan review]
     }}
@@ -2216,6 +2226,145 @@ def land-of [steps: list<any>, options: record = {}]: nothing -> record {
   land-decision (build-state $steps --row $row --extra $extra) (build-pr ($options.pr? | default {})) {
     policy: (repo-policy $row)
   }
+}
+
+# A job that was approved at its first head, and then brought up to date and passed again at
+# another. `CARRIED` holds what follows the approval, and `CARRYING` is what the policy and
+# GitHub say.
+const UPDATING = "followup n=1 kind=conflict to=implement k=1"
+const UPDATED = "report k=1 f=1 role=implement head=2222222222222222222222222222222222222222"
+const LOOKING_AGAIN = "followup n=2 kind=rereview to=review k=2"
+const PASSED_AGAIN = "report k=2 f=2 role=review verdict=pass sha=2222222222222222222222222222222222222222"
+const CARRIED = [$UPDATING $UPDATED $LOOKING_AGAIN $PASSED_AGAIN]
+const CARRYING = {row: {carry_approval: conflict}, pr: {head: "2222222222222222222222222222222222222222"}}
+
+# The decisions on an approval that an update came after.
+def carry-cases []: nothing -> list<any> {
+  let ask = {ask: merge, fields: $"sha=($SHA)"}
+  let agreed = [...$PASSED $ask {answer: Approve}]
+  let third_sha = $NEW_SHA | str replace --all "2" "3"
+  let approved_at = build-item $PASSED | get events | last | get at
+  let on_github = {row: $CARRYING.row, pr: {head: $NEW_SHA, reviews: [(approval {at: $approved_at})]}}
+  let decide = {|steps, options| land-of $steps $options | select -o decision approved carried }
+  let carried = {decision: merge, approved: ask, carried: $SHA}
+  let raised = {decision: raise, approved: null, carried: null}
+  let ends = {|report| [...($CARRIED | drop 1) $report] }
+  let at_third = [
+    "followup n=3 kind=conflict to=implement k=1" $"report k=1 f=3 role=implement head=($third_sha)"
+    "followup n=4 kind=rereview to=review k=2" $"report k=2 f=4 role=review verdict=pass sha=($third_sha)"
+  ]
+  let kept = [
+    [name steps options];
+    ["resolved conflicts" [...$agreed ...$CARRIED] $CARRYING]
+    ["a wait for the checks" [...$agreed ...$CARRIED "wait n=1 by=2026-01-05T10:00:00Z"] $CARRYING]
+    ["a nudge of the sweep's" [...$agreed ...$CARRIED {sweep: nudge}] $CARRYING]
+    ["two updates in turn" [...$agreed ...$CARRIED ...$at_third] ($CARRYING | update pr.head $third_sha)]
+    ["two updates before one review" [...$agreed $UPDATING $UPDATED ...$at_third] ($CARRYING | update pr.head $third_sha)]
+    ["a merge ask at the new head" [...$agreed ...$CARRIED {ask: merge, fields: $"sha=($NEW_SHA)"}] $CARRYING]
+    ["changes asked for before it" [...$agreed ...$CARRIED] ($CARRYING | insert pr.reviews [(approval {state: CHANGES_REQUESTED, at: $START})])]
+  ] | each-case "land-decision carries an approval over" {|case|
+    assert equal (do $decide $case.steps $case.options) $carried
+  }
+  let lost = [
+    [name steps];
+    ["a note" [$NOTE ...$CARRIED]]
+    ["a note after the pass" [...$CARRIED $NOTE]]
+    ["a note that a worker was sent" [$NOTE "followup n=3 kind=owner to=implement k=1" $DONE ...$CARRIED]]
+    ["a round of findings" ["followup n=3 kind=fix to=implement k=1" $DONE ...$CARRIED]]
+    ["a round of smaller findings" [$UPDATING $UPDATED "followup n=3 kind=polish to=implement k=1" $UPDATED $LOOKING_AGAIN $PASSED_AGAIN]]
+    ["a round for the checks" [...$CARRIED "followup n=3 kind=checks to=implement k=1" $UPDATED "followup n=4 kind=rereview to=review k=2" $PASSED_AGAIN]]
+    ["a nudge to the worker" [$UPDATING "followup n=3 kind=nudge to=implement k=1" $UPDATED $LOOKING_AGAIN $PASSED_AGAIN]]
+    ["a nit in the new pass" (do $ends $"($PASSED_AGAIN) nit=1")]
+    ["a should in the new pass" (do $ends $"($PASSED_AGAIN) should=1")]
+    ["a pass with findings before a clean one" [...(do $ends $"($PASSED_AGAIN) nit=1") "followup n=3 kind=rereview to=review k=2" $PASSED_AGAIN]]
+    ["a new implementer" ["dispatch k=3 role=implement row=standard" $"report k=3 role=implement head=($NEW_SHA)" $UPDATING $UPDATED $LOOKING_AGAIN $PASSED_AGAIN]]
+    ["a new reviewer" [$UPDATING $UPDATED "dispatch k=3 role=review row=deep" $"report k=3 role=review verdict=pass sha=($NEW_SHA)"]]
+    ["an update that did not go well" [$UPDATING $"($UPDATED) outcome=blocked" $LOOKING_AGAIN $PASSED_AGAIN]]
+    ["a commit that no worker reported" [$UPDATING $DONE $LOOKING_AGAIN $PASSED_AGAIN]]
+    ["work under way when it was given" [$UPDATED $UPDATING $UPDATED $LOOKING_AGAIN $PASSED_AGAIN]]
+    ["a new head without a request to resolve conflicts" [$LOOKING_AGAIN $PASSED_AGAIN]]
+    ["a second update under way" [...$CARRIED "followup n=3 kind=conflict to=implement k=1"]]
+    ["what others wrote on the pull request" [...$CARRIED "surfaced refs=c3"]]
+    ["another ask" [...(asked with-you Resume) ...$CARRIED]]
+    ["another ask that is open" [...$CARRIED {ask: with-you}]]
+    ["a merge that GitHub refused" [...(asked merge-refused "Try again") ...$CARRIED]]
+    ["other words on a merge ask" [...$CARRIED ...(asked merge "Tell me more" $"sha=($NEW_SHA)")]]
+  ] | each-case "land-decision takes an approval back after" {|case|
+    assert equal (do $decide [...$agreed ...$case.steps] $CARRYING) $raised
+  }
+  $kept ++ $lost ++ [
+    {name: "land-decision: an approval carries only in a repo that says so", run: {||
+      let steps = [...$agreed ...$CARRIED]
+      assert equal (do $decide $steps ($CARRYING | reject row)) $raised
+      assert equal (do $decide $steps ($CARRYING | update row {carry_approval: off})) $raised
+      assert equal (do $decide [...$PASSED ...$CARRIED] ($on_github | reject row)) $raised
+    }}
+    {name: "land-decision: an approval on GitHub carries by the same rules", run: {||
+      let by_github = $carried | update approved github
+      let steps = [...$PASSED ...$CARRIED]
+      assert equal (do $decide $steps $on_github) $by_github
+      assert equal (do $decide [...$PASSED $ask {moved: true} ...$CARRIED] ($on_github | update pr.reviews.0.at ($approved_at + 3min))) $by_github
+      for broken in [[$NOTE ...$CARRIED] ["followup n=3 kind=polish to=implement k=1" $DONE ...$CARRIED] (do $ends $"($PASSED_AGAIN) nit=1")] {
+        assert equal (do $decide [...$PASSED ...$broken] $on_github) $raised ($broken | to json --raw)
+      }
+      for changes in [{state: DISMISSED} {login: passer-by} {sha: null} {sha: ($third_sha)} {at: $START}] {
+        assert equal (do $decide $steps ($on_github | update pr.reviews [(approval ({at: $approved_at} | merge $changes))])) $raised ($changes | to json --raw)
+      }
+    }}
+    {name: "land-decision: a review that asks for changes takes a carried approval back, whoever wrote it", run: {||
+      for login in [octo-dev passer-by] {
+        let change = approval {login: $login, state: CHANGES_REQUESTED}
+        assert equal (do $decide [...$agreed ...$CARRIED] ($CARRYING | insert pr.reviews [$change])) $raised
+        assert equal (do $decide [...$PASSED ...$CARRIED] ($on_github | update pr.reviews { append $change })) $raised
+      }
+    }}
+    {name: "land-decision: a carried approval gets past no refusal", run: {||
+      assert equal (do $decide [...$agreed ...$CARRIED ...(asked merge "Do not merge" $"sha=($NEW_SHA)")] $CARRYING).decision declined
+      assert equal (do $decide [...$agreed ...(asked merge "Do not merge" $"sha=($SHA)") ...$CARRIED] $CARRYING).decision declined
+      assert equal (do $decide [...$agreed {answer: Stop, asks_ago: 0} ...$CARRIED] $CARRYING).decision declined
+      let unreviewed = [...$agreed ...$CARRIED ...($at_third | first 2)]
+      assert equal (land-of $unreviewed ($CARRYING | update pr.head $third_sha)) {
+        decision: refuse, reason: "the pull request moved after its review"
+      }
+      for changes in [{checks: fail} {mergeable: CONFLICTING} {base: next} {author: passer-by}] {
+        assert equal (do $decide [...$agreed ...$CARRIED] ($CARRYING | update pr { merge $changes })).decision refuse
+      }
+    }}
+    {name: "land-decision: an approval that did not count at its own head carries nowhere", run: {||
+      let late = [...$PASSED $ask {ask: with-you} {moved: true} {answer: Approve, asks_ago: 1} ...$CARRIED]
+      assert equal (do $decide $late $CARRYING) $raised
+      let unnamed = [...$PASSED ($ask | insert question "Merge the two lists?") {answer: Approve} ...$CARRIED]
+      assert equal (do $decide $unnamed $CARRYING) $raised
+      let unread = [...$PASSED $ask $NOTE {answer: Approve} ...$CARRIED]
+      assert equal (do $decide $unread $CARRYING) $raised
+      let unpassed = [...$FAULTED $ask {answer: Approve} ...$CARRIED]
+      assert equal (do $decide $unpassed $CARRYING) $raised
+    }}
+    {name: "land-decision: a merge says how it was approved", run: {||
+      let said = {|steps, options| land-of $steps $options | select approved carried }
+      assert equal (do $said $agreed {}) {approved: ask, carried: null}
+      assert equal (do $said $PASSED {pr: {reviews: [(approval)]}}) {approved: github, carried: null}
+      assert equal (do $said $agreed {pr: {reviews: [(approval)]}}) {approved: ask, carried: null}
+    }}
+    {name: "next: a job whose approval carries goes on to its merge, and is asked nothing", run: {||
+      let steps = [...$agreed ...$CARRIED]
+      assert equal (next-of $steps $CARRYING) {action: land}
+      assert equal (next-of [...$steps {sweep: nudge}] ($CARRYING | insert stalled true)) {action: land}
+      assert equal (next-of [...$steps {sweep: nudge}] ($CARRYING | reject row | insert stalled true)) {action: ask, code: stalled}
+      let asked_again = [...$steps {ask: merge, fields: $"sha=($NEW_SHA)"}]
+      assert equal (next-of $asked_again $CARRYING) {action: land}
+      assert equal (next-of $asked_again ($CARRYING | reject row)) {action: wait-owner}
+      assert equal (next-of [...$steps {ask: with-you}] $CARRYING) {action: wait-owner}
+    }}
+    {name: "stalled: a merge ask on a job whose approval carries", run: {||
+      let asked_again = [...$agreed ...$CARRIED {ask: merge, fields: $"sha=($NEW_SHA)"}]
+      let options = {pr: $CARRYING.pr, rows: (repo-policy $CARRYING.row), quiet: 1min}
+      assert equal (stall-of $asked_again $options).reason approved
+      assert equal (stall-of $asked_again ($options | update rows (repo-policy))) null
+      assert equal (stall-of $asked_again ($options | reject rows)) null
+      assert equal (stall-of [...$agreed ...$CARRIED {ask: with-you}] $options) null
+    }}
+  ]
 }
 
 def land-cases []: nothing -> list<any> {
@@ -5884,20 +6033,38 @@ def landing-cases []: nothing -> list<any> {
     {name: "land: the owner's Approve merges the reviewed commit", run: {||
       let run = run-land $AGREED
       assert-ended $run 0 {decision: merged}
-      assert equal $run.changes [([
+      assert equal ($run.changes | first) ([
         $"gh pr merge 7 -R octo-dev/widgets --squash --match-head-commit ($SHA)"
         $"--subject fix: read an empty list \(#7\) --body-file ($run.folder)/state/bodies/12-merge.md"
-      ] | str join " ")]
+      ] | str join " ")
+      assert equal ($run.changes | skip 1) [$"orca bot item comment 12 --text FACTORY merged sha=($SHA) approved=ask --json"]
       assert equal (open --raw $"($run.folder)/state/bodies/12-merge.md") "Reads an empty list.\n"
-      assert equal ($run.calls | last) $VIEW_STATE
+      assert equal ($run.calls | last 2 | first) $VIEW_STATE
     }}
     {name: "land: the owner's approval on GitHub merges the reviewed commit", run: {||
       for steps in [$PASSED [...$PASSED $MERGE_ASK]] {
         let run = run-land $steps {pr: {reviews: [(approval)]}}
         assert-ended $run 0 {decision: merged}
-        assert equal ($run.changes | length) 1
+        assert equal ($run.changes | length) 2
         assert ($run.changes.0 starts-with $"gh pr merge 7 -R octo-dev/widgets --squash --match-head-commit ($SHA) ")
+        assert equal (facts-written $run) [$"merged sha=($SHA) approved=github"]
       }
+    }}
+    {name: "land: an approval that carries merges the new head, and the item says so", run: {||
+      let run = run-land [...$AGREED ...$CARRIED] $CARRYING
+      assert-ended $run 0 {decision: merged}
+      assert ($run.changes.0 has $"--match-head-commit ($NEW_SHA) ") $run.changes.0
+      assert equal (facts-written $run) [$"merged sha=($NEW_SHA) approved=ask carried=($SHA)"]
+      let asked = run-land [...$AGREED ...$CARRIED] ($CARRYING | reject row)
+      assert-ended $asked 0 {decision: asked}
+      assert equal (merges-of $asked) []
+    }}
+    {name: "land: a merge is told as merged when its comment cannot be written", run: {||
+      let run = run-land $AGREED {answers: {"orca bot item comment": (declined busy)}}
+      assert-ended $run 0 {decision: merged}
+      assert ($run.stderr has "The pull request was merged, but it could not be recorded: ") $run.stderr
+      let refused = run-land $AGREED {answers: {"gh pr merge": (reply "" 1)}}
+      assert equal (facts-written $refused) []
     }}
     {name: "land: a closed item merges nothing and asks nothing", run: {||
       for status in [done canceled] {
@@ -5915,7 +6082,7 @@ def landing-cases []: nothing -> list<any> {
     }}
     {name: "land: another merge method takes no message", run: {||
       let run = run-land $AGREED {row: {merge_method: rebase}}
-      assert equal $run.changes [$"gh pr merge 7 -R octo-dev/widgets --rebase --match-head-commit ($SHA)"]
+      assert equal ($run.changes | first) $"gh pr merge 7 -R octo-dev/widgets --rebase --match-head-commit ($SHA)"
     }}
     {name: "land: a title reaches gh as one argument", run: {||
       let title = 'fix: "a" & b | c $(whoami) %PATH% `x`'
@@ -8661,7 +8828,7 @@ def stall-of [steps: list<any>, options: record = {}]: nothing -> any {
   let rows = $item.links | where kind == dispatch | each {|link| {dispatch: $link.ref, state: $link.state, idle: false} }
   let line = stalled-reason (job-record $item) {
     chats: ($options.chats? | default [$JOB_CHAT]), home: $options.home?, work: ($options.work? | default $rows)
-    pr: (if $options.pr? != null { build-pr $options.pr }), weekly_hold: ($options.weekly_hold? | default false), now: $now
+    pr: (if $options.pr? != null { build-pr $options.pr }), rows: $options.rows?, weekly_hold: ($options.weekly_hold? | default false), now: $now
   }
   if $line != null { $line | reject nudged_at }
 }
@@ -10312,7 +10479,7 @@ def main [--only: string = ""] {
   let cases = [
     (policy-cases) (routing-cases) (review-row-cases) (text-cases) (path-tag-cases) (report-cases) (state-cases)
     (forgery-cases) (fail-type-cases) (dod-cases) (crew-cases) (transition-cases) (answer-cases) (resume-cases) (early-wake-cases) (combined-cases) (start-cases)
-    (brief-header-cases) (land-cases) (adapter-cases)
+    (brief-header-cases) (carry-cases) (land-cases) (adapter-cases)
     (stand-in-cases) (refusal-cases) (upkeep-cases) (ownership-cases) (intake-cases) (record-cases) (next-cases) (worker-cases) (look-first-cases) (push-guard-cases) (followup-cases)
     (wait-cases) (second-job-cases) (app-cases) (history-cases) (feedback-cases) (as-bot-cases) (owner-words-cases) (issue-cases) (definition-cases) (ask-cases) (landing-cases) (closing-cases) (answered-cases) (changed-output-cases) (dry-run-cases) (usage-cases)
     (doctor-cases) (provision-cases) (routing-check-cases) (sweep-cases) (health-cases)

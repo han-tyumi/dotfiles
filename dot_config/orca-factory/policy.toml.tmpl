@@ -75,6 +75,11 @@ request_comments = "none"
 # job's item and keeps one comment there that tells the job's steps. It takes the GitHub App,
 # and does nothing for a job opened without it.
 pr_feedback = "off"
+
+# Whether your approval outlives a new commit: "off" asks you again for each one, and "conflict"
+# keeps it through an update that only resolved conflicts with the base and passed review again
+# with nothing found. Anything else that happens after the approval takes it back.
+carry_approval = "off"
 lenses_off = []
 protected = [".github/**", "**/AGENTS.md", "**/CLAUDE.md", "**/.claude/**", "**/.agents/**", "**/.mcp.json"]
 

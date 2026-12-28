@@ -243,6 +243,20 @@ def note-steps [state: record]: nothing -> list<any> {
   }
 }
 
+# How the merge was approved, where no answer to an ask at the merged head says it: by a review
+# on GitHub, or by an approval of an earlier head that carried over an update.
+def merge-steps [state: record]: nothing -> list<any> {
+  let merged = $state.merged?
+  let place = if $merged.approved? == "github" { " on GitHub" } else { "" }
+  let titles = if $merged.carried? != null {
+    let rest = $"approval($place) of ($merged.carried | str substring 0..6), carried over a conflict update"
+    {title: $"Merged on your ($rest)", public_title: $"Merged on the owner's ($rest)"}
+  } else if $merged.approved? == "github" {
+    {title: "You approved it on GitHub", public_title: "The owner approved it on GitHub"}
+  }
+  if $titles == null { [] } else { [({order: $merged.order, at: $merged.at} | merge $titles)] }
+}
+
 # Everything that happened on a job, oldest first, each step {order, at, by, title,
 # public_title, outcome, reason, findings, total, left}. `by` is the worker's dispatch, or null
 # for what the script or the owner did. `public_title` is null when `title` may be read by
@@ -261,7 +275,7 @@ export def history-steps [state: record, reports: list<any>]: nothing -> list<an
     let title = match $state.closed_how? { "merged" => "Merged", "answered" => "Answered", _ => "Stopped" }
     {order: ($state.last_order + 1), at: $state.closed_at, title: $title}
   }
-  [$started $opened $closed] ++ $reruns ++ (work-steps $state $reports) ++ (ask-steps $state) ++ (note-steps $state)
+  [$started $opened $closed] ++ $reruns ++ (work-steps $state $reports) ++ (ask-steps $state) ++ (note-steps $state) ++ (merge-steps $state)
   | compact
   | where at != null
   | sort-by order
