@@ -2077,7 +2077,7 @@ def "main close" [
   run-command {||
     let context = open-context {orca: $orca, gh: $gh, state: $state, dry_run: $dry_run}
     let job = read-own-job $context $item
-    mut issue_end = null
+    mut issue_end: any = null
     let notes = if $merged {
       if $job.pr == null or (read-pr-state $context $job.pr.url) != "MERGED" {
         stop 6 {refused: "the pull request is not merged"} "The pull request is not merged."
