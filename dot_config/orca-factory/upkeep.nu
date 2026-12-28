@@ -626,9 +626,10 @@ def read-fit [context: record, facts: record]: nothing -> record {
       let name = $file | path parse | get stem
       if ($read | describe) =~ '^record' and $name != $week { {week: $name, footer: ($read.footer? | default {})} }
     } | compact
+    let snapshot = read-snapshot $context.routing
     let fit = routing-fit $facts.jobs {
       now: $now, week: $week, tokens: (sum-tokens $job_rows), all_tokens: (sum-tokens $in_window), ends: (session-ends $job_rows)
-      usage: (read-usage $context.usage $now), snapshot: (read-snapshot $context.routing)
+      usage: (read-usage $context.usage $now), snapshot: $snapshot
       fable_point: $context.policy.rates?.fable_point?, earlier: $earlier
       from: $from, file: (if $context.dry_run { null } else { $"($folder)/($week).md" })
     }
@@ -638,7 +639,7 @@ def read-fit [context: record, facts: record]: nothing -> record {
         $file.name | path parse | get stem
       }
       let lead_rows = $in_window | where {|row| $row.session in $lead_sessions and $row.session not-in $job_sessions }
-      {lines: (usage-lines $week_jobs {rows: $job_rows, lead_rows: $lead_rows, snapshot: (read-snapshot $context.routing)}), failures: []}
+      {lines: (usage-lines $week_jobs {rows: $job_rows, lead_rows: $lead_rows, snapshot: $snapshot}), failures: []}
     } catch {|problem| {lines: [], failures: [$"digest: usage: ($problem.msg | one-line)"]} }
     {fit: ($fit | insert week $week), usage_lines: $usage.lines, failures: $usage.failures}
   } catch {|problem| {fit: null, usage_lines: [], failures: [$"digest: routing-fit: ($problem.msg | one-line)"]} }
@@ -656,16 +657,21 @@ def save-fit [context: record, fit: record] {
 
 # Removes the kept reports of each item closed for longer than `REPORTS_KEPT`: the folders under
 # `<state>/reports/` named after an item. A folder changed since then is of no such item, and
-# is passed over without asking Orca. An item that cannot be read keeps its reports.
+# is passed over without asking Orca. An item that cannot be read, or is gone from Orca, keeps
+# its reports. A failure goes to stderr only, as the digest is already posted and saved.
 def prune-reports [context: record, now: datetime] {
   let root = $"($context.state)/reports"
   if not ($root | path exists) { return }
   let closed_before = $now - $REPORTS_KEPT
-  let folders = ls $root | where {|entry| $entry.type == "dir" and $entry.modified < $closed_before } | get name | path basename
+  let listed = try { ls $root } catch {|problem|
+    print --stderr $"The kept reports could not be listed: ($problem.msg | one-line)"
+    []
+  }
+  let folders = $listed | where {|entry| $entry.type == "dir" and $entry.modified < $closed_before } | get name | path basename
   for number in ($folders | where {|name| $name =~ '^[1-9][0-9]*$' }) {
     try {
       let item = read-item $context.orca ($number | into int)
-      if $item.status not-in [done canceled] or $item.closed_at == null or $item.closed_at >= $closed_before { continue }
+      if $"($item.number)" != $number or $item.status not-in [done canceled] or $item.closed_at == null or $item.closed_at >= $closed_before { continue }
       let folder = $"($root)/($number)"
       if $context.dry_run { print --stderr $"Would remove ($folder)." } else { rm --recursive --force $folder }
     } catch {|problem| print --stderr $"The reports of item ($number) were kept: ($problem.msg | one-line)" }
@@ -791,14 +797,15 @@ def save-digest [context: record, run: record] {
 # after its reads, and keeps what it showed of the weekly hold and red CI. A digest that was not
 # posted is a failure, and so is a file it could not read, which leaves the rest of the digest
 # whole. It prints how many lines it posted; a dry run prints the lines. The first digest of an
-# ISO week adds the routing-fit's lines and, outside a dry run, saves its table and flags under
-# `<state>/routing-fit/`, even when the post then fails; a dry run prints the table on stderr.
+# ISO week adds the usage lines and the routing-fit's and, outside a dry run, saves the
+# routing-fit's table and flags under `<state>/routing-fit/`, even when the post then fails; a dry
+# run prints the table on stderr.
 # Once posted, it also removes the kept reports of items closed for longer than `REPORTS_KEPT`.
 def "main digest" [
   --check
   --now: string  # The time the digest is written at, by default now; for a test or a trial. A time later than the clock needs --dry-run.
   --usage: path
-  --projects: path  # Claude Code's transcripts, by default ~/.claude/projects; the routing-fit reads them.
+  --projects: path  # Claude Code's transcripts, by default ~/.claude/projects; the routing-fit and the usage lines read them.
   --orca: path = "orca", --gh: path = "gh", --state: path, --policy: path, --dry-run
 ] {
   let flags = {

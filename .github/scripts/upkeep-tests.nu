@@ -152,7 +152,7 @@ def current-row [requested: string, file: string = 'C:\Users\dev\widgets\mise.to
 # `routing`, the `routing` detector's record, by default one whose pages were read today;
 # `hold`, whether a hold file is there; `identity`, what the identity script prints, by
 # default `claude-code:test-model`, or `identity_script`, the whole script; `rates`, the
-# policy's `[rates]`; `usage`, the usage readings file; `transcripts`, by session id, the
+# policy's `[rates]`; `without`, the cell paths the policy lacks; `usage`, the usage readings file; `transcripts`, by session id, the
 # lines of its transcript under the `--projects` folder a digest reads, and `lead_transcripts`,
 # alike, those of the bot's own chats; `kept_reports`, by name, when that folder of kept reports
 # last changed.
@@ -229,7 +229,7 @@ def run-detect [arguments: list<string>, options: record = {}]: nothing -> recor
     $REPO: {maintenance: issues}, $REPORT_REPO: {}, $EXCLUDED_REPO: {landing: excluded, maintenance: issues}
     $OFF_REPO: {maintenance: off}
   }
-  $env.SHIPPED_POLICY | merge {repos: $rows, rates: ($options.rates? | default {})} | to toml | save $"($folder)/policy.toml"
+  $env.SHIPPED_POLICY | reject ...($options.without? | default []) | merge {repos: $rows, rates: ($options.rates? | default {})} | to toml | save $"($folder)/policy.toml"
   let identity_script = $options.identity_script? | default $"#!/bin/sh\nprintf '%s' '($options.identity? | default 'claude-code:test-model')'\n"
   $identity_script | save $"($folder)/identity.sh"
   mkdir $"($state)/upkeep"
@@ -1677,17 +1677,18 @@ def digest-cases []: nothing -> list<any> {
     {name: "digest: the first digest of a week removes the kept reports of items closed over 90 days ago, and no others", run: {||
       let long_ago = $TUESDAY - 91day
       let unreadable = {call: "orca bot item show 14", replies: [(reply "" 1 "orca: no such item\n")]}
+      let another = {call: "orca bot item show 18", replies: [(item-show 11 {closed_at: $long_ago})]}
       let options = {
-        answers: ([$unreadable] ++ (digest-answers {"13": {}} {
+        answers: ([$unreadable $another] ++ (digest-answers {"13": {}} {
           "11": {closed_at: $long_ago}, "12": {closed_at: ($TUESDAY - 89day)}, "15": {closed_at: $long_ago}, "17": {closed_at: $long_ago}
         }))
         state_files: {"upkeep/digest.json": {}}, state_text: {"reports/16": "A file."}
         kept_reports: {
-          "11": $long_ago, "12": $long_ago, "13": $long_ago, "14": $long_ago, "015": $long_ago, "15-old": $long_ago, "17": ($TUESDAY - 89day)
+          "11": $long_ago, "12": $long_ago, "13": $long_ago, "14": $long_ago, "015": $long_ago, "15-old": $long_ago, "17": ($TUESDAY - 89day), "18": $long_ago
         }
       }
       let kept = {|run| ls $"($run.state)/reports" | get name | path basename | sort }
-      let all = ["015" "11" "12" "13" "14" "15-old" "16" "17"]
+      let all = ["015" "11" "12" "13" "14" "15-old" "16" "17" "18"]
       let run = run-digest [digest] $options
       assert equal [$run.exit_code $run.printed.0.posted] [0 true] $run.stderr
       assert equal (do $kept $run) ($all | where $it != "11")
@@ -1856,12 +1857,47 @@ def usage-cases []: nothing -> list<any> {
       assert equal (do $later {role: plan, row: rethink} {}) "3 plan rethink 12"
       assert equal (do $later {role: plan, row: job} {}) "3 plan first 12"
       assert equal (do $later {role: review, row: deep} {followups: [(usage-followup 5 1 conflict)]}) "3 review conflict 12"
+      assert equal (do $later {role: plan, row: job} {
+        reports: [(usage-report 2 ctx_1 1 {role: plan}) (usage-report 12 ctx_2 3 {role: plan})], notes: [{order: 9}]
+      }) "3 plan owner 12"
+      assert equal (do $later {role: investigate, row: any} {
+        reports: [(usage-report 2 ctx_1 1 {role: investigate}) (usage-report 12 ctx_2 3 {role: investigate})]
+      }) "3 investigate restart 12"
       assert equal (do $later {retry_of: ctx_1} {followups: [(usage-followup 5 1 checks)]}) "3 build checks 12"
     }}
-    {name: "job-steps: a report that names no session tells no step, and the next one keeps its kind", run: {||
+    {name: "job-steps: the implementer that carries out a rethink and the review of its work are of the rethink's kind", run: {||
       let job = usage-job 1
-      let unnamed = $job | update reports {|all| $all.reports | update 0.session none }
-      assert equal (steps-of $unnamed) ["1 build fix 6" "51 review first 4" "51 review fix 8"]
+      let rethought = $job | merge {
+        dispatches: ($job.dispatches ++ [(usage-start 9 plan_1 {role: plan, row: rethink}) (usage-start 12 ctx_2)])
+        followups: ($job.followups | append (usage-followup 14 3 rereview))
+        reports: ($job.reports ++ [
+          (usage-report 10 plan_1 3 {role: plan}) (usage-report 13 ctx_2 4) (usage-report 15 rev_1 51 {role: review, verdict: pass})
+        ])
+      }
+      let expected = [
+        "1 build first 2" "1 build fix 6" "51 review first 4" "51 review fix 8" "51 review rethink 15" "3 plan rethink 10" "4 build rethink 13"
+      ]
+      assert equal (steps-of $rethought) $expected
+      assert equal (steps-of ($rethought | insert notes [{order: 11}])) $expected
+    }}
+    {name: "job-steps: an investigation is a part of its own", run: {||
+      let job = usage-job 1 {
+        dispatches: [(usage-start 1 inv_1 {role: investigate, row: any}) (usage-start 3 ctx_1)], followups: []
+        reports: [(usage-report 2 inv_1 1 {role: investigate}) (usage-report 4 ctx_1 2)]
+      }
+      assert equal (steps-of $job) ["1 investigate first 2" "2 build first 4"]
+    }}
+    {name: "job-steps: a report that names no session closes a step of the one its worker's other reports name", run: {||
+      let job = usage-job 1
+      let unnamed = {|places| $job | update reports {|all| $places | reduce --fold $all.reports {|place, reports|
+        $reports | enumerate | each {|entry| if $entry.index == $place { $entry.item | update session none } else { $entry.item } }
+      } } }
+      let first_unnamed = do $unnamed [0]
+      assert equal (steps-of $first_unnamed) (steps-of $job)
+      assert equal (steps-of (do $unnamed [2])) (steps-of $job)
+      assert equal (steps-of (do $unnamed [0 2])) ["51 review first 4" "51 review fix 8"]
+      let rows = [(usage-response 1 1.5 900) (usage-response 1 5.5 50) (usage-response 51 3.5 50)]
+      assert equal (usage-lines [$first_unnamed] {rows: $rows, lead_rows: [], snapshot: $snapshot} | last) "Rework: 5% of the jobs' usage (fix 5%)."
       assert equal (job-steps (usage-job 1 {dispatches: [], followups: [], reports: []})) []
     }}
     {name: "usage-lines: the tokens are split by the time of each report, and the shares add up", run: {||
@@ -1893,11 +1929,30 @@ def usage-cases []: nothing -> list<any> {
         "Usage by role: build 80%, review 15%, plan 5%." "Rework: 10% of the jobs' usage (fix 10%); rethinks 5%."
       ]
     }}
+    {name: "usage-lines: rework that rounds to 0 is under 1%, and none is 0%", run: {||
+      let rework = {|fix| usage-lines [(usage-job 1)] {
+        rows: [(usage-response 1 1.5 9900) (usage-response 1 5.5 $fix) (usage-response 51 3.5 60)], lead_rows: [], snapshot: $snapshot
+      } | last }
+      assert equal (do $rework 40) "Rework: under 1% of the jobs' usage."
+      assert equal (do $rework 0) "Rework: 0% of the jobs' usage."
+    }}
+    {name: "usage-lines: the first line says how many jobs were read when a start, a session or a price is missing", run: {||
+      let read_job = usage-job 1
+      let rows = [(usage-response 1 1.5 300) (usage-response 51 3.5 100)]
+      let first_line = {|other, more_rows| usage-lines [$read_job $other] {rows: ($rows ++ $more_rows), lead_rows: [], snapshot: $snapshot} | first }
+      let build = usage-response 2 1.5 300
+      let review = usage-response 52 3.5 100
+      let lost = usage-job 2 | update dispatches {|job| $job.dispatches | append (usage-start 9 ctx_2) }
+      assert equal (do $first_line (usage-job 2) [$build $review]) "Usage by role: build 75%, review 25%."
+      assert equal (do $first_line $lost [$build $review]) "Usage by role (1 of 2 jobs read): build 75%, review 25%."
+      assert equal (do $first_line (usage-job 2) []) "Usage by role (1 of 2 jobs read): build 75%, review 25%."
+      assert equal (do $first_line (usage-job 2) [$build ($review | update model mystery)]) "Usage by role (1 of 2 jobs read): build 86%, review 14%."
+    }}
     {name: "usage-lines: Fable counts as often as the cost proxy counts it, and a model with no price not at all", run: {||
       let rows = [
         (usage-response 1 1.5 900) (usage-response 51 3.5 100 | update model claude-fable-test) (usage-response 51 3.6 9000 | update model mystery)
       ]
-      assert equal (usage-lines [(usage-job 1)] {rows: $rows, lead_rows: [], snapshot: $snapshot} | first) "Usage by role: build 60%, review 40%."
+      assert equal (usage-lines [(usage-job 1)] {rows: $rows, lead_rows: [], snapshot: $snapshot} | first) "Usage by role (0 of 1 jobs read): build 60%, review 40%."
     }}
     {name: "usage-lines: the three largest jobs are named with their asks, once two jobs closed", run: {||
       let ask = ask-of e5 $MONDAY
@@ -1948,6 +2003,17 @@ def usage-cases []: nothing -> list<any> {
       assert equal (do $lines $alone | first) "Usage by role: build 100%." $alone.stderr
       let later = run-digest [digest "--dry-run"] ($options | update state_files {"upkeep/digest.json": {digest_at: $LAST_DIGEST}})
       assert equal (do $lines $later) [] $later.stderr
+    }}
+    {name: "digest: usage that cannot be told leaves the digest and the routing-fit whole", run: {||
+      let run = run-digest [digest] {
+        answers: (digest-answers), state_files: {"upkeep/digest.json": {}}, without: [$.factory.bot_folder]
+      }
+      assert equal [$run.exit_code $run.printed.0.posted] [0 true] $run.stderr
+      let failures = $run.stderr | lines | where {|line| $line starts-with "digest: " }
+      assert equal ($failures | length) 1 $run.stderr
+      assert str contains $failures.0 "digest: usage: "
+      assert str contains (open $"($run.state)/upkeep/digest.json").last_error "digest: usage: "
+      assert (glob $"($run.state)/routing-fit/*.md" | is-not-empty)
     }}
   ]
 }

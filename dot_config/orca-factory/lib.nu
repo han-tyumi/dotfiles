@@ -3145,7 +3145,7 @@ def share-text [part: number, whole: number]: nothing -> string {
 }
 
 # The part of a job's usage that each role's work counts for.
-const USAGE_PARTS = {plan: plan, implement: build, investigate: build, review: review}
+const USAGE_PARTS = {plan: plan, implement: build, investigate: investigate, review: review}
 
 # How the usage lines name each kind of step after a role's first pass. `rereview` is a review
 # again with no builder's round before it, and `restart` a new worker that no review and no words
@@ -3158,8 +3158,10 @@ const REWORK_NAMES = {
 # What each start and each follow-up of a job began, oldest first, as {order, dispatch, role,
 # kind}: `first` for a role's first pass, `rethink`, or a key of `REWORK_NAMES`. A review after
 # the first has the kind of the builder's round it judges, and a retry that of the start it
-# retries. A new implementer stands in for a follow-up when a review's findings or the owner's
-# words came last. A follow-up that only asks for a report again begins nothing.
+# retries. An implementer that carries out a rethink is of its kind. Any other new worker but a
+# reviewer is the owner's when their words came last, and a new implementer stands in for a
+# follow-up when a review's findings did. A follow-up that only asks for a report again begins
+# nothing.
 def job-rounds [job: record]: nothing -> list<any> {
   let reports = $job.reports ++ ($job.unconfirmed? | default []) | sort-by order
   let starts = $job.dispatches | each {|start| {order: $start.order, start: $start, followup: null} }
@@ -3178,10 +3180,14 @@ def job-rounds [job: record]: nothing -> list<any> {
       $brief.followup
     } else if $retried != null { $retried.kind } else if $start.row? == "rethink" { "rethink" } else if $start.role not-in $before.role? {
       "first"
-    } else if $start.role == "review" { $review_again } else if $start.role != "implement" { "restart" } else {
+    } else if $start.role == "review" { $review_again } else {
       let newest = $before | last
-      if ($job.notes? | default [] | any {|note| $note.order > $newest.order }) { "owner" } else {
-        match [$newest.role $newest.verdict?] { [review changes] => "fix", [review pass] => "polish", _ => "restart" }
+      let reporter = $job.dispatches | where dispatch == $newest.dispatch? | get -o 0
+      let has_later_note = $job.notes? | default [] | any {|note| $note.order > $newest.order }
+      if $start.role == "implement" and $reporter.row? == "rethink" { "rethink" } else if $has_later_note { "owner" } else {
+        match [$start.role $newest.role $newest.verdict?] {
+          [implement review changes] => "fix", [implement review pass] => "polish", _ => "restart"
+        }
       }
     }
     $rounds = $rounds | append {order: $brief.order, dispatch: $start.dispatch, role: $start.role, kind: $kind}
@@ -3191,7 +3197,9 @@ def job-rounds [job: record]: nothing -> list<any> {
 
 # The steps of a job's sessions, each {session, until, part, kind}: `until` is when the report
 # that closed the step was recorded, or null for work that no report closed, `part` one of
-# `USAGE_PARTS`, and `kind` that of `job-rounds`. The steps of one session are in order.
+# `USAGE_PARTS`, and `kind` that of `job-rounds`. The steps of one session are in order. A report
+# that names no session is of the one that its worker's next report names, or else the last one
+# before it. A worker none of whose reports names a session has no step.
 export def job-steps [job: record]: nothing -> list<any> {
   let rounds = job-rounds $job
   let reports = $job.reports ++ ($job.unconfirmed? | default []) | sort-by order
@@ -3199,21 +3207,23 @@ export def job-steps [job: record]: nothing -> list<any> {
     let own = $rounds | where dispatch == $start.dispatch
     let part = $USAGE_PARTS | get -o $start.role | default $start.role
     mut kind = $own | first | get kind
+    let own_reports = $reports | where {|report| $report.dispatch? == $start.dispatch }
+    let named = $own_reports | where {|report| $report.session? not-in [null none] }
+    if ($named | is-empty) { return [] }
+    let last_session = $named | last | get session
     mut last_order = $start.order
-    mut session: any = null
     mut steps = []
-    for report in ($reports | where {|report| $report.dispatch? == $start.dispatch }) {
+    for report in $own_reports {
       let after = $last_order
       $kind = $own | where order > $after and order < $report.order | get -o 0.kind | default $kind
       $last_order = $report.order
-      if $report.session? in [null none] { continue }
-      $session = $report.session
+      let session = $named | where order >= $report.order | get -o 0.session | default $last_session
       $steps = $steps | append {session: $session, until: $report.at, part: $part, kind: $kind}
     }
     let after = $last_order
     let open_kind = $own | where order > $after | get -o 0.kind
-    if $session != null and $open_kind != null {
-      $steps = $steps | append {session: $session, until: null, part: $part, kind: $open_kind}
+    if $open_kind != null {
+      $steps = $steps | append {session: $last_session, until: null, part: $part, kind: $open_kind}
     }
     $steps
   } | flatten
@@ -3242,8 +3252,10 @@ def share-words [parts: list<any>, whole: number]: nothing -> list<string> {
 # `read-transcripts` rows of the jobs' sessions, those of the lead's chats, and the Snapshot.
 #
 # A share is one of the cost proxy that `routing-fit` weighs a row with, and no line holds an
-# amount. A sum of a model that the Snapshot does not price is left out. Only the first line
-# counts the lead's chats: the shares of the other two are of the jobs' own usage.
+# amount. A sum of a model that the Snapshot does not price is left out. The first line says how
+# many of the jobs were read when some were not: a job is read when each of its starts names a
+# session, each session has rows and every row has a price. Only that line counts the lead's
+# chats: the shares of the other two are of the jobs' own usage.
 export def usage-lines [jobs: list<any>, facts: record]: nothing -> list<string> {
   let steps = $jobs | each {|job| job-steps $job | each {|step| $step | insert item $job.item } } | flatten
   if ($steps | is-empty) or ($facts.rows | is-empty) { return [] }
@@ -3256,21 +3268,31 @@ export def usage-lines [jobs: list<any>, facts: record]: nothing -> list<string>
       $row | update session $"($step.item)|($step.part)|($step.kind)"
     }
   } | flatten
-  let sums = sum-tokens ($labelled ++ ($facts.lead_rows | update session "|lead chats|")) | each {|sum|
+  let all_sums = sum-tokens ($labelled ++ ($facts.lead_rows | update session "|lead chats|")) | each {|sum|
     let label = $sum.session | split row "|"
     {item: $label.0, name: $label.1, kind: $label.2, dollars: (sum-dollars $sum $facts.snapshot --weighted)}
-  } | where dollars != null
+  }
+  let sums = $all_sums | where dollars != null
   let job_sums = $sums | where item != ""
   let whole = $job_sums | get dollars | append 0 | math sum
   if $whole == 0 { return [] }
 
+  let unpriced_items = $all_sums | where dollars == null | get item
+  let read_jobs = $jobs | where {|job|
+    $"($job.item)" not-in $unpriced_items and (job-starts $job | all {|start|
+      ($start.sessions | is-not-empty) and ($start.sessions | all {|session| $session in $rows_by_session })
+    })
+  }
+  let coverage = if ($read_jobs | length) == ($jobs | length) { "" } else { $" \(($read_jobs | length) of ($jobs | length) jobs read\)" }
   let rework = $job_sums | where kind in $REWORK_NAMES | each {|sum| {name: ($REWORK_NAMES | get $sum.kind), dollars: $sum.dollars} }
   let kinds = share-words $rework $whole
   let rethinks = share-words ($job_sums | where kind == "rethink" | update name "rethinks") $whole
-  let rework_share = share-text ($rework | get dollars | append 0 | math sum) $whole
+  let rework_sum = $rework | get dollars | append 0 | math sum
+  let rounded_share = share-text $rework_sum $whole
+  let rework_share = if $rework_sum > 0 and $rounded_share == "0%" { "under 1%" } else { $rounded_share }
   let by_kind = if $kinds == [] { "" } else { $" \(($kinds | str join ', ')\)" }
   let after_first = [$"Rework: ($rework_share) of the jobs' usage($by_kind)" ...$rethinks] | str join "; "
-  let lines = [$"Usage by role: (share-words $sums ($sums | get dollars | math sum) | str join ', ')." $"($after_first)."]
+  let lines = [$"Usage by role($coverage): (share-words $sums ($sums | get dollars | math sum) | str join ', ')." $"($after_first)."]
   if ($jobs | length) < 2 { return $lines }
   let largest = $jobs | each {|job|
     let own = $job_sums | where item == $"($job.item)" | update name $"item ($job.item)"
