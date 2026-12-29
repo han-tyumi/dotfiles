@@ -580,7 +580,8 @@ def check-hold [context: record]: nothing -> list<any> {
   if not ($file | path exists) { return [] }
   let since = ls --all --directory $file | get 0.modified
   if ((date now) - $since) < 7day { return [] }
-  [(failure $"The factory has been on hold since ($since | format date '%Y-%m-%d').")]
+  let paused = "which pauses intake, upkeep, the digest and the detectors"
+  [(failure $"The factory has been on hold since ($since | format date '%Y-%m-%d'), ($paused): run upkeep.nu hold off to end it, or hold on to keep it")]
 }
 
 # The standing items are Home's, and Home acts on what the sweep leaves for it: the health
@@ -821,7 +822,7 @@ def main [
   for check in $runnable {
     if $check.name in $SHARED_READERS and $shared == null { $shared = shared-reads $context }
     let checked = $context | insert shared $shared
-    let lines = try { run-check $check.name $checked } catch {|problem| [(failure $"could not run: ($problem.msg)")] }
+    let lines = try { run-check $check.name $checked } catch {|problem| [(failure $"($UNRUN)($problem.msg)")] }
     $findings = $findings ++ ($lines | each {|line| $line | insert check $check.check })
   }
   doctor-lines $findings $quiet | each { print $in } | ignore

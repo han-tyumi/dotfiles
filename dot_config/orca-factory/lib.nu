@@ -2197,13 +2197,36 @@ export def health-ask-form [code: string, item: any]: nothing -> record {
   }
 }
 
-# What the owner reads above a health ask: the failing check's lines, or the job item and
-# why it is listed.
+# How many problems of a failed daily check its ask lists, the line that counts the rest included.
+const PROBLEMS_SHOWN = 5
+
+# What the owner reads above the ask of a failed daily check: what it is, the problems it
+# found, whether work goes on, and what there is to do. A problem's line may end in a fix,
+# which is the check's guess at one.
+def failed-check-body [lines: list<string>]: nothing -> string {
+  let problems = if ($lines | is-empty) { ["the check failed and named no problem"] } else { $lines }
+  let total = $problems | length
+  let shown = if $total > $PROBLEMS_SHOWN { $problems | first ($PROBLEMS_SHOWN - 1) } else { $problems }
+  let more = $total - ($shown | length)
+  let listed = $shown | each {|problem| $"- ($problem)" } | append (if $more > 0 { $"- and ($more) more" })
+  [
+    $"The factory checks its own setup once a day. This time it found ($total) (if $total == 1 { 'problem' } else { 'problems' }):"
+    ""
+    ...$listed
+    ""
+    "The check itself stops no work, but a problem above may."
+    ""
+    "To have it fixed, ask an agent in the dotfiles repo to find the cause, starting from `nu ~/.config/orca-factory/doctor.nu` on the factory's machine. A fix named above is the check's guess."
+    ""
+    "`Acknowledged` only closes this question, and other health questions wait until it is answered. The question comes back at the next daily check while a problem is still there."
+    ""
+  ] | str join "\n"
+}
+
+# What the owner reads above a health ask: the failed daily check, or the job item and why it
+# is listed.
 export def health-body [health: record]: nothing -> string {
-  if $health.code == "health" {
-    let lines = $health.lines? | default [] | str join "\n"
-    return $"($lines)\n\nThis is raised again tomorrow while the check still fails.\n"
-  }
+  if $health.code == "health" { return (failed-check-body ($health.lines? | default [])) }
   let reason = if $health.code == "orphaned" { "its chat is gone" } else {
     "it is stalled, and its chat did not answer two nudges"
   }
@@ -4724,18 +4747,25 @@ export def effort-setting-lines [environment: record, settings: any, models: lis
   $outranking ++ [$low_ceiling $model_line] | compact | append $other_lines
 }
 
+# What begins the text of a check that threw, which its check number alone tells apart.
+export const UNRUN = "could not run: "
+
 # The lines a doctor run prints, from its findings {check, level, text} in check order. With
-# `quiet`, failures and then warnings, at most five lines.
+# `quiet`, which is for the owner's ask, each distinct failure once and without its check
+# number: a check that threw is named by its number, and those that threw alike share a line.
 export def doctor-lines [findings: list<any>, quiet: bool]: nothing -> list<string> {
-  let shown = if $quiet {
-    ($findings | where level == fail) ++ ($findings | where level == warn)
-  } else { $findings }
-  let lines = $shown | each {|finding|
+  if $quiet {
+    let failures = $findings | where level == fail
+    return ($failures | get text | uniq | each {|text|
+      let checks = $failures | where text == $text | get check
+      if not ($text starts-with $UNRUN) { $text } else if ($checks | length) == 1 { $"check ($checks.0) ($text)" } else {
+        $"($checks | length) checks ($text)"
+      }
+    })
+  }
+  $findings | each {|finding|
     if $finding.level == "warn" { $"($finding.check). warning: ($finding.text)" } else { $"($finding.check). ($finding.text)" }
   }
-  if $quiet and ($lines | length) > 5 {
-    $lines | first 4 | append $"and (($lines | length) - 4) more: run doctor.nu"
-  } else { $lines }
 }
 
 # The lines of a repo's file that mention pushing, as `<name>:<line number>: <text>`.

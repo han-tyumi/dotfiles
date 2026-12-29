@@ -8085,8 +8085,8 @@ def doctor-cases []: nothing -> list<any> {
       let signed_out = {call: "gh auth status", replies: [(reply "" 1 "not logged in\n")]}
       let quiet = run-doctor ["--quiet"] {policy_text: "[factory\n", answers: [$signed_out]}
       assert equal ($quiet.lines | length) 2 $quiet.stdout
-      assert ($quiet.lines.0 starts-with "13. The policy file ") $quiet.lines.0
-      assert equal $quiet.lines.1 "4. gh is not signed in: not logged in"
+      assert ($quiet.lines.0 starts-with "The policy file ") $quiet.lines.0
+      assert equal $quiet.lines.1 "gh is not signed in: not logged in"
     }}
     {name: "doctor: check 9 holds intake to a check a day and under five errors while its automation is enabled", run: {||
       let enabled = {automations: {|entries| $entries | each {|entry| if $entry.name == "Factory intake" { $entry | update enabled true } else { $entry } } }}
@@ -8148,7 +8148,7 @@ def doctor-cases []: nothing -> list<any> {
       let lines_of = {|age| run-doctor [] {state_files: {hold: "Held.\n"}, state_ages: {hold: $age}} | get lines | where {|line| $line starts-with "21." } }
       assert equal (do $lines_of 6day) []
       let since = (date now) - 8day
-      assert equal (do $lines_of 8day) [$"21. The factory has been on hold since ($since | format date '%Y-%m-%d')."]
+      assert equal (do $lines_of 8day) [$"21. The factory has been on hold since ($since | format date '%Y-%m-%d'), which pauses intake, upkeep, the digest and the detectors: run upkeep.nu hold off to end it, or hold on to keep it"]
       let unread = run-doctor [] {policy_text: "[factory\n", state_files: {hold: "Held.\n"}, state_ages: {hold: 8day}}
       assert ($unread.lines | any {|line| $line starts-with "21. The factory has been on hold since " }) $unread.stdout
     }}
@@ -8171,19 +8171,35 @@ def doctor-cases []: nothing -> list<any> {
       let failed = run-doctor [] {answers: [$newer $signed_out], proof: $newer_proof}
       assert equal [$failed.exit_code $failed.lines] [1 [$"1. warning: Orca is 1.4.999; the factory was tested on ((doctor-versions).orca)" "4. gh is not signed in: not logged in"]]
     }}
-    {name: "doctor --quiet: failures first, then warnings, cut at five with \"and <n> more\"", run: {||
+    {name: "doctor --quiet: each failure once in check order without its number, a thrown check named, and no warning", run: {||
       let options = broken-options
       let quiet = run-doctor ["--quiet"] $options
       let expected = broken-lines $quiet $options
       assert equal $quiet.exit_code 1
-      assert equal $quiet.lines [...($expected | slice 1..4) $"and (($expected | length) - 4) more: run doctor.nu"]
+      let failures = $expected | where {|line| not ($line =~ '^\w+\. warning: ') } | each {|line|
+        let parsed = $line | parse --regex '^(?<check>\w+)\. (?<text>.*)$' | first
+        if ($parsed.text starts-with "could not run: ") { $"check ($parsed.check) ($parsed.text)" } else { $parsed.text }
+      }
+      assert (($failures | length) > 5 and ($failures | length) < ($expected | length))
+      assert ("check 23f could not run: Orca output changed: item show has no events." in $failures)
+      assert equal $quiet.lines $failures
+      let down = run-doctor ["--quiet"] {answers: [{call: "", replies: [(reply "" 1 "down\n")]}]}
+      assert equal [$down.exit_code $down.lines] [1 [
+        "orca --version failed: down" "12 checks could not run: orca exited 1: down" "gh is not signed in: down"
+        "2 checks could not run: chezmoi managed failed: down" "4 checks could not run: gh api user failed: down"
+        "check 23g could not run: orca --version failed: down"
+      ]] $down.stderr
       let newer = {call: "orca --version", replies: [(reply "1.4.999\n")]}
       let signed_out = {call: "gh auth status", replies: [(reply "" 1 "not logged in\n")]}
       let short = run-doctor ["--quiet"] {answers: [$newer $signed_out], proof: ((doctor-proof) | update orca "1.4.999")}
-      assert equal $short.lines ["4. gh is not signed in: not logged in" $"1. warning: Orca is 1.4.999; the factory was tested on ((doctor-versions).orca)"]
-      let findings = 1..5 | each {|check| {check: $"($check)", level: fail, text: "broken"} }
-      assert equal (doctor-lines $findings true | length) 5
-      assert equal (doctor-lines ($findings | append {check: "6", level: warn, text: "old"}) true | last) "and 2 more: run doctor.nu"
+      assert equal [$short.exit_code $short.lines] [1 ["gh is not signed in: not logged in"]]
+      let warned = run-doctor ["--quiet"] {answers: [$newer], proof: ((doctor-proof) | update orca "1.4.999")}
+      assert equal [$warned.exit_code $warned.stdout] [0 ""] $warned.stderr
+      let findings = [
+        {check: "6", level: warn, text: "old"} {check: "23e", level: fail, text: "gone: run it"} {check: "24", level: fail, text: "gone: run it"}
+      ]
+      assert equal (doctor-lines $findings true) ["gone: run it"]
+      assert equal (doctor-lines $findings false) ["6. warning: old" "23e. gone: run it" "24. gone: run it"]
     }}
     {name: "doctor --repo: each line; protection by a ruleset, by classic protection, none (404), and a private plan (403)", run: {||
       let agents_file = {call: $"gh api repos/($REPO)/contents/AGENTS.md", replies: [(reply "# Agents\n\nRun the tests.\nNever force-push; push a branch and open a PR.\n")]}
@@ -9557,7 +9573,7 @@ def sweep-cases []: nothing -> list<any> {
 const ORPHANED_ASK = {ask: orphaned, fields: "key=orphaned-12 item=12"}
 const DOCTOR_ASK = {ask: health, fields: "key=doctor item=none"}
 const ORPHANED_FILE = {"state/health/orphaned-12.json": '{"code":"orphaned","item":12,"title":"widgets: mend the parser","at":"2026-01-05T10:00:00+00:00","asked":true}'}
-const DOCTOR_FILE = {"state/health/doctor.json": '{"code":"health","lines":["23e. gone"],"at":"2026-01-05T11:00:00+00:00","asked":true}'}
+const DOCTOR_FILE = {"state/health/doctor.json": '{"code":"health","lines":["the lead pair is gone"],"at":"2026-01-05T11:00:00+00:00","asked":true}'}
 
 # A job item whose chat is gone, with a worker that may still run.
 const GONE_JOB = {steps: [$JOB "dispatch k=1 role=implement row=standard"], extra: {chat_id: "chat-gone"}, states: {ctx_1: working}}
@@ -9585,7 +9601,7 @@ def health-file-in [run: record, name: string]: nothing -> any {
 }
 
 def health-cases []: nothing -> list<any> {
-  let doctor = {|code| $"def --wrapped main [...arguments: string] {\n  print '23e. the lead pair is gone'\n  exit ($code)\n}\n" }
+  let doctor = {|code| $"def --wrapped main [...arguments: string] {\n  print 'the lead pair is gone'\n  exit ($code)\n}\n" }
   [
     {name: "health: runs in Home only; --setup makes each standing item the bot lacks", run: {||
       let chat = {|id, home, closed| {id: $id, home: $home, closed: $closed} }
@@ -9658,7 +9674,39 @@ def health-cases []: nothing -> list<any> {
       assert ($failed.changes.1 | str contains "--ask Factory health check failed. Acknowledge? --option Acknowledged --recommended 1")
       assert equal $failed.changes.2 "orca bot item comment 3 --text FACTORY ask code=health key=doctor item=none --json"
       let body = open --raw $"($failed.folder)/state/bodies/health-doctor.md"
-      assert equal $body "23e. gone\n\nThis is raised again tomorrow while the check still fails.\n"
+      assert equal $body ([
+        "The factory checks its own setup once a day. This time it found 1 problem:"
+        ""
+        "- the lead pair is gone"
+        ""
+        "The check itself stops no work, but a problem above may."
+        ""
+        "To have it fixed, ask an agent in the dotfiles repo to find the cause, starting from `nu ~/.config/orca-factory/doctor.nu` on the factory's machine. A fix named above is the check's guess."
+        ""
+        "`Acknowledged` only closes this question, and other health questions wait until it is answered. The question comes back at the next daily check while a problem is still there."
+        ""
+      ] | str join "\n")
+    }}
+    {name: "health: the ask of a failed check counts its failures, lists up to five, and leaves warnings out", run: {||
+      let listed = {|findings|
+        let body = health-body {code: health, lines: (doctor-lines $findings true)}
+        {first: ($body | lines | first), problems: ($body | lines | where {|line| $line starts-with "- " }), body: $body}
+      }
+      let failures = {|count| 1..$count | each {|number| {check: "11", level: fail, text: $"broken ($number): run it"} } }
+      let warnings = 1..7 | each {|number| {check: "18", level: warn, text: $"old ($number)"} }
+      let opening = {|count| $"The factory checks its own setup once a day. This time it found ($count):" }
+      let four = do $listed ($warnings ++ (do $failures 4))
+      assert equal $four.first (do $opening "4 problems")
+      assert equal $four.problems (1..4 | each {|number| $"- broken ($number): run it" })
+      assert not ($four.body =~ 'warning|old \d|11\.|more')
+      assert equal (do $listed (do $failures 4)) $four
+      let five = do $listed ((do $failures 5) ++ $warnings)
+      assert equal [$five.first $five.problems] [(do $opening "5 problems") (1..5 | each {|number| $"- broken ($number): run it" })]
+      let six = do $listed ((do $failures 6) ++ $warnings)
+      assert equal $six.first (do $opening "6 problems")
+      assert equal $six.problems [...(1..4 | each {|number| $"- broken ($number): run it" }) "- and 2 more"]
+      let unnamed = health-body {code: health, lines: []}
+      assert equal ($unnamed | lines | first 3) [(do $opening "1 problem") "" "- the check failed and named no problem"]
     }}
     {name: "health: a file asked: true whose ask has an answer is carried out and settled; without one it is raised again, keeping its at", run: {||
       let answered = run-health [] {health: [$DOCTOR_ASK {answer: Acknowledged}], files: $DOCTOR_FILE}
@@ -9887,7 +9935,7 @@ def health-cases []: nothing -> list<any> {
       let started = date now
       let failing = run-sweep "--apply" $IMPLEMENTING ($due | insert files ($first | merge {"doctor.nu": (do $doctor 1), "state/sweep.json": null}))
       assert equal ($failing.stdout | lines | each { from json }) [{done: doctor, passed: false, file: written}] $failing.stderr
-      assert equal (health-file-in $failing doctor.json) {code: health, lines: ["23e. the lead pair is gone"], at: "2026-01-05T11:00:00+00:00", asked: false}
+      assert equal (health-file-in $failing doctor.json) {code: health, lines: ["the lead pair is gone"], at: "2026-01-05T11:00:00+00:00", asked: false}
       assert (((open $"($failing.folder)/state/sweep.json").health_at | into datetime) > ($started - 1sec))
       let passing = run-sweep "--apply" $IMPLEMENTING ($due | insert files ($first | merge {"doctor.nu": (do $doctor 0), "state/sweep.json": null}))
       assert equal ($passing.stdout | lines | each { from json }) [{done: doctor, passed: true, file: removed}] $passing.stderr
@@ -9918,7 +9966,20 @@ def health-cases []: nothing -> list<any> {
       ] $broken.stderr
       let lines = health-file-in $broken doctor.json | get lines
       assert equal ($lines | length) 1
-      assert ($lines.0 starts-with "factory.nu stalled failed: ") $lines.0
+      assert ($lines.0 starts-with "the sweep skipped its pass over the jobs: factory.nu stalled failed: ") $lines.0
+      assert equal (health-body {code: health, lines: $lines} | lines | first 3 | drop nth 1) [
+        "The factory checks its own setup once a day. This time it found 1 problem:" $"- ($lines.0)"
+      ]
+      let failing = run-sweep "--apply" $IMPLEMENTING {
+        from_copy: true, files: {"doctor.nu": (do $doctor 1)}, answers: {"orca bot item list": (reply "" 1 "orca is not running")}
+      }
+      let both = health-file-in $failing doctor.json | get lines
+      assert equal [($both | length) ($both.0 == $lines.0) $both.1] [2 true "the lead pair is gone"] $failing.stderr
+      let silent = "def --wrapped main [...arguments: string] {\n  print --stderr 'no such file'\n  exit 3\n}\n"
+      let unnamed = run-sweep "--apply" $IMPLEMENTING {
+        from_copy: true, files: {"doctor.nu": $silent}, answers: {"orca bot item list": (reply "" 1 "orca is not running")}
+      }
+      assert equal (health-file-in $unnamed doctor.json | get lines | last) "doctor.nu exited 3: no such file" $unnamed.stderr
     }}
     {name: "sweep --check: the ci-red detector's precheck every run, the security one's once a day, none under the hold", run: {||
       let quiet = {states: {ctx_1: working}}

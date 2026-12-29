@@ -2545,7 +2545,7 @@ def "main sweep" [
 
     # A failing `stalled` runs the doctor at once, but at most once a day, so its ask comes
     # back no more often than the daily one.
-    let first = if $listed.error != null { $"factory.nu stalled failed: ($listed.error)" }
+    let first = if $listed.error != null { $"the sweep skipped its pass over the jobs: factory.nu stalled failed: ($listed.error)" }
     let is_forced = $first != null and (is-a-day-since $context stalled_at $now)
     let is_detecting = not (is-held $context)
     let later = if $jobs { [] } else { [
