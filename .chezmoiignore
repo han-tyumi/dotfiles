@@ -66,12 +66,13 @@ Documents
 # .claude applies on Windows too (settings + CLAUDE.md + portable skills); only
 # these Mac-only pieces are skipped: the bash statusline, the agent-browser
 # symlink into /opt/homebrew, and skills whose CLI only the Mac profile provides
-# (the gh stack extension, wt). The whole ~/.agents tree (skill links and
+# (the gh stack extension, wt, remctl). The whole ~/.agents tree (skill links and
 # AGENTS.md) is Mac-only; Windows renders the conventions into CLAUDE.md instead.
 .claude/statusline.sh
 .claude/skills/agent-browser
 .claude/skills/gh-stack
 .claude/skills/git-worktree
+.claude/skills/reminders
 .agents
 # The ~/.local/bin CLIs are bash and nu scripts for the Mac profile, except
 # agent-identity, which git's commit-attribution hook runs through Git Bash.
