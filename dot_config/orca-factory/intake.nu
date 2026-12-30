@@ -19,20 +19,10 @@ use lib.nu *
 # The policy file beside the script, read when `--policy` is not given.
 const OWN_POLICY = path self policy.toml
 
-# What the intake state file holds before intake first writes it. `failing` names the
-# subcommand whose failures `consecutive_errors` counts.
-const EMPTY_STATE = {
-  last_check: null, last_ok: null, last_error: null, consecutive_errors: 0, failing: null, claims: {}
-  day: {date: null, count: 0}
-}
-
 # The folders under the state folder whose files and folders are deleted once they are
 # this old.
 const CLEANED_FOLDERS = [draft handoffs briefs notes slices bodies tags events-off]
 const KEPT_FOR = 14day
-
-# How long a claim holds a slot while its job has not made its item yet.
-const CLAIM_HOLDS_FOR = 2hr
 
 # How old a lock of `claim` may get before the next `claim` breaks it.
 const LOCK_BREAKS_AFTER = 10min
@@ -71,15 +61,7 @@ def open-context [flags: record]: nothing -> record {
 
 def state-file [context: record]: nothing -> string { $"($context.state)/intake.json" }
 
-# The intake state. A file that does not parse is an error, so that its claims are never
-# written over.
-def read-intake [context: record]: nothing -> record {
-  let file = state-file $context
-  if not ($file | path exists) { return $EMPTY_STATE }
-  let read = try { open --raw $file | from json } catch { null }
-  if ($read | describe) !~ '^record' { error make {msg: $"The intake state ($file) does not parse."} }
-  $EMPTY_STATE | merge $read
-}
+def read-intake [context: record]: nothing -> record { read-intake-state (state-file $context) }
 
 def save-intake [context: record, intake: record] {
   if $context.dry_run { return }
@@ -187,12 +169,6 @@ def claim-facts [context: record, issue: record, now: datetime]: nothing -> reco
   }
 }
 
-# A saved claim, its time read and its missing fields filled in.
-def claim-record [saved: record]: nothing -> record {
-  let claim = {requeues: 0, dropped: false} | merge $saved
-  $claim | upsert claimed_at ($claim.claimed_at | into datetime)
-}
-
 # Puts back, drops or forgets each claim of this machine's state as `requeue-action` says,
 # saving the state after each change. A claim whose issue or items cannot be read, or whose
 # label cannot be moved back, is left as it is, and the others go on. Returns those
@@ -227,20 +203,6 @@ def requeue-claims [context: record, now: datetime]: nothing -> list<string> {
   $failures
 }
 
-# How many of this machine's claims hold a slot: those under `CLAIM_HOLDS_FOR` old, not
-# dropped, whose job has not made its item yet.
-def pending-claims [context: record, now: datetime]: nothing -> int {
-  mut pending = 0
-  for entry in ((read-intake $context).claims | transpose url claim) {
-    let issue = issue-place $entry.url
-    let claim = claim-record $entry.claim
-    if $issue == null or $claim.dropped or ($now - $claim.claimed_at) > $CLAIM_HOLDS_FOR { continue }
-    let items = linking-items $context $issue | where {|item| is-claim-item $item $claim.claimed_at }
-    if ($items | is-empty) { $pending = $pending + 1 }
-  }
-  $pending
-}
-
 # Today's claims so far.
 def claims-today [intake: record, now: datetime]: nothing -> int {
   if $intake.day.date? == (day-text $now) { $intake.day.count? | default 0 } else { 0 }
@@ -250,8 +212,12 @@ def claims-today [intake: record, now: datetime]: nothing -> int {
 # more claims today allows. A claim whose job has not made its item yet holds a slot.
 def read-selection [context: record, now: datetime]: nothing -> record {
   let issues = select-issues (search-issues $context) (intake-repos $context)
+
+  # The claims come first: a job that makes its item between the two reads then holds two
+  # slots, where the other order would give it none.
+  let pending = pending-claims (read-intake $context).claims {orca: $context.orca, bot: $context.policy.factory.bot, now: $now}
   let jobs = list-job-items $context.orca $context.policy.factory.bot
-  let free = [((free-slots $context.policy.factory.max_jobs $jobs) - (pending-claims $context $now)) 0] | math max
+  let free = [((free-slots $context.policy.factory.max_jobs $jobs) - ($pending | length)) 0] | math max
   let left_today = [($context.policy.factory.max_intake_per_day - (claims-today (read-intake $context) $now)) 0] | math max
   {issues: $issues, free: $free, left_today: $left_today}
 }
@@ -307,7 +273,7 @@ def "main check" [
 def send-job [context: record, issue: record, body_file: string]: nothing -> record {
   let command = [
     orchestration send "--to" $"bot:($context.policy.factory.bot)" "--chat" new "--type" handoff
-    "--subject" $"Job: ($issue.repo)#($issue.number)" "--body-file" $body_file "--json"
+    "--subject" (job-subject $issue.repo $issue.number) "--body-file" $body_file "--json"
   ]
   if $context.dry_run {
     announce [$context.orca ...$command]

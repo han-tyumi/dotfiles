@@ -377,6 +377,8 @@ def check-cases []: nothing -> list<any> {
       let views = {$own: {state: OPEN, labels: [pallas-claimed]}}
       let pending = run-intake [check] {jobs: [in-progress], views: $views, intake: {claims: {$own: (claim-of 1hr)}}}
       assert equal [$pending.exit_code $pending.printed.0.free] [1 0]
+      let lists = $pending.calls | where {|call| $call starts-with "orca bot item list" and $call has "--limit 100" }
+      assert not ($lists | last | str contains "--link") "the open jobs are read before the claims"
       let started = run-intake [check] {jobs: [in-progress], views: $views, links: {$own: [in-progress]}, intake: {claims: {$own: (claim-of 1hr)}}}
       assert equal $started.printed.0.free 1
       let earlier_run = {status: done, closed_at: ((date now) - 1day)}

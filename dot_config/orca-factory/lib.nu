@@ -2323,6 +2323,44 @@ export def select-issues [issues: list<any>, repos: list<string>]: nothing -> li
   } | sort-by rank | reject rank
 }
 
+# What a repo has open that a job could start from, as {repo, issues, counts}. `open` is
+# {issues, prs}, the open ones as gh lists them, and `facts` is {authors, items, awaited,
+# policy}: whose issues may become jobs, the states of the bot's open items, the links of the
+# issues whose job was asked for and has made no item yet, and the repo's policy.
+#
+# An issue has a job when an open item names it as its job or links it, which `admit` refuses
+# as a duplicate, or when its job is awaited. The claimed label alone is no job, because it
+# stays on an issue whose job ended: `claimed` marks an issue that carries it. `queued` marks
+# one that intake takes by itself. Bugs come first, then the lowest number.
+export def startable-work [open: record, facts: record]: nothing -> record {
+  let policy = $facts.policy
+  let items = $facts.items | where {|item| not $item.closed }
+  let named = $items | each {|item| [$item.source ...($item.links | each {|link| $link.ref })] } | flatten
+  let job_issues = $named | each {|link| (issue-place $link).url? } | compact | append $facts.awaited
+  let job_prs = $items | each {|item| $item.pr?.url? } | compact | each { lowercase }
+  let is_own = {|entry| $entry.author.login? in $facts.authors }
+  let own = $open.issues | where {|issue| do $is_own $issue } | each {|issue|
+    let labels = $issue.labels | each {|label| $label.name }
+    {
+      repo: $policy.repo, number: $issue.number, title: $issue.title, labels: $labels
+      queued: ($policy.intake and $policy.factory.intake_label in $labels)
+      claimed: ($policy.factory.claimed_label in $labels)
+      url: $"https://github.com/($policy.repo)/issues/($issue.number)"
+    }
+  }
+  let issues = $own | where {|issue| $issue.url not-in $job_issues }
+  {
+    repo: $policy.repo
+    issues: ($issues | sort-by {|issue| "bug" not-in $issue.labels } {|issue| $issue.number })
+    counts: {
+      startable: ($issues | length)
+      issues_by_others: (($open.issues | length) - ($own | length))
+      issues_with_job: (($own | length) - ($issues | length))
+      pull_requests_without_job: ($open.prs | where {|pr| ($pr.url | lowercase) not-in $job_prs } | length)
+    }
+  }
+}
+
 # How many more jobs may start: `max_jobs` less the jobs that are Planned, In progress or
 # Waiting. A job that waits on the owner holds no slot.
 export def free-slots [max_jobs: int, jobs: list<any>]: nothing -> int {
@@ -2367,6 +2405,46 @@ export def requeue-action [claim: record, facts: record]: nothing -> string {
 # closed after the claim.
 export def is-claim-item [item: record, claimed_at: datetime]: nothing -> bool {
   not $item.closed or $item.closed_at? == null or $item.closed_at >= $claimed_at
+}
+
+# What the intake state file holds before intake first writes it. `failing` names the
+# subcommand whose failures `consecutive_errors` counts.
+const EMPTY_INTAKE = {
+  last_check: null, last_ok: null, last_error: null, consecutive_errors: 0, failing: null, claims: {}
+  day: {date: null, count: 0}
+}
+
+# The intake state in a file. A file that does not parse is an error, so that its claims are
+# never written over.
+export def read-intake-state [file: string]: nothing -> record {
+  if not ($file | path exists) { return $EMPTY_INTAKE }
+  let read = try { open --raw $file | from json } catch { null }
+  if ($read | describe) !~ '^record' { error make {msg: $"The intake state ($file) does not parse."} }
+  $EMPTY_INTAKE | merge $read
+}
+
+# A saved claim, its time read and its missing fields filled in.
+export def claim-record [saved: record]: nothing -> record {
+  let claim = {requeues: 0, dropped: false} | merge $saved
+  $claim | upsert claimed_at ($claim.claimed_at | into datetime)
+}
+
+# How long a claim stands while its job has not made its item yet.
+const CLAIM_HOLDS_FOR = 2hr
+
+# The links of the issues whose claim still waits for its job: a claim under
+# `CLAIM_HOLDS_FOR` old, not dropped, whose job has not made its item yet. `claims` are those
+# of the intake state, by link, and `facts` is {orca, bot, now}.
+export def pending-claims [claims: record, facts: record]: nothing -> list<string> {
+  mut pending = []
+  for entry in ($claims | transpose url claim) {
+    let issue = issue-place $entry.url
+    let claim = claim-record $entry.claim
+    if $issue == null or $claim.dropped or ($facts.now - $claim.claimed_at) > $CLAIM_HOLDS_FOR { continue }
+    let items = list-linking-rows $facts.orca $facts.bot $issue.url | where {|item| is-claim-item $item $claim.claimed_at }
+    if ($items | is-empty) { $pending = $pending | append $issue.url }
+  }
+  $pending
 }
 
 # The automation that runs each detector, whose being enabled makes doctor check 22 watch it.
@@ -4256,6 +4334,12 @@ export def handoff-body [fields: record]: nothing -> string {
   ] | compact | str join "\n"
 }
 
+# The subject of a job's opening mail. An issue's names its number, so that the replies to
+# several jobs of one repo can be told apart.
+export def job-subject [repo: string, issue_number: any]: nothing -> string {
+  if $issue_number == null { $"Job: ($repo)" } else { $"Job: ($repo)#($issue_number)" }
+}
+
 # Reads a body `handoff-body` wrote, as {repo, source, request_file, previous}. `source` is
 # the link of an issue of the repo, with a null `request_file`, or `owner request`.
 export def handoff-record [body: string]: nothing -> record {
@@ -4289,14 +4373,17 @@ export def run-ext [command: string, arguments: list<string>]: nothing -> record
   }
 }
 
+# Which of these fields a value from outside lacks: all of them when it is no record.
+export def missing-fields [fields: list<string>]: any -> list<string> {
+  let value = $in
+  if ($value | describe) !~ '^record' { return $fields }
+  $fields | where {|field| $field not-in ($value | columns) }
+}
+
 # Raises unless a record from outside holds these fields.
 export def require-fields [what: string, fields: list<string>]: any -> any {
   let value = $in
-  let missing = if ($value | describe) starts-with "record" {
-    $fields | where {|field| $field not-in ($value | columns) }
-  } else {
-    $fields
-  }
+  let missing = $value | missing-fields $fields
   if ($missing | is-not-empty) {
     error make {msg: $"Orca output changed: ($what) has no ($missing | str join ', ')."}
   }
@@ -4810,9 +4897,10 @@ export def load-policy [path: path]: nothing -> record {
   $policy | upsert rates (if $is_rate { {fable_point: $given} } else { {} })
 }
 
-# The repos of Orca's list, each with what `policy-for` returns for it under `policy`.
-export def listed-repos [orca: string, gh: string, policy: record]: nothing -> list<any> {
-  let login = gh-output $gh [api user "--jq" ".login"] | str trim
+# The repos of Orca's list, each with what `policy-for` returns for it under `policy`. The
+# account that runs the factory is read with `gh`, unless `login` names it.
+export def listed-repos [orca: string, gh: string, policy: record, --login: string]: nothing -> list<any> {
+  let login = $login | default { gh-output $gh [api user "--jq" ".login"] | str trim }
   list-repos $orca | each {|clone|
     $clone | insert policy (policy-for $policy $clone.repo {login: $login, path: $clone.path, os: $nu.os-info.name})
   }
@@ -4955,12 +5043,17 @@ export def item-rows [result: any]: nothing -> list<any> {
   }
 }
 
+# The states of a bot's open items, those that hold no job among them.
+export def list-open-states [orca: string, bot: string]: nothing -> list<any> {
+  mut states = []
+  for number in (list-open-items $orca $bot) { $states = $states | append (parse-state (read-item $orca $number)) }
+  $states
+}
+
 # The jobs of a bot that are not over, as the states of their items. With `--closed-since`,
 # also those closed since then.
 export def list-job-items [orca: string, bot: string, --closed-since: datetime]: nothing -> list<any> {
-  mut jobs = []
-  for number in (list-open-items $orca $bot) { $jobs = $jobs | append (parse-state (read-item $orca $number)) }
-  let open = $jobs | where {|job| $job.has_job and not $job.closed }
+  let open = list-open-states $orca $bot | where {|job| $job.has_job and not $job.closed }
   if $closed_since == null { return $open }
   # Closed items are read six at a time, and the first that fails raises its error.
   let read = list-closed-items $orca $bot $closed_since | par-each --keep-order --threads 6 {|number|

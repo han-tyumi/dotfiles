@@ -3,9 +3,9 @@
 # Runs the factory's jobs, one step for each call. Everything the script knows about a job
 # is on the job's item, so a call needs no memory of the one before.
 #
-# A subcommand prints one JSON object on stdout (`repos`: one repo on each line) and words
-# for a person on stderr. With --dry-run it changes nothing, writes no file and prints the
-# commands it would run on stderr.
+# A subcommand prints one JSON object on stdout (`repos`: one repo on each line; `backlog`:
+# one object on each line) and words for a person on stderr. With --dry-run it changes
+# nothing, writes no file and prints the commands it would run on stderr.
 #
 # Exit codes:
 #   0   done
@@ -73,12 +73,25 @@ const FINDING_LENGTH = 200
 const FINDINGS_SHOWN = 6
 const IN_REVIEW = "more in the attached review"
 
+# How many issues of a repo `backlog` shows: of each repo, and of the one `--repo` names.
+const BACKLOG_OF_EACH = 5
+const BACKLOG_OF_ONE = 15
+
+# How many open issues, and how many open pull requests, `backlog` reads of a repo at most. A
+# read that reaches it was cut: gh lists the newest first, so the lowest numbers are missing.
+const BACKLOG_READ = 1000
+
 # What a report path may hold, once its backslashes are forward slashes: letters, digits,
 # `/`, `:`, `.`, `_`, `-` and spaces.
 const REPORT_PATH = '^[\p{L}\p{N}/:._ -]+$'
 
 # The name `job` gives the file of a job's handoff, without `.md`.
 const HANDOFF_NAME = '^\d{8}-\d{6}-[0-9a-f]{4}$'
+
+# How long an issue that `job` handed off counts as having a job before an item says so. Its
+# chat makes the item within a minute or two, so a quarter of an hour leaves room for a slow
+# start, and an issue whose job was refused is soon listed again.
+const HANDOFF_HOLDS_FOR = 15min
 
 def slashed []: string -> string { str replace --all '\' '/' }
 
@@ -417,17 +430,16 @@ def follow-pull-request [context: record, state: record, pr: any, facts: record]
 }
 
 def main [] {
-  print --stderr "Usage: factory.nu <repos|policy|draft|job|forward|returned|admit|open|state|record|next|start|followup|note|wait|ask|land|close|stalled|sweep|health> [flags]"
+  print --stderr "Usage: factory.nu <repos|backlog|policy|draft|job|forward|returned|admit|open|state|record|next|start|followup|note|wait|ask|land|close|stalled|sweep|health> [flags]"
   exit 2
 }
 
-# The repos Orca has a clone of that jobs may run in.
-def list-allowed-repos [context: record]: nothing -> list<string> {
-  let login = github-login $context
-  let rows = load-policy $context.policy
-  list-repos $context.orca | where {|clone|
-    not (policy-for $rows $clone.repo {login: $login, path: $clone.path, os: $nu.os-info.name}).excluded
-  } | get repo
+# The repos Orca has a clone of that jobs may run in, each once with its `policy`, however
+# many clones Orca has. `login` is the account that runs the factory.
+def list-allowed-repos [context: record, login: string]: nothing -> list<any> {
+  listed-repos $context.orca $context.gh (load-policy $context.policy) --login $login
+  | where {|place| not $place.policy.excluded }
+  | uniq-by repo
 }
 
 # Lists the repos that jobs may run in, one on each line.
@@ -436,7 +448,99 @@ def "main repos" [
 ] {
   run-command {||
     let context = open-context {orca: $orca, gh: $gh, state: $state, policy: $policy, dry_run: $dry_run}
-    list-allowed-repos $context | each { print $in } | ignore
+    for place in (list-allowed-repos $context (github-login $context)) { print $place.repo }
+  }
+}
+
+# The rows a `gh` list printed. Raises when one of them lacks a field.
+def read-rows [command: string, fields: list<string>]: string -> list<any> {
+  let rows = $in | from json
+  for row in $rows {
+    let missing = $row | missing-fields $fields
+    if ($missing | is-not-empty) { error make {msg: $"($command) gave a row with no ($missing | str join ', ')"} }
+  }
+  $rows
+}
+
+# A repo's open issues and pull requests as gh lists them, as {issues, prs, cut}: `cut` says
+# that a list has more than was read. A repo that has issues turned off has none.
+def read-open-work [context: record, repo: string]: nothing -> record {
+  let list_arguments = [list "-R" $repo "--state" open "--limit" $"($BACKLOG_READ)" "--json"]
+  let run = run-ext $context.gh [issue ...$list_arguments "number,title,labels,author"]
+  let has_none = $run.exit_code != 0 and $run.stderr has "has disabled issues"
+  if $run.exit_code != 0 and not $has_none { error make {msg: $"gh issue list failed: ($run.stderr | one-line)"} }
+  let issues = if $has_none { [] } else { $run.stdout | read-rows "gh issue list" [number title labels author] }
+  let prs = gh-output $context.gh [pr ...$list_arguments url] | read-rows "gh pr list" [url]
+  {issues: $issues, prs: $prs, cut: ($BACKLOG_READ in [($issues | length) ($prs | length)])}
+}
+
+# The links of the issues `job` handed off within `HANDOFF_HOLDS_FOR`. A file that is gone by
+# now or does not read as a handoff names none.
+def recent-handoffs [context: record, now: datetime]: nothing -> list<string> {
+  let folder = $"($context.state)/handoffs"
+  if ($folder | path type) != dir { return [] }
+  ls $folder
+  | where {|file| ($file.name | path parse).stem =~ $HANDOFF_NAME and ($now - $file.modified) <= $HANDOFF_HOLDS_FOR }
+  | each {|file| try { (issue-place (handoff-record (open --raw $file.name | into string)).source).url? } catch { null } }
+  | compact
+}
+
+# Lists the open issues a job could start from, a line for each, and after those of a repo one
+# line of counts: how many are `startable`, how many `more` there are than were shown, and what
+# cannot be started from here. `cut` on that line says that the repo has more open than was
+# read. Without --repo it shows the first few of each repo that jobs may run in, and with it
+# more of that one; --all shows every issue of it. A repo with nothing to count has no line,
+# and when that is every one of them, one line says so.
+#
+# A repo that cannot be read, or of which gh leaves out a field, is a line on stderr and leaves
+# the other repos be. The exit code is then 1, with the lines of the others printed: 10 is for
+# Orca's own output.
+def "main backlog" [
+  --repo: string
+  --all
+  --orca: path = "orca", --gh: path = "gh", --state: path, --policy: path, --dry-run
+] {
+  if $all and $repo == null { misuse "--all goes with --repo." }
+  run-command {||
+    let context = open-context {orca: $orca, gh: $gh, state: $state, policy: $policy, dry_run: $dry_run}
+    let login = github-login $context
+    let allowed = list-allowed-repos $context $login
+    let places = if $repo == null { $allowed } else { $allowed | where repo == ($repo | lowercase) }
+    if $repo != null and $places == [] {
+      stop 4 {refused: "not a listed repo"} (unlisted-words $repo ($allowed | get repo))
+    }
+    let bot = (load-policy $context.policy).factory.bot
+    let claims = (read-intake-state $"($context.state)/intake.json").claims
+    let now = date now
+
+    # The awaited jobs come before the items: one that makes its item between the two reads is
+    # then in both, where the other order would leave its issue out of either.
+    let awaited = (pending-claims $claims {orca: $context.orca, bot: $bot, now: $now}) ++ (recent-handoffs $context $now)
+    let facts = {
+      authors: ([$login (app-author $context.state)] | compact)
+      awaited: $awaited
+      items: (list-open-states $context.orca $bot)
+    }
+    let readings = $places | par-each --keep-order --threads 6 {|place|
+      try {
+        let open_work = read-open-work $context $place.repo
+        let startable = startable-work $open_work ($facts | insert policy $place.policy)
+        {work: ($startable | insert cut $open_work.cut), error: null}
+      } catch {|problem| {work: null, error: $"($place.repo) could not be read: ($problem.msg | one-line)"} }
+    }
+
+    let repo_works = $readings | get work | compact | where {|work| $work.counts | values | any {|count| $count > 0 } }
+    let limit = if $repo == null { $BACKLOG_OF_EACH } else { $BACKLOG_OF_ONE }
+    for work in $repo_works {
+      let shown = if $all { $work.issues } else { $work.issues | first $limit }
+      for issue in $shown { show $context $issue }
+      let counts = {repo: $work.repo} | merge $work.counts | insert more (($work.issues | length) - ($shown | length))
+      show $context ($counts | merge (if $work.cut { {cut: true} } else { {} }))
+    }
+    let failures = $readings | get error | compact
+    for failure in $failures { print --stderr $failure }
+    if ($failures | is-not-empty) { exit 1 }
+    if ($repo_works | is-empty) { show $context {backlog: empty} }
   }
 }
 
@@ -472,12 +576,17 @@ def require-short [words: string] {
   }
 }
 
+# What a person is told when jobs may not run in a repo. `allowed` names those they may run in.
+def unlisted-words [repo: string, allowed: list<string>]: nothing -> string {
+  let choices = if $allowed == [] { "none" } else { $allowed | str join ", " }
+  $"Jobs may not run in ($repo). The repos they may run in: ($choices)."
+}
+
 # Ends the script unless jobs may run in a repo.
 def require-listed-repo [context: record, repo: string] {
-  let allowed = list-allowed-repos $context
+  let allowed = list-allowed-repos $context (github-login $context) | get repo
   if ($repo | lowercase) not-in $allowed {
-    let choices = if $allowed == [] { "none" } else { $allowed | str join ", " }
-    stop 4 {sent: false, refused: "not a listed repo"} $"Jobs may not run in ($repo). The repos they may run in: ($choices)."
+    stop 4 {sent: false, refused: "not a listed repo"} (unlisted-words $repo $allowed)
   }
 }
 
@@ -545,7 +654,7 @@ def "main job" [
       if $job.request_file != null and not ($job.request_file | path exists) { error make {msg: $"The request ($job.request_file) is gone."} }
       require-listed-repo $context $job.repo
       let bot = (load-policy $context.policy).factory.bot
-      return (send-handoff $context $bot ["--chat" new] $"Job: ($job.repo)" $body_file)
+      return (send-handoff $context $bot ["--chat" new] (job-subject $job.repo (issue-place $job.source).number?) $body_file)
     }
 
     let request = if $issue == null { open --raw $request_file | into string }
@@ -561,7 +670,7 @@ def "main job" [
     save-text $context $body_file (handoff-body {
       repo: $repo, issue: $place.url?, request_file: $"($name)-request.md", previous: $previous
     })
-    send-handoff $context $bot ["--chat" new] $"Job: ($repo)" $body_file
+    send-handoff $context $bot ["--chat" new] (job-subject ($place.repo? | default $repo) $place.number?) $body_file
   }
 }
 
@@ -691,18 +800,19 @@ def read-handoff [context: record, command: string, file: path]: nothing -> reco
   $job | update request_file $request_file
 }
 
-# Whether one of these authors wrote an issue. Nothing else of the issue is read.
-def is-by [context: record, issue: record, authors: list<string>]: nothing -> bool {
-  let view = gh-output $context.gh [issue view $"($issue.number)" "-R" $issue.repo "--json" author] | from json
-  $view.author.login? in $authors
-}
-
-# Why an issue may not become a job, or null. The bot's open items are asked for only when the
-# account that runs the factory or the factory's own app wrote the issue, and the issue's text
-# is not read.
-def issue-refusal [context: record, issue: record, login: string, bot: string]: nothing -> any {
+# Why an issue may not become a job, or null. A closed one may become one only as the
+# `follow_up` of an earlier job, whose merge can have closed that issue. Any other state is
+# refused, such as the MERGED of a link that is really a pull request. The bot's open items
+# are asked for only when the account that runs the factory or the factory's own app wrote the
+# issue, and the issue's text is not read.
+def issue-refusal [context: record, issue: record, login: string, bot: string, --follow-up]: nothing -> any {
   let authors = [$login (app-author $context.state)] | compact
-  if not (is-by $context $issue $authors) { return $"the issue is not by ($authors | each { shown-author } | str join ' or ')" }
+  let view = gh-output $context.gh [issue view $"($issue.number)" "-R" $issue.repo "--json" "author,state"] | from json
+  if $view.author.login? not-in $authors { return $"the issue is not by ($authors | each { shown-author } | str join ' or ')" }
+  if $view.state? == null { error make {msg: $"gh issue view gave no state for ($issue.url)."} }
+  if $view.state not-in (if $follow_up { [OPEN CLOSED] } else { [OPEN] }) {
+    return "the issue is not open: reopen it, or type the request in words"
+  }
   let item = list-linking-items $context.orca $bot $issue.url | get -o 0
   if $item != null { $"duplicate of item ($item)" }
 }
@@ -717,7 +827,7 @@ def read-issue [context: record, issue: record, login: string, policy: record, c
 }
 
 # Says whether a handoff's job may run, and prints its request. An issue is one only when the
-# account that runs the factory wrote it, and no open item links it.
+# account that runs the factory wrote it, it is open and no open item links it.
 def "main admit" [
   --handoff: path
   --usage: path
@@ -739,7 +849,7 @@ def "main admit" [
     let request = if $place == null {
       {request: (open --raw $job.request_file | into string | first-characters 1500)}
     } else {
-      let refusal = issue-refusal $context $place $login $rows.factory.bot
+      let refusal = issue-refusal $context $place $login $rows.factory.bot --follow-up=($job.previous != null)
       if $refusal != null { return (do $refuse $refusal) }
       let issue = read-issue $context $place $login $rows $rows.request_comments
       let counted = if $issue.comments? != null { cut-comments $issue.comments 1500 } else { {} }
@@ -781,7 +891,9 @@ def "main open" [
     if $place != null and $kind != null { misuse "--kind is for a typed request: an issue's title and labels give its kind." }
     let login = github-login $context
     let rows = if $place != null { (read-repo $context $job.repo $login).policy }
-    let refusal = if $place != null { issue-refusal $context $place $login $rows.factory.bot }
+    let refusal = if $place != null {
+      issue-refusal $context $place $login $rows.factory.bot --follow-up=($job.previous != null)
+    }
     if $refusal != null { return (show $context {decision: refused, reason: $refusal}) }
     let issue = if $place != null { read-issue $context $place $login $rows none }
     let job_kind = $issue.kind? | default (job-kind "" [] $kind [])

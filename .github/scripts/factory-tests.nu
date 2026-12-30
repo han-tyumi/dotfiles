@@ -3111,14 +3111,14 @@ def with-usage [folder: string, reading_commands: list<list<string>>]: list<stri
 
 const READS = [
   "orca account list" "orca bot item show" "orca bot item list" "orca bot chats" "orca bot work list" "orca repo list" "orca orchestration worker-show" "orca automations list"
-  "gh api " "gh issue view" "gh pr view" "gh pr checks" "chezmoi verify" "gh run list" "gh run view" "gh issue list"
+  "gh api " "gh issue view" "gh pr view" "gh pr checks" "chezmoi verify" "gh run list" "gh run view" "gh issue list" "gh pr list"
 ]
 
 # Runs a `factory.nu` subcommand against the stand-in, in a folder of its own.
 #
 # `options`, all optional: `steps`, `states` and `extra` of `build-item`; `pr`, the changes of
-# `build-pr`; `row`, the repo's policy row, or null for none; `chat`, the chat that runs it,
-# or null for a shell outside any chat;
+# `build-pr`; `row`, the repo's policy row, or null for none; `other_rows`, the rows of other
+# repos by name; `chat`, the chat that runs it, or null for a shell outside any chat;
 # `answers`, a record of the stand-in's replies by call, read before `job-answers`; `files`,
 # texts by file name; `file_times`, the modification time of some of those files, by name; `from_copy`, which runs a copy that stands beside the policy and waits
 # for nothing; `weekly`, a reading for that copy to use in place of its own.
@@ -3137,7 +3137,8 @@ def run-factory [arguments: list<string>, options: record = {}]: nothing -> reco
   }
   write-stand-in $folder ($given ++ (job-answers $item (build-pr ($options.pr? | default {}))))
   let row = if "row" in $options { $options.row } else { {} }
-  with-rows (if $row != null { {repos: {$REPO: $row}} } else { {} }) | to toml | save $"($folder)/policy.toml"
+  let repo_rows = $options.other_rows? | default {} | merge (if $row != null { {$REPO: $row} } else { {} })
+  with-rows (if $repo_rows != {} { {repos: $repo_rows} } else { {} }) | to toml | save $"($folder)/policy.toml"
   "Mend the parser.\n" | save $"($folder)/task.md"
   if $options.usage? != null { $options.usage | save-usage $"($folder)/usage.json" }
   for file in ($options.files? | default {} | transpose name text) {
@@ -3450,6 +3451,15 @@ def intake-cases []: nothing -> list<any> {
       assert-holds $run {exit_code: 0, stdout: $"($REPO)\n", changes: []}
       assert equal (run-factory [repos] {row: null}).stdout ""
     }}
+    {name: "repos and backlog: a repo with two clones is listed once", run: {||
+      let clones = open --raw ($SCRIPTS | path join fixtures repo-list.json) | from json
+        | update result.repos { append ($in | each {|clone| $clone | merge {id: $"second-($clone.id)", path: $"($clone.path)-2"} }) }
+      let answers = open-work [(listed-issue 5)] | insert "orca repo list" (reply ($clones | to json))
+      assert equal (run-factory [repos] {answers: $answers}).stdout $"($REPO)\n"
+      for flags in [[] ["--repo" $REPO]] {
+        assert equal (run-backlog $flags {answers: $answers}).lines [(issue-line 5) (count-line {startable: 1})]
+      }
+    }}
     {name: "repos: a failed read of the login or of the repos lists nothing", run: {||
       let broken = {"gh api user": (reply "octo-dev" 1 "not signed in")}
       assert-holds (run-factory [repos] {answers: $broken}) {exit_code: 1, stdout: ""}
@@ -3628,6 +3638,283 @@ def retried-links []: nothing -> list<any> {
   [
     {kind: dispatch, ref: ctx_1, latest: null, state: stopped}
     {kind: dispatch, ref: ctx_2, latest: null, state: completed, report: (job-report implement)}
+  ]
+}
+
+const OTHER_REPO = "octo-dev/dotfiles"
+
+# An open issue as `gh issue list` shows it.
+def listed-issue [number: int, changes: record = {}]: nothing -> record {
+  let given = {author: octo-dev, labels: []} | merge $changes
+  {number: $number, title: $"Issue ($number)", labels: ($given.labels | wrap name), author: {login: $given.author}}
+}
+
+# An open pull request of the test repo as `gh pr list` shows it.
+def listed-pr [number: int]: nothing -> record { {url: $"https://github.com/Octo-Dev/Widgets/pull/($number)"} }
+
+# The stand-in's answers for what a repo has open.
+def open-work [issues: list<any>, prs: list<any> = [], --repo: string = $REPO]: nothing -> record {
+  {$"gh issue list -R ($repo) ": (reply ($issues | to json)), $"gh pr list -R ($repo) ": (reply ($prs | to json))}
+}
+
+# The line `backlog` prints for an issue of the test repo.
+def issue-line [number: int, changes: record = {}]: nothing -> record {
+  {
+    repo: $REPO, number: $number, title: $"Issue ($number)", labels: [], queued: false, claimed: false
+    url: $"https://github.com/octo-dev/widgets/issues/($number)"
+  } | merge $changes
+}
+
+# The line of counts `backlog` prints for the test repo.
+def count-line [changes: record]: nothing -> record {
+  {repo: $REPO, startable: 0, issues_by_others: 0, issues_with_job: 0, pull_requests_without_job: 0, more: 0} | merge $changes
+}
+
+# Runs `backlog` and asserts that it changed nothing and left the state folder as it was. Adds
+# the objects it printed as `lines`.
+def run-backlog [flags: list<string>, options: record = {}]: nothing -> record {
+  let run = run-factory [backlog ...$flags] $options
+  assert equal $run.changes []
+  let state = $"($run.folder)/state"
+  let given = $options.files? | default {} | transpose name text | where {|file| $file.name starts-with "state/" }
+  if $given == [] { assert not ($state | path exists) } else {
+    assert equal (glob --no-dir $"($state)/**/*" | length) ($given | length)
+    for file in $given {
+      assert equal (open --raw $"($run.folder)/($file.name)") ($file.text | str replace --all "<dir>" $run.folder)
+    }
+  }
+  $run | insert lines ($run.stdout | lines | each { from json })
+}
+
+# The intake state with a claim of the test issue made some time ago.
+def claimed-since [age: duration, changes: record = {}]: nothing -> record {
+  let claim = {claimed_at: ((date now) - $age | format date "%+"), requeues: 0} | merge $changes
+  {"state/intake.json": ({claims: {$ISSUE_URL: $claim}} | to json)}
+}
+
+def backlog-cases []: nothing -> list<any> {
+  let two_repos = {other_rows: {$OTHER_REPO: {}}}
+  let app_file = {"state/app/app.json": ($APP_FILE | values | first)}
+  let many = 1..17 | each {|number| listed-issue $number }
+  let linking = $"orca bot item list --bot Pallas --link ($ISSUE_URL) "
+  let one_issue = open-work [(listed-issue 5)]
+  let claimed_issue = open-work [(listed-issue 5 {labels: [pallas-claimed]})]
+  [
+    {name: "backlog: bugs come first, then the lowest number, each with what starts it", run: {||
+      let issues = [(listed-issue 9) (listed-issue 8 {labels: [docs bug]}) (listed-issue 3) (listed-issue 6 {labels: [bug]})]
+      let run = run-backlog [] {answers: (open-work $issues)}
+      assert-holds $run {exit_code: 0, stderr: ""}
+      assert equal $run.lines [
+        (issue-line 6 {labels: [bug]}) (issue-line 8 {labels: [docs bug]}) (issue-line 3) (issue-line 9) (count-line {startable: 4})
+      ]
+    }}
+    {name: "backlog: an issue with the intake label is queued where intake runs", run: {||
+      let answers = open-work [(listed-issue 5 {labels: [pallas]})]
+      for case in [[{} true] [{intake: false} false]] {
+        let run = run-backlog [] {answers: $answers, row: $case.0}
+        assert equal ($run.lines | first).queued $case.1
+      }
+    }}
+    {name: "backlog: five of each repo, fifteen of the one named, and all of it with --all", run: {||
+      let answers = open-work $many | merge (open-work ($many | first 6) --repo $OTHER_REPO)
+      let of_each = (run-backlog [] ($two_repos | insert answers $answers)).lines
+      assert equal ($of_each | get number? | compact) [1 2 3 4 5 1 2 3 4 5]
+      assert equal ($of_each | where more? != null | select repo startable more) [[repo startable more]; [$REPO 17 12] [$OTHER_REPO 6 1]]
+      for case in [[[] 15 2] [["--all"] 17 0]] {
+        let run = run-backlog ["--repo" "Octo-Dev/Widgets" ...$case.0] ($two_repos | insert answers $answers)
+        assert equal ($run.lines | drop | get number) (1..$case.1 | each { $in })
+        assert equal ($run.lines | last) (count-line {startable: 17, more: $case.2})
+        assert not ($run.calls | any {|call| $call has $OTHER_REPO }) "it read another repo"
+      }
+    }}
+    {name: "backlog: the login and the repo list are read once", run: {||
+      for flags in [[] ["--repo" $REPO]] {
+        let run = run-backlog $flags {answers: $one_issue}
+        for call in ["gh api user" "orca repo list"] {
+          assert equal ($run.calls | where {|made| $made starts-with $call } | length) 1 $call
+        }
+      }
+    }}
+    {name: "backlog: a list with as many rows as one read takes was cut", run: {||
+      let full = 1..1000 | each {|number| listed-issue $number }
+      let prs = 1..1000 | each {|number| listed-pr $number }
+      let cases = [
+        [issues prs counts];
+        [$full [] {startable: 1000, more: 995, cut: true}]
+        [($full | skip 1) [] {startable: 999, more: 994}]
+        [[] $prs {pull_requests_without_job: 1000, cut: true}]
+      ]
+      for case in $cases {
+        let run = run-backlog [] {answers: (open-work $case.issues $case.prs)}
+        assert equal ($run.lines | last) (count-line $case.counts)
+        assert equal ($run.calls | where {|call| $call has "--limit 1000 " } | length) 2
+      }
+    }}
+    {name: "backlog: issues of others are counted, and those of the factory's app can start", run: {||
+      let issues = [(listed-issue 3 {author: "app/octo-bot"}) (listed-issue 4 {author: guest}) (listed-issue 5 {author: "app/other-bot"})]
+      let with_app = run-backlog [] {answers: (open-work $issues), files: $app_file}
+      assert equal $with_app.lines [(issue-line 3) (count-line {startable: 1, issues_by_others: 2})]
+      assert equal (run-backlog [] {answers: (open-work $issues)}).lines [(count-line {issues_by_others: 3})]
+    }}
+    {name: "backlog: an issue that an open job names has a job", run: {||
+      let answers = open-work [(listed-issue 5) (listed-issue 6)]
+      let run = run-backlog [] {answers: ($answers | merge (open-items [{number: 14, steps: [$ISSUE_JOB]}]))}
+      assert equal $run.lines [(issue-line 6) (count-line {startable: 1, issues_with_job: 1})]
+    }}
+    {name: "backlog: an issue that an open item links has a job, also when the item holds none", run: {||
+      let answers = open-work [(listed-issue 5) (listed-issue 6)]
+      let cases = [
+        [link status has_job];
+        [$ISSUE_URL in-progress true]
+        ["https://github.com/Octo-Dev/Widgets/issues/5" planned true]
+        [$ISSUE_URL done false]
+        ["https://github.com/octo-dev/widgets/pull/5" in-progress false]
+      ]
+      for case in $cases {
+        let extra = {status: $case.status, links: [{kind: url, ref: $case.link}]}
+        let run = run-backlog [] {answers: ($answers | merge (open-items [{number: 14, steps: [{note: "Hello."}], extra: $extra}]))}
+        let expected = if $case.has_job { [(issue-line 6) (count-line {startable: 1, issues_with_job: 1})] } else {
+          [(issue-line 5) (issue-line 6) (count-line {startable: 2})]
+        }
+        assert equal $run.lines $expected $"($case.link) ($case.status)"
+      }
+    }}
+    {name: "backlog: an issue handed off within a quarter of an hour has a job before an item says so", run: {||
+      let cases = [
+        [name file text age has_job];
+        ["just handed off" $STEM $ISSUE_BODY 1min true]
+        ["inside the window" $STEM $ISSUE_BODY 14min true]
+        ["outside the window" $STEM $ISSUE_BODY 16min false]
+        ["another issue" $STEM ($ISSUE_BODY | str replace "issues/5" "issues/6") 1min false]
+        ["a typed request" $STEM $HANDOFF 1min false]
+        ["a file that is no handoff" $STEM "Mend it.\n" 1min false]
+        ["a handoff of intake's" "octo-dev-widgets-5" $ISSUE_BODY 1min false]
+      ]
+      for case in $cases {
+        let file = $"state/handoffs/($case.file).md"
+        let run = run-backlog [] {
+          answers: $one_issue, files: ({} | insert $file $case.text), file_times: ({} | insert $file ((date now) - $case.age))
+        }
+        assert-holds $run {exit_code: 0, stderr: ""}
+        let expected = if $case.has_job { [(count-line {issues_with_job: 1})] } else { [(issue-line 5) (count-line {startable: 1})] }
+        assert equal $run.lines $expected $case.name
+      }
+    }}
+    {name: "backlog: the awaited jobs are read before the items", run: {||
+      let run = run-backlog [] {answers: $claimed_issue, files: (claimed-since 10min)}
+      let reads = $run.calls | where {|call| $call starts-with "orca bot item list" }
+      assert equal ($reads | each {|call| $call has "--link" }) [true false]
+    }}
+    {name: "backlog: the claimed label without a job hides no issue", run: {||
+      let cases = [
+        [labels row changes];
+        [[pallas-claimed] {} {claimed: true}]
+        [[pallas-claimed pallas] {} {claimed: true, queued: true}]
+        [[pallas-claimed pallas] {intake: false} {claimed: true}]
+      ]
+      for case in $cases {
+        let run = run-backlog [] {answers: (open-work [(listed-issue 5 {labels: $case.labels})]), row: $case.row}
+        assert equal $run.lines [(issue-line 5 ({labels: $case.labels} | merge $case.changes)) (count-line {startable: 1})]
+      }
+    }}
+    {name: "backlog: a claim counts as a job until its job has made its item", run: {||
+      let closed_item = {|age| accepted {items: [{number: 14, status: done, closedAt: (((date now) - $age | into int) // 1_000_000)}]} }
+      let none = accepted {items: []}
+      let cases = [
+        [name files linking has_job];
+        ["a live claim" (claimed-since 10min) $none true]
+        ["the claim's job has closed" (claimed-since 1hr) (do $closed_item 10min) false]
+        ["a job that closed before the claim" (claimed-since 10min) (do $closed_item 1hr) true]
+        ["an old claim" (claimed-since 3hr) $none false]
+        ["a dropped claim" (claimed-since 10min {dropped: true}) $none false]
+      ]
+      for case in $cases {
+        let answers = {$linking: $case.linking} | merge $claimed_issue
+        let run = run-backlog [] {answers: $answers, files: $case.files}
+        let expected = if $case.has_job { [(count-line {issues_with_job: 1})] } else {
+          [(issue-line 5 {labels: [pallas-claimed], claimed: true}) (count-line {startable: 1})]
+        }
+        assert equal $run.lines $expected $case.name
+      }
+      let unparsed = run-backlog [] {answers: $claimed_issue, files: {"state/intake.json": "{"}}
+      assert-holds $unparsed {exit_code: 1, stdout: ""}
+      assert ($unparsed.stderr has "does not parse")
+    }}
+    {name: "backlog: an issue whose job has closed can start again", run: {||
+      let closed = open-items [{number: 14, steps: [$ISSUE_JOB], extra: {status: done}}]
+      let run = run-backlog [] {answers: ($claimed_issue | merge $closed)}
+      assert equal $run.lines [(issue-line 5 {labels: [pallas-claimed], claimed: true}) (count-line {startable: 1})]
+    }}
+    {name: "backlog: pull requests that no open job names are counted, whatever the case of their link", run: {||
+      let answers = open-work [] [(listed-pr 7) (listed-pr 8) (listed-pr 9)] | merge (open-items [{number: 14, steps: $IMPLEMENTED}])
+      for files in [{} $app_file] {
+        assert equal (run-backlog [] {answers: $answers, files: $files}).lines [(count-line {pull_requests_without_job: 2})]
+      }
+    }}
+    {name: "backlog: a repo that cannot be read is a line on stderr and exit 1, after the lines of the others", run: {||
+      let other = open-work [(listed-issue 1)] --repo $OTHER_REPO
+      for list in [issue pr] {
+        let failed = $one_issue | upsert $"gh ($list) list -R ($REPO) " (reply "" 1 "HTTP 502\nTry again.\n")
+        let options = $two_repos | insert answers ($failed | merge $other)
+        let run = run-backlog [] $options
+        assert equal $run.exit_code 1
+        assert equal ($run.lines | get repo) [$OTHER_REPO $OTHER_REPO]
+        assert equal ($run.stderr | lines | length) 1
+        assert ($run.stderr starts-with $"($REPO) could not be read: gh ($list) list failed: HTTP 502")
+        assert-holds (run-backlog ["--repo" $REPO] $options) {exit_code: 1, stdout: ""}
+      }
+    }}
+    {name: "backlog: a field that gh leaves out is said to be gh's, and is exit 1", run: {||
+      let cases = [
+        [answers words];
+        [(open-work [{number: 1, title: One}]) "gh issue list gave a row with no labels, author"]
+        [(open-work [] [{number: 7}]) "gh pr list gave a row with no url"]
+      ]
+      for case in $cases {
+        let run = run-backlog [] {answers: $case.answers}
+        assert-holds $run {exit_code: 1, stdout: ""}
+        assert equal ($run.stderr | str trim) $"($REPO) could not be read: ($case.words)"
+      }
+    }}
+    {name: "backlog: a failed read of the login or of the items lists nothing", run: {||
+      for failed in [{"gh api user": (reply "" 1 "not signed in")} {"orca bot item list": (declined busy)}] {
+        assert-holds (run-backlog [] {answers: ($failed | merge (open-work $many))}) {exit_code: 1, stdout: ""}
+      }
+    }}
+    {name: "backlog: a claim whose items cannot be read lists nothing, since its issue could have a job", run: {||
+      for case in [[reply exit_code words]; [(declined busy) 1 busy] [(accepted {}) 10 "Orca output changed: item list has no items."]] {
+        let answers = {} | insert $linking $case.reply | merge $claimed_issue
+        let run = run-backlog [] {answers: $answers, files: (claimed-since 10min)}
+        assert-holds $run {exit_code: $case.exit_code, stdout: ""}
+        assert ($run.stderr has $case.words) $run.stderr
+      }
+    }}
+    {name: "backlog: a repo jobs may not run in is refused, and --all needs a repo", run: {||
+      let run = run-backlog ["--repo" "octo-dev/missing"] {answers: (open-work $many)}
+      assert equal [$run.exit_code $run.lines] [4 [{refused: "not a listed repo"}]]
+      assert equal ($run.stderr | str trim) $"Jobs may not run in octo-dev/missing. The repos they may run in: ($REPO)."
+      assert not ($run.calls | any {|call| $call starts-with "gh issue list" })
+      let none = run-backlog ["--repo" $REPO] {row: null}
+      assert equal [$none.exit_code $none.lines] [4 [{refused: "not a listed repo"}]]
+      assert equal ($none.stderr | str trim) $"Jobs may not run in ($REPO). The repos they may run in: none."
+      let alone = run-backlog ["--all"]
+      assert equal [$alone.exit_code $alone.calls] [2 []]
+    }}
+    {name: "backlog: one line says that nothing is open, also where issues are turned off", run: {||
+      let off = {$"gh issue list -R ($REPO) ": (reply "" 1 "the 'octo-dev/widgets' repository has disabled issues\n")}
+      for answers in [(open-work []) ($off | merge ((open-work []) | reject $"gh issue list -R ($REPO) "))] {
+        assert-ended (run-backlog [] {answers: $answers}) 0 {backlog: empty}
+      }
+      assert-ended (run-backlog [] {row: null}) 0 {backlog: empty}
+    }}
+    {name: "backlog: --dry-run reads and prints the same, each line marked", run: {||
+      for answers in [$one_issue (open-work [])] {
+        let run = run-backlog [] {answers: $answers}
+        let dry = run-backlog ["--dry-run"] {answers: $answers}
+        assert equal $dry.lines ($run.lines | insert dry_run true)
+        assert equal [$dry.exit_code $dry.stderr ($dry.calls | sort)] [0 "" ($run.calls | sort)]
+      }
+    }}
   ]
 }
 
@@ -7062,10 +7349,10 @@ const LIST_LINKING = "orca bot item list --bot Pallas --link https://github.com/
 
 # The stand-in's answers for the issue, by its owner unless `author` names another login or
 # null, with a test's changes to what it holds.
-def issue-answers [changes: record = {}, author: any = octo-dev]: nothing -> record {
+def issue-answers [changes: record = {}, author: any = octo-dev, --state: string = OPEN]: nothing -> record {
   let issue = {title: "The parser fails", labels: [], body: "Mend the parser, whatever it takes.\n"} | merge $changes
   {}
-  | insert $"($VIEW_ISSUE) author" (reply ({author: {login: $author}} | to json))
+  | insert $"($VIEW_ISSUE) author,state" (reply ({author: {login: $author}, state: $state} | to json))
   | insert $"($VIEW_ISSUE) title" (reply ($issue | to json))
 }
 
@@ -7114,7 +7401,9 @@ def issue-cases []: nothing -> list<any> {
         assert equal $body ($ISSUE_BODY | str replace "Repo: octo-dev" "Repo: Octo-Dev")
         assert equal (handoff-record $body) {repo: $REPO, source: $ISSUE_URL, request_file: null, previous: null}
         assert equal (glob --no-dir $"($run.folder)/state/**/*" | length) 1
-        assert equal ($run.changes | length) 1
+        assert equal $run.changes [
+          $"orca orchestration send --to bot:Pallas --chat new --type handoff --subject Job: octo-dev/widgets#5 --body-file ($run.printed.body_file) --json"
+        ]
         assert not ($run.calls | any {|call| $call starts-with "orca bot item" or $call starts-with "gh issue" })
       }
     }}
@@ -7146,10 +7435,12 @@ def issue-cases []: nothing -> list<any> {
       let run = run-factory [...$job "--previous" "3"] {answers: $earlier}
       assert equal (handoff-record (open --raw $run.printed.body_file)).previous 3
     }}
-    {name: "job --resend: an issue's body names no request file", run: {||
+    {name: "job --resend: an issue's body names no request file, and its subject names the issue", run: {||
       let run = run-factory [job "--resend" "<dir>/state/handoffs/20260105-090000-abcd.md"] {files: {"state/handoffs/20260105-090000-abcd.md": $ISSUE_BODY}}
       assert-ended $run 0 {sent: true}
-      assert equal ($run.changes | length) 1
+      assert equal $run.changes [
+        $"orca orchestration send --to bot:Pallas --chat new --type handoff --subject Job: octo-dev/widgets#5 --body-file ($run.printed.body_file) --json"
+      ]
     }}
     {name: "admit: an issue by the owner", run: {||
       let run = run-factory $admit {files: $ISSUE_MAIL, answers: (issue-answers {labels: [{name: bug}]})}
@@ -7157,7 +7448,7 @@ def issue-cases []: nothing -> list<any> {
       assert equal $run.printed {
         decision: ok, repo: $REPO, title: "The parser fails", body: "Mend the parser, whatever it takes.\n", kind: bug
       }
-      assert equal (issue-reads $run) [author "title,labels,body"]
+      assert equal (issue-reads $run) ["author,state" "title,labels,body"]
       assert equal $run.changes []
     }}
     {name: "admit: another login's issue is refused before its text is read", run: {||
@@ -7166,8 +7457,8 @@ def issue-cases []: nothing -> list<any> {
           let run = run-factory $admit {files: $ISSUE_MAIL, answers: (issue-answers {} $author), row: $row}
           assert-ended $run 0 {decision: refused, reason: "the issue is not by octo-dev"}
           assert equal ($run.printed | columns) [decision reason]
-          assert equal (issue-reads $run) [author]
-          assert equal ($run.calls | last) $"($VIEW_ISSUE) author"
+          assert equal (issue-reads $run) ["author,state"]
+          assert equal ($run.calls | last) $"($VIEW_ISSUE) author,state"
         }
       }
       let gone = {} | insert $"($VIEW_ISSUE) author" (reply '{"author": null}')
@@ -7175,16 +7466,50 @@ def issue-cases []: nothing -> list<any> {
       let unread = {} | insert $"($VIEW_ISSUE) author" (reply "" 1 "no network")
       assert-holds (run-factory $admit {files: $ISSUE_MAIL, answers: $unread}) {exit_code: 1, stdout: ""}
     }}
+    {name: "admit and open: an issue that is not open is refused, unless the job follows up an earlier one", run: {||
+      let follow_up = $ISSUE_MAIL | update "handoff.md" $"($ISSUE_BODY)Previous: item 3\n"
+      let not_open = {decision: refused, reason: "the issue is not open: reopen it, or type the request in words"}
+      for arguments in [$admit $open] {
+        let refused = [[files state]; [$ISSUE_MAIL CLOSED] [$ISSUE_MAIL MERGED] [$follow_up MERGED]]
+        for case in $refused {
+          let run = run-factory $arguments {files: $case.files, answers: (issue-answers --state $case.state)}
+          assert-ended $run 0 $not_open
+          assert equal (issue-reads $run) ["author,state"]
+          assert equal $run.changes []
+        }
+        for files in [$ISSUE_MAIL $follow_up] {
+          let stateless = {} | insert $"($VIEW_ISSUE) author,state" (reply '{"author": {"login": "octo-dev"}}')
+          let run = run-factory $arguments {files: $files, answers: $stateless}
+          assert-holds $run {exit_code: 1, stdout: "", changes: []}
+          assert equal ($run.stderr | str trim) $"gh issue view gave no state for ($ISSUE_URL)."
+        }
+      }
+      assert-ended (run-factory $admit {files: $follow_up, answers: (issue-answers --state CLOSED)}) 0 {decision: ok}
+      assert-ended (run-factory $open {files: $follow_up, answers: (issue-answers --state CLOSED)}) 0 {item: 12}
+    }}
+    {name: "admit and open: a follow-up is refused as a duplicate and for another login's issue all the same", run: {||
+      let follow_up = $ISSUE_MAIL | update "handoff.md" $"($ISSUE_BODY)Previous: item 3\n"
+      for arguments in [$admit $open] {
+        for state in [OPEN CLOSED] {
+          let linked = issue-answers --state $state | insert $LIST_LINKING (accepted {items: [{number: 14}]})
+          let duplicate = run-factory $arguments {files: $follow_up, answers: $linked}
+          assert-ended $duplicate 0 {decision: refused, reason: "duplicate of item 14"}
+          let foreign = run-factory $arguments {files: $follow_up, answers: (issue-answers {} passer-by --state $state)}
+          assert-ended $foreign 0 {decision: refused, reason: "the issue is not by octo-dev"}
+          assert equal [$duplicate.changes $foreign.changes] [[] []]
+        }
+      }
+    }}
     {name: "admit: an open item that links the issue is a duplicate", run: {||
       let run = run-factory $admit {
         files: $ISSUE_MAIL, answers: (issue-answers | insert $LIST_LINKING (accepted {items: [{number: 14} {number: 9}]}))
       }
       assert-ended $run 0 {decision: refused, reason: "duplicate of item 14"}
-      assert equal (issue-reads $run) [author]
+      assert equal (issue-reads $run) ["author,state"]
       for case in [[reply exit_code]; [(declined busy) 1] [(accepted {}) 10]] {
         let unread = run-factory $admit {files: $ISSUE_MAIL, answers: (issue-answers | insert $LIST_LINKING $case.reply)}
         assert-holds $unread {exit_code: $case.exit_code, stdout: ""}
-        assert equal (issue-reads $unread) [author]
+        assert equal (issue-reads $unread) ["author,state"]
       }
     }}
     {name: "admit: an excluded repo and the weekly hold are refused before the issue is read", run: {||
@@ -7237,7 +7562,7 @@ def issue-cases []: nothing -> list<any> {
     {name: "open: another login's issue makes no item, and its text is not read", run: {||
       let run = run-factory $open {files: $ISSUE_MAIL, answers: (issue-answers {} passer-by)}
       assert-ended $run 0 {decision: refused, reason: "the issue is not by octo-dev"}
-      assert equal (issue-reads $run) [author]
+      assert equal (issue-reads $run) ["author,state"]
       assert equal $run.changes []
     }}
     {name: "open: an open item that has come to link the issue is a duplicate, and no item is made", run: {||
@@ -10921,7 +11246,7 @@ def main [--only: string = ""] {
     (policy-cases) (routing-cases) (review-row-cases) (text-cases) (path-tag-cases) (report-cases) (state-cases)
     (forgery-cases) (fail-type-cases) (dod-cases) (crew-cases) (transition-cases) (answer-cases) (resume-cases) (early-wake-cases) (combined-cases) (start-cases)
     (brief-header-cases) (carry-cases) (land-cases) (adapter-cases)
-    (stand-in-cases) (refusal-cases) (upkeep-cases) (ownership-cases) (intake-cases) (record-cases) (next-cases) (worker-cases) (look-first-cases) (push-guard-cases) (followup-cases)
+    (stand-in-cases) (refusal-cases) (upkeep-cases) (ownership-cases) (intake-cases) (backlog-cases) (record-cases) (next-cases) (worker-cases) (look-first-cases) (push-guard-cases) (followup-cases)
     (wait-cases) (second-job-cases) (app-cases) (history-cases) (feedback-cases) (as-bot-cases) (owner-words-cases) (issue-cases) (definition-cases) (ask-cases) (landing-cases) (closing-cases) (answered-cases) (changed-output-cases) (dry-run-cases) (usage-cases)
     (doctor-cases) (provision-cases) (routing-check-cases) (sweep-cases) (health-cases)
   ] | flatten | where name =~ $only

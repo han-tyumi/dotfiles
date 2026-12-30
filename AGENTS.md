@@ -348,6 +348,13 @@ worktrees, and brings you each finished pull request to approve or to merge your
   To try or confirm something already built is a job too: the planner tries it where that is
   safe and says what it could not try. When nothing needs changing, a typed request ends with
   that answer, and an issue's item asks once whether to close the issue.
+- **Asking what there is to do** — ask the bot in its Home chat ("what is there to do?") and it
+  lists the open issues it could start, five for each repo, bugs first, with a count of what
+  else is open. Name a repo to see more of it. Answer "start 2 and 5" and it starts a job for
+  each. The list holds the issues you or the factory's app wrote that have no job, also those
+  whose earlier job has ended; intake takes one marked "queued" by itself.
+  An issue that is no longer open starts no job, unless the job follows up an earlier one:
+  reopen it, or type the request.
 - **Stopping a job** — answer its ask with the button that refuses (`Stop`, `Cancel` or
   `Do not merge`, whichever it has), or on any ask in your own words ("that is all"). A pull
   request it opened, and its issue, stay as they are. On the ask to close an issue, your typed
