@@ -7966,7 +7966,7 @@ def join-cases []: nothing -> list<any> {
       }
     }}
     {name: "join: what the policy keeps out is refused before GitHub is asked", run: {||
-      let other_system = if $nu.os-info.name == "windows" { "macos" } else { "windows" }
+      let other_system = if $nu.os-info.name == "windows" { "darwin" } else { "windows" }
       for case in [
         [repo options refused words];
         [$NEW_REPO {owners: {}} "no row" "they run only in repos with a row of their own or their owner's in the policy"]
