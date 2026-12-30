@@ -412,7 +412,7 @@ def policy-cases []: nothing -> list<any> {
       let policy = $env.SHIPPED_POLICY
       assert equal ($policy | columns) [factory defaults kinds path_tags routing lead runs rates]
       assert equal ($policy.factory | columns) [
-        bot bot_folder source_dir owners local_repos max_jobs max_dispatches max_reviews max_waits wait_minutes
+        bot bot_folder source_dir clone_root owners local_repos max_jobs max_dispatches max_reviews max_waits wait_minutes
         max_consult_rounds max_lenses max_maintenance_open max_intake_per_day fable_gate weekly_hold
         digest_time intake_label claimed_label tested_orca_version
       ]
@@ -3054,6 +3054,14 @@ def start-receipt [state: string, exit_code: int = 0]: nothing -> record {
   reply (fixture "worker-start.not-ready.json" | update result.state $state | to json) $exit_code
 }
 
+# The settings of a clone whose push guard is on, as `guard-in` reads them.
+const GUARD = ["pre-push" "~/.config/orca-factory/guard-push"]
+
+# What `orca repo list` answers when the clone of the test repo is at this path.
+def repo-list [path: string]: nothing -> record {
+  reply (fixture "repo-list.json" | update result.repos.0.path $path | to json)
+}
+
 # The stand-in's answers for a job: every read succeeds and every change is accepted.
 def job-answers [item: record, pr: record]: nothing -> list<any> {
   let view = {
@@ -3079,7 +3087,7 @@ def job-answers [item: record, pr: record]: nothing -> list<any> {
     ["orca bot item list" [(accepted {items: []})]]
     ["orca bot item" [(accepted {item: {number: 12}})]]
     ["orca bot chats" [(accepted {chats: [{id: $JOB_CHAT, closed: false}]})]]
-    ["orca repo list" [(reply (open --raw ($SCRIPTS | path join fixtures repo-list.json)))]]
+    ["orca repo list" [(repo-list $env.GUARDED_CLONE)]]
     ["orca automations list" [(accepted {automations: [], items: [], orphanCount: 0})]]
     ["orca automations create" [(accepted {automation: {id: reminder-1, name: "Checks item 12"}})]]
     ["orca automations remove" [(accepted {removed: true, id: reminder-1})]]
@@ -3111,14 +3119,16 @@ def with-usage [folder: string, reading_commands: list<list<string>>]: list<stri
 
 const READS = [
   "orca account list" "orca bot item show" "orca bot item list" "orca bot chats" "orca bot work list" "orca repo list" "orca orchestration worker-show" "orca automations list"
-  "gh api " "gh issue view" "gh pr view" "gh pr checks" "chezmoi verify" "gh run list" "gh run view" "gh issue list" "gh pr list"
+  "gh api " "gh issue view" "gh pr view" "gh pr checks" "chezmoi verify" "gh run list" "gh run view" "gh issue list" "gh pr list" "gh repo list" "gh label list"
+  "gh repo set-default --view"
 ]
 
 # Runs a `factory.nu` subcommand against the stand-in, in a folder of its own.
 #
 # `options`, all optional: `steps`, `states` and `extra` of `build-item`; `pr`, the changes of
 # `build-pr`; `row`, the repo's policy row, or null for none; `other_rows`, the rows of other
-# repos by name; `chat`, the chat that runs it, or null for a shell outside any chat;
+# repos by name; `owners`, the owners' rows by login; `clone_root`, the folder that a repo's
+# clone is looked for and made in, which is one of the run's own by default; `chat`, the chat that runs it, or null for a shell outside any chat;
 # `answers`, a record of the stand-in's replies by call, read before `job-answers`; `files`,
 # texts by file name; `file_times`, the modification time of some of those files, by name; `from_copy`, which runs a copy that stands beside the policy and waits
 # for nothing; `weekly`, a reading for that copy to use in place of its own.
@@ -3138,7 +3148,9 @@ def run-factory [arguments: list<string>, options: record = {}]: nothing -> reco
   write-stand-in $folder ($given ++ (job-answers $item (build-pr ($options.pr? | default {}))))
   let row = if "row" in $options { $options.row } else { {} }
   let repo_rows = $options.other_rows? | default {} | merge (if $row != null { {$REPO: $row} } else { {} })
-  with-rows (if $repo_rows != {} { {repos: $repo_rows} } else { {} }) | to toml | save $"($folder)/policy.toml"
+  let owner_rows = $options.owners? | default {}
+  with-rows ((if $repo_rows != {} { {repos: $repo_rows} } else { {} }) | merge (if $owner_rows != {} { {owners: $owner_rows} } else { {} }))
+  | update factory.clone_root ($options.clone_root? | default $"($folder)/clones") | to toml | save $"($folder)/policy.toml"
   "Mend the parser.\n" | save $"($folder)/task.md"
   if $options.usage? != null { $options.usage | save-usage $"($folder)/usage.json" }
   for file in ($options.files? | default {} | transpose name text) {
@@ -3156,6 +3168,7 @@ def run-factory [arguments: list<string>, options: record = {}]: nothing -> reco
     let text = $original | str replace "const START_WAIT = 10sec" "const START_WAIT = 0sec"
       | str replace "const SENT_REPORT_WAIT = 5sec" "const SENT_REPORT_WAIT = 0sec"
       | str replace "const COMMENT_WAIT = 2sec" "const COMMENT_WAIT = 0sec"
+      | str replace "const LISTED_WAIT = 1sec" "const LISTED_WAIT = 0sec"
     assert equal ($text | str length) (($original | str length) - 1) "the waits are not where the test looks for them"
     $text | save $"($folder)/factory.nu"
     $"($folder)/factory.nu"
@@ -3165,11 +3178,10 @@ def run-factory [arguments: list<string>, options: record = {}]: nothing -> reco
   # not built takes its flags as they come.
   let own_flags = if ($options.from_copy? | default false) { [] } else { ["--policy" $"($folder)/policy.toml"] }
   let chat = if "chat" in $options { $options.chat } else { $JOB_CHAT }
-  let run = with-env ({
-    ORCA_AGENT_SESSION_ID: ($chat | default "")
-    GIT_CONFIG_GLOBAL: $"($folder)/no-git-config"
-  } | merge (as-bot-stand-in $folder $options.app_refusal?) | merge (path-first $folder)) {
-    if $chat == null { hide-env ORCA_AGENT_SESSION_ID }
+  let own_chat = if $chat == null { {} } else { {ORCA_AGENT_SESSION_ID: $chat} }
+  let own_env = {GIT_CONFIG_GLOBAL: $"($folder)/no-git-config"} | merge $own_chat
+  let run = with-env ($own_env | merge (as-bot-stand-in $folder $options.app_refusal?) | merge (path-first $folder)) {
+    if $chat == null { hide-env --ignore-errors ORCA_AGENT_SESSION_ID }
     run-ext $nu.current-exe [
       "--no-config-file" $script ...($arguments | with-usage $folder [[admit] [start]] | each { str replace --all "<dir>" $folder })
       ...$own_flags "--orca" (stand-in-path $folder orca) "--gh" (stand-in-path $folder gh) "--state" $"($folder)/state"
@@ -3487,15 +3499,19 @@ def intake-cases []: nothing -> list<any> {
       assert equal ($own.calls ++ $new.calls) []
     }}
     {name: "job: a repo that is not listed is refused with the ones that are, and nothing is saved or sent", run: {||
-      for repo in ["octo-dev/missing" "widgets"] {
-        let run = run-factory [job "--repo" $repo "--request-file" "<dir>/request.md"] {files: $files}
-        assert-ended $run 4 {sent: false, refused: "not a listed repo"}
-        assert equal ($run.stderr | str trim) $"Jobs may not run in ($repo). The repos they may run in: ($REPO)."
+      for case in [
+        [repo refused why];
+        ["octo-dev/missing" "no row" "they run only in repos with a row of their own or their owner's in the policy"]
+        ["widgets" "not a repo's name" "this is not the full name of a repo, <owner>/<name>"]
+      ] {
+        let run = run-factory [job "--repo" $case.repo "--request-file" "<dir>/request.md"] {files: $files}
+        assert-ended $run 4 {sent: false, refused: $case.refused}
+        assert equal ($run.stderr | str trim) $"Jobs may not run in ($case.repo): ($case.why). The repos they may run in: ($REPO)."
         assert equal $run.changes []
         assert not ($run.folder | path join state handoffs | path exists)
       }
       let none = run-factory $job {files: $files, row: null}
-      assert-ended $none 4 {sent: false, refused: "not a listed repo"}
+      assert-ended $none 4 {sent: false, refused: "no row"}
       assert ($none.stderr =~ 'may run in: none\.')
       assert-ended (run-factory [job "--repo" "Octo-Dev/Widgets" "--request-file" "<dir>/request.md"] {files: $files}) 0 {sent: true}
     }}
@@ -3558,6 +3574,47 @@ def intake-cases []: nothing -> list<any> {
         $"orca bot item add --title widgets: mend the parser --done-means-file ($run.folder)/done.md --status planned --description-file ($run.folder)/($SAVED_REQUEST) --json"
         "orca bot item comment 12 --text FACTORY job repo=octo-dev/widgets issue=none login=octo-dev previous=none kind=change handoff=20260105-090000-abcd --json"
       ]
+    }}
+    {name: "open: the repo's clone gets the push guard it lacks", run: {||
+      let clone = git-clone []
+      let rehearsed = run-factory [...$open "--dry-run"] {files: $mail, answers: $clone.answers}
+      assert equal ($rehearsed.stderr | lines | where $it has "factory-guard-push" | length) 2 $rehearsed.stderr
+      assert not (open --raw $"($clone.path)/.git/config" | str contains "guard-push")
+      assert-ended (run-factory $open {files: $mail, answers: $clone.answers}) 0 {item: 12}
+      assert equal (guard-in $clone.path) $GUARD
+
+      let gone = run-factory $open {files: $mail, answers: {"orca repo list": (repo-list "C:/none")}}
+      assert-holds $gone {exit_code: 1, stdout: "", changes: []}
+      assert ($gone.stderr has "the push guard of C:/none was not read") $gone.stderr
+    }}
+    {name: "open: a repo that was excluded since its handoff still opens, and its clone is left as it is", run: {||
+      let clone = git-clone []
+      let run = run-factory $open {files: $mail, answers: $clone.answers, row: {landing: excluded}}
+      assert-ended $run 0 {item: 12}
+      assert not (open --raw $"($clone.path)/.git/config" | str contains "guard-push")
+    }}
+    {name: "open: the push guard is written once more when git could not write it, and then the run ends", run: {||
+      let locked = git-clone []
+      "" | save $"($locked.path)/.git/config.lock"
+      let failed = run-factory $open {files: $mail, answers: $locked.answers}
+      assert-holds $failed {exit_code: 1, stdout: "", changes: []}
+      assert ($failed.stderr has $"the push guard was not set in ($locked.path): ") $failed.stderr
+      if $nu.os-info.name == "windows" { return }
+
+      # This `git` finds the settings locked at its first write.
+      let folder = new-folder
+      $"#!/bin/sh
+case \" $* \" in
+  *' --replace-all '*) [ -e '($folder)/tried' ] || { : > '($folder)/tried'; echo 'error: could not lock config file' >&2; exit 255; } ;;
+esac
+exec '(which git | get 0.path)' \"$@\"
+" | save $"($folder)/git"
+      ^chmod +x $"($folder)/git"
+      let clone = git-clone []
+      let run = with-env (path-first $folder) { run-factory $open {files: $mail, answers: $clone.answers} }
+      assert-ended $run 0 {item: 12}
+      assert ($folder | path join tried | path exists)
+      assert equal (guard-in $clone.path) $GUARD
     }}
     {name: "open: an item that cannot be made a job is canceled", run: {||
       let unrecorded = {"orca bot item comment": (declined busy)}
@@ -3891,12 +3948,13 @@ def backlog-cases []: nothing -> list<any> {
     }}
     {name: "backlog: a repo jobs may not run in is refused, and --all needs a repo", run: {||
       let run = run-backlog ["--repo" "octo-dev/missing"] {answers: (open-work $many)}
-      assert equal [$run.exit_code $run.lines] [4 [{refused: "not a listed repo"}]]
-      assert equal ($run.stderr | str trim) $"Jobs may not run in octo-dev/missing. The repos they may run in: ($REPO)."
+      assert equal [$run.exit_code $run.lines] [4 [{refused: "no row"}]]
+      let words = "they run only in repos with a row of their own or their owner's in the policy"
+      assert equal ($run.stderr | str trim) $"Jobs may not run in octo-dev/missing: ($words). The repos they may run in: ($REPO)."
       assert not ($run.calls | any {|call| $call starts-with "gh issue list" })
       let none = run-backlog ["--repo" $REPO] {row: null}
-      assert equal [$none.exit_code $none.lines] [4 [{refused: "not a listed repo"}]]
-      assert equal ($none.stderr | str trim) $"Jobs may not run in ($REPO). The repos they may run in: none."
+      assert equal [$none.exit_code $none.lines] [4 [{refused: "no row"}]]
+      assert equal ($none.stderr | str trim) $"Jobs may not run in ($REPO): ($words). The repos they may run in: none."
       let alone = run-backlog ["--all"]
       assert equal [$alone.exit_code $alone.calls] [2 []]
     }}
@@ -6639,7 +6697,7 @@ def git-clone [branches: list<string>]: nothing -> record {
   {
     path: $path
     head: $head
-    answers: {"orca repo list": (reply (fixture "repo-list.json" | update result.repos.0.path $path | to json))}
+    answers: {"orca repo list": (repo-list $path)}
   }
 }
 
@@ -7429,7 +7487,7 @@ def issue-cases []: nothing -> list<any> {
     }}
     {name: "job --issue: a repo that is not listed, and a job that this one follows up", run: {||
       let unlisted = run-factory $job {row: null}
-      assert-ended $unlisted 4 {sent: false, refused: "not a listed repo"}
+      assert-ended $unlisted 4 {sent: false, refused: "no row"}
       assert (is-unsent $unlisted)
       let earlier = {"orca bot item show 3": (item-page (build-item $PASSED --extra {number: 3, status: done}))}
       let run = run-factory [...$job "--previous" "3"] {answers: $earlier}
@@ -7744,6 +7802,544 @@ def definition-cases []: nothing -> list<any> {
   ]
 }
 
+# A repo of the owner's that has not joined, as GitHub writes it and as the scripts do.
+const NEW_NAME = "Octo-Dev/Gadgets"
+const NEW_REPO = "octo-dev/gadgets"
+const JOIN = [join "--repo" $NEW_REPO]
+const JOINED_ALL = [clone guard "label pallas" "label pallas-claimed" orca]
+
+# What `orca repo list` answers with the test repos and, when `path` is given, one more.
+def repos-with [path: any = null, repo: string = $NEW_REPO]: nothing -> record {
+  let page = fixture "repo-list.json"
+  let added = if $path == null { [] } else {
+    [($page.result.repos.0 | merge {path: $path, displayName: gadgets} | update gitRemoteIdentity.canonicalKey $"github.com/($repo)")]
+  }
+  reply ($page | update result.repos { append $added } | to json)
+}
+
+# What GitHub answers about the new repo.
+def repo-view [changes: record = {}]: nothing -> record {
+  reply ({full_name: $NEW_NAME, archived: false, fork: false, permissions: {push: true}} | merge $changes | to json)
+}
+
+# A clone at this path with this origin, that holds work which was never pushed.
+def clone-at [path: string, origin: string] {
+  mkdir $path
+  ^git -C $path init --quiet --initial-branch main
+  git-commit $path | ignore
+  ^git -C $path switch --quiet --create unpushed
+  ^git -C $path remote add origin $origin
+  "Not saved anywhere else.\n" | save $"($path)/notes.md"
+}
+
+# What a clone holds and where it stands.
+def clone-holds [path: string]: nothing -> record {
+  {
+    head: (^git -C $path rev-parse HEAD), branch: (^git -C $path branch --show-current)
+    status: (^git -C $path status --porcelain), origin: (^git -C $path remote get-url origin)
+    notes: (open --raw $"($path)/notes.md")
+  }
+}
+
+def guard-in [path: string]: nothing -> list<string> {
+  [event command] | each {|key| ^git -C $path config --local --get-all $"hook.factory-guard-push.($key)" | str trim }
+}
+
+def set-guard [path: string] {
+  for setting in ([event command] | zip $GUARD) { ^git -C $path config $"hook.factory-guard-push.($setting.0)" $setting.1 }
+}
+
+def new-folder []: nothing -> string { mktemp --tmpdir-path $env.CASE_FOLDERS --directory | str replace --all '\' '/' }
+
+# The files in a folder, however deep, hidden ones too.
+def files-in [folder: string]: nothing -> list<string> { glob --no-dir $"($folder)/**/*" | append (glob --no-dir $"($folder)/**/.*/**/*") | uniq }
+
+# The call that clones the new repo, whose folder has a name of its own each time.
+def clone-call [place: string]: nothing -> string { $"gh repo clone ($NEW_NAME) ($place).<id>.new" }
+
+def without-ids []: list<string> -> list<string> { each { str replace --regex '\.[0-9a-f]{8}\.new$' ".<id>.new" } }
+
+# Runs a command on the new repo, which Orca lists once it was added. `options` are
+# `run-factory`'s, with `root`, the folder of the clones; `path`, where Orca says the clone is;
+# `is_listed`, whether Orca lists it from the start; `labels`, those it has; `view`, what GitHub
+# answers about it; and `is_empty`, whether it has no commit. The result holds the `root`, the
+# `path` and the `place` of a new clone too.
+def run-joining [arguments: list<string>, options: record = {}]: nothing -> record {
+  let root = $options.root? | default { new-folder }
+  let place = $"($root)/github.com/($NEW_NAME)"
+  let path = $options.path? | default $place
+  let origin = $"https://github.com/($NEW_NAME).git"
+  if $options.is_listed? == true and $options.path? == null { clone-at $place $origin }
+  let listed = repos-with $path
+  let answers = {
+    $"gh api repos/($NEW_REPO)": ($options.view? | default (repo-view))
+    "orca repo list": (if $options.is_listed? == true { $listed } else { [(repos-with) $listed] })
+    "orca repo add": (accepted {repo: {path: $path}})
+    $"gh api repos/($REPO)": (repo-view {full_name: $REPO})
+    $"gh api repos/($OTHER_REPO)": (repo-view {full_name: $OTHER_REPO})
+    "gh repo clone": (reply "" | insert makes_clone {origin: $origin, is_empty: ($options.is_empty? == true)})
+    "gh repo set-default --view": (reply "")
+    "gh repo set-default": (reply "")
+    "gh label list": (labels-of ($options.labels? | default []))
+    "gh label create": (reply "")
+  }
+  run-factory $arguments ({owners: {octo-dev: {}}, clone_root: $root} | merge $options | merge {
+    other_rows: ({$OTHER_REPO: {landing: excluded}} | merge ($options.other_rows? | default {}))
+    answers: ($answers | merge ($options.answers? | default {}))
+  }) | merge {path: $path, root: $root, place: $place}
+}
+
+# Joining: what a repo must be to join, each thing that is made only when it is missing, and
+# the commands that join a repo and those that do not.
+def join-cases []: nothing -> list<any> {
+  let request = {"request.md": "Mend the parser.\n"}
+  let typed = [job "--repo" $NEW_REPO "--request-file" "<dir>/request.md"]
+  let app_file = {"state/app/app.json": ($APP_FILE | values | first)}
+  let label_calls = [pallas pallas-claimed] | each {|label| $"gh label create ($label) -R ($NEW_REPO)" }
+  let choices = $"The repos they may run in: ($REPO)."
+  let not_installed = {words: $"as-bot: the app is not installed on ($NEW_REPO)", exit_code: 3}
+  let no_token = {words: "GitHub gave no token", exit_code: 1}
+  let started = [pallas pallas-claimed] | each { "gh label create" } | append ["orca repo add" "orca orchestration send"]
+  let first_words = {|run| $run.changes | each { split row " " | first 3 | str join " " } }
+  [
+    {name: "join: a new repo is cloned, guarded and given its labels, and added to Orca last", run: {||
+      let run = run-joining $JOIN
+      assert-ended $run 0 {joined: true, repo: $NEW_REPO, path: $run.path, made: $JOINED_ALL}
+      assert equal ($run.changes | without-ids) [(clone-call $run.place) ...$label_calls $"orca repo add --path ($run.place) --json"]
+      assert equal (guard-in $run.path) $GUARD
+      assert equal (ls ($run.place | path dirname) | get name | path basename) [($run.place | path basename)]
+      assert equal (calls-as-app $run.folder) []
+    }}
+    {name: "join: a repo that has joined gets nothing again", run: {||
+      let first = run-joining $JOIN
+      for labels in [[pallas pallas-claimed bug] [Pallas PALLAS-claimed]] {
+        let again = run-joining $JOIN {path: $first.path, is_listed: true, labels: $labels}
+        assert-ended $again 0 {joined: true, repo: $NEW_REPO, path: $first.path, made: []}
+        assert equal $again.changes []
+      }
+      assert equal (guard-in $first.path) $GUARD
+    }}
+    {name: "join: a repo that Orca lists gets only what is missing", run: {||
+      let run = run-joining $JOIN {is_listed: true, labels: [pallas]}
+      assert-ended $run 0 {made: [guard "label pallas-claimed"]}
+      assert equal $run.changes [($label_calls | last)]
+      ^git -C $run.path config --unset hook.factory-guard-push.event
+      ^git -C $run.path config --add hook.factory-guard-push.command other
+      let again = run-joining $JOIN {path: $run.path, is_listed: true, labels: [pallas pallas-claimed]}
+      assert-ended $again 0 {made: [guard]}
+      assert equal (guard-in $run.path) $GUARD
+    }}
+    {name: "join: a clone at the repo's place is used and left as it is", run: {||
+      for origin in [
+        $"https://github.com/($NEW_NAME).git" $"https://github.com/($NEW_REPO)" $"git@github.com:($NEW_NAME).git" $"ssh://git@github.com/($NEW_REPO)"
+      ] {
+        let root = mktemp --tmpdir-path $env.CASE_FOLDERS --directory | str replace --all '\' '/'
+        let path = $"($root)/github.com/($NEW_NAME)"
+        clone-at $path $origin
+        let before = clone-holds $path
+        let run = run-joining $JOIN {root: $root, path: $path}
+        assert-ended $run 0 {joined: true, path: $path, made: ($JOINED_ALL | skip 1)}
+        assert equal $run.changes [...$label_calls $"orca repo add --path ($path) --json"]
+        assert equal (clone-holds $path) $before
+        assert equal (guard-in $path) $GUARD
+      }
+    }}
+    {name: "join: anything else at the repo's place is refused and left as it is", run: {||
+      for make in [
+        {|path| mkdir $path }
+        {|path| mkdir ($path | path dirname); "A file.\n" | save $path }
+        {|path| clone-at $path "https://github.com/octo-dev/other.git" }
+        {|path| clone-at $path $"https://example.com/($NEW_NAME).git" }
+        {|path| clone-at $path $"https://GitHub.com/($NEW_NAME).git" }
+        {|path| clone-at $path $"git@github.com/($NEW_NAME).git" }
+        {|path| clone-at $path $"https://dev:secret@github.com/($NEW_NAME).git" }
+        {|path| clone-at ($path | path dirname) $"https://github.com/($NEW_NAME).git"; mkdir $path }
+        {|path| mkdir $path; ^git -C $path init --quiet; ^git -C $path remote add origin $"https://github.com/($NEW_NAME).git" }
+      ] {
+        let root = mktemp --tmpdir-path $env.CASE_FOLDERS --directory | str replace --all '\' '/'
+        let path = $"($root)/github.com/($NEW_NAME)"
+        do $make $path
+        let run = run-joining $JOIN {root: $root, path: $path}
+        assert-ended $run 4 {joined: false, refused: "not its clone"}
+        assert equal ($run.stderr | str trim) $"Jobs may not run in ($NEW_REPO): ($path) is in the place of its clone and is not one, with a commit and a plain GitHub address as its origin. ($choices)"
+        assert equal $run.changes []
+      }
+    }}
+    {name: "join: what the policy keeps out is refused before GitHub is asked", run: {||
+      let other_system = if $nu.os-info.name == "windows" { "macos" } else { "windows" }
+      for case in [
+        [repo options refused words];
+        [$NEW_REPO {owners: {}} "no row" "they run only in repos with a row of their own or their owner's in the policy"]
+        [$NEW_REPO {other_rows: {$NEW_REPO: {landing: excluded}}} excluded "the policy keeps it out"]
+        [$NEW_REPO {owners: {octo-dev: {landing: sometimes}}} "invalid policy" "its row in the policy or its owner's is not valid"]
+        [$NEW_REPO {owners: {octo-dev: {os: [$other_system]}}} "wrong os" "the policy keeps it off this system"]
+        ["acme/tools" {other_rows: {"acme/tools": {}}} "not owned" "its owner is not one the factory works for"]
+        ["gadgets" {} "not a repo's name" "this is not the full name of a repo, <owner>/<name>"]
+        ["octo-dev/." {} "not a repo's name" "this is not the full name of a repo, <owner>/<name>"]
+        ["octo-dev/.." {} "not a repo's name" "this is not the full name of a repo, <owner>/<name>"]
+      ] {
+        let run = run-joining [join "--repo" $case.repo] $case.options
+        assert-ended $run 4 {joined: false, refused: $case.refused}
+        assert ($run.stderr | str starts-with $"Jobs may not run in ($case.repo): ($case.words). The repos they may run in: ") $run.stderr
+        assert not ($run.calls | any {|call| $call starts-with "gh api repos/" })
+        assert equal $run.changes []
+      }
+    }}
+    {name: "join: what GitHub keeps out is refused, and nothing is made", run: {||
+      for case in [
+        [view exit_code refused words];
+        [(github-refusal 404 "Not Found") 4 "not on GitHub" "GitHub shows no such repo to the account gh is signed in as"]
+        [(repo-view {permissions: {push: false}}) 4 "no push permission" "the account gh is signed in as may not push to it"]
+        [(repo-view {permissions: null}) 4 "no push permission" "the account gh is signed in as may not push to it"]
+        [(repo-view {archived: true}) 4 archived "it is archived"]
+        [(github-refusal 502 "Bad Gateway") 1 "not read" $"GitHub did not show ($NEW_REPO): gh: Bad Gateway"]
+      ] {
+        for is_listed in [false true] {
+          let run = run-joining $JOIN {view: $case.view, is_listed: $is_listed}
+          assert-ended $run $case.exit_code {joined: false, refused: $case.refused}
+          assert ($run.stderr has $case.words) $run.stderr
+          assert equal $run.changes []
+        }
+      }
+    }}
+    {name: "join: with the app set up, it must be installed on the repo, and makes the labels", run: {||
+      let refused = run-joining $JOIN {files: $app_file, app_refusal: $not_installed}
+      assert-ended $refused 4 {joined: false, refused: "app not installed"}
+      assert equal ($refused.stderr | str trim) $"Jobs may not run in ($NEW_REPO): the factory's GitHub App is not installed on it. ($choices)"
+      assert equal $refused.changes []
+
+      let unsettled = run-joining $JOIN {files: $app_file, app_refusal: $no_token}
+      assert-ended $unsettled 1 {joined: false, refused: "not read"}
+      assert equal ($unsettled.stderr | str trim) $"Whether the factory's GitHub App may work in ($NEW_REPO) was not settled: GitHub gave no token"
+      assert equal $unsettled.changes []
+
+      let run = run-joining $JOIN {files: $app_file}
+      assert-ended $run 0 {made: $JOINED_ALL}
+      assert equal (calls-as-app $run.folder) ($label_calls | each {|call| $"token-for-($NEW_REPO): ($call)" })
+    }}
+    {name: "join: a renamed repo joins under its new name, and only when the policy takes it", run: {||
+      let old_name = [join "--repo" "octo-dev/widgetry"]
+      let answers = {"gh api repos/octo-dev/widgetry": (repo-view), "orca repo list": [(repos-with) (repos-with) (repos-with "C:/none")]}
+      let run = run-joining $old_name {answers: $answers, other_rows: {$NEW_REPO: {landing: excluded}}}
+      assert-ended $run 4 {joined: false, refused: excluded}
+      assert ($run.stderr starts-with $"Jobs may not run in ($NEW_REPO): ")
+      let clone = run-joining $JOIN
+      let joined = run-joining $old_name {answers: ($answers | update "orca repo list" [(repos-with) (repos-with $clone.path)])}
+      assert-ended $joined 0 {repo: $NEW_REPO, path: $clone.path, made: ["label pallas" "label pallas-claimed"]}
+    }}
+    {name: "join: what a killed run left of a clone goes after an hour, and nothing else does", run: {||
+      let root = new-folder
+      let owner_folder = $"($root)/github.com/Octo-Dev"
+      let old = (date now) - 61min
+      let kept = ["Gadgets.0a1b2c3d.new" "Gadgets.0a1b2c3.new" "Gadgets.0a1b2c3d4.new" "Gadgets.0A1B2C3F.new" "Gadgets.0a1b2c3e.new.old" "MyGadgets.0a1b2c3d.new" "Gadgets.x.0a1b2c3d.new"]
+      for name in [...$kept "Gadgets.ffffffff.new"] {
+        mkdir $"($owner_folder)/($name)/.git"
+        "" | save $"($owner_folder)/($name)/.git/HEAD"
+      }
+      for name in ($kept | skip 1 | append "Gadgets.ffffffff.new") { touch --modified --timestamp $old $"($owner_folder)/($name)" }
+      let run = run-joining $JOIN {root: $root}
+      assert-ended $run 0 {joined: true, made: $JOINED_ALL}
+      assert equal (ls $owner_folder | get name | path basename | sort) ([...$kept Gadgets] | sort)
+    }}
+    {name: "join: a place that is taken while the clone is made is left as it is", run: {||
+      let root = new-folder
+      let place = $"($root)/github.com/($NEW_NAME)"
+      let taken = {"gh repo clone": (reply "" | insert makes_clone {origin: $"https://github.com/($NEW_NAME).git", is_empty: false} | insert writes {$"($place)/kept.md": "Not mine.\n"})}
+      let run = run-joining $JOIN {root: $root, answers: $taken}
+      assert-ended $run 1 {joined: false, refused: "not joined"}
+      assert ($run.stderr has $"($place) was made by something else meanwhile") $run.stderr
+      assert equal ($run.changes | without-ids) [(clone-call $place)]
+      assert equal (ls --all ($place | path dirname) | get name | path basename) [Gadgets]
+      assert equal (ls --all $place | get name | path basename) [kept.md]
+    }}
+    {name: "moving a clone to its place: one that was taken a moment before is left as it is", run: {||
+      let folder = new-folder
+      "A file.\n" | save $"($folder)/file"
+      for name in [clone.new other.new taken] {
+        mkdir $"($folder)/($name)"
+        $name | save $"($folder)/($name)/notes.md"
+      }
+      move-to-place $"($folder)/clone.new" $"($folder)/clone"
+      assert equal (open --raw $"($folder)/clone/notes.md") clone.new
+      assert equal (error-of { move-to-place $"($folder)/other.new" $"($folder)/taken" }) $"($folder)/taken was made by something else meanwhile"
+      assert equal (ls --all $"($folder)/taken" | get name | path basename) [notes.md]
+      assert equal (ls --all $folder | get name | path basename | sort) [clone file taken]
+      assert ((error-of { move-to-place $"($folder)/clone" $"($folder)/file" }) != null)
+      assert equal (open --raw $"($folder)/file") "A file.\n"
+    }}
+    {name: "join: a step that fails ends it, and says how to go on", run: {||
+      let unlisted = {"orca repo list": (repos-with)}
+      for case in [
+        [answers words calls];
+        [{"gh repo clone": (reply "" 1 "fatal: no space left\n" | insert makes_clone {origin: $NEW_NAME, is_empty: false})} "no space left" 1]
+        [{"gh label list": (reply "" 1 "gh: Server Error\n")} $"the labels of ($NEW_REPO) were not read: gh: Server Error" 1]
+        [{"gh label create": (reply "" 1 "gh: Server Error\n")} "the label pallas was not made: gh: Server Error" 2]
+        [{"orca repo add": (declined repo_invalid)} "Orca says repo_invalid" 4]
+        [$unlisted $"Orca took the clone but does not list it as ($NEW_REPO) on GitHub" 4]
+      ] {
+        let run = run-joining $JOIN {answers: $case.answers, from_copy: true}
+        assert-ended $run 1 {joined: false, refused: "not joined"}
+        assert ($run.stderr starts-with $"($NEW_REPO) did not join: ") $run.stderr
+        assert ($run.stderr has $case.words) $run.stderr
+        assert ($run.stderr | str trim | str ends-with $" factory.nu join --repo ($NEW_REPO) goes on from there.") $run.stderr
+        assert equal ($run.changes | length) $case.calls
+        assert equal (ls ($run.place | path dirname) | get name | path basename) (if $case.calls == 1 and $case.words == "no space left" { [] } else { [Gadgets] })
+      }
+      let bare = run-joining $JOIN {path: "C:/none", is_listed: true}
+      assert-ended $bare 1 {joined: false, refused: "not joined"}
+      assert ($bare.stderr has "the push guard of C:/none was not read") $bare.stderr
+      assert equal $bare.changes []
+    }}
+    {name: "join: Orca is given a moment to list the clone", run: {||
+      let clone = run-joining $JOIN
+      let slow = {"orca repo list": [(repos-with) (repos-with) (repos-with $clone.path)]}
+      assert-ended (run-joining $JOIN {answers: $slow, from_copy: true}) 0 {path: $clone.path}
+    }}
+    {name: "join --dry-run: says what it would make, and makes nothing", run: {||
+      let run = run-joining [...$JOIN "--dry-run"]
+      assert-ended $run 0 {dry_run: true, joined: false, path: $run.place, made: $JOINED_ALL}
+      assert equal ($run.stderr | lines | where $it starts-with "Would run: " | length) 6
+      assert equal $run.changes []
+      assert equal (files-in $run.root) []
+
+      let listed = run-joining [...$JOIN "--dry-run"] {is_listed: true, labels: [pallas]}
+      assert-ended $listed 0 {dry_run: true, path: $listed.path, made: [guard "label pallas-claimed"]}
+      assert equal $listed.changes []
+      assert equal (^git -C $listed.path config --local --list | lines | where $it =~ guard) []
+    }}
+    {name: "join: a run without --repo exits 2 and calls nothing", run: {||
+      let run = run-factory [join]
+      assert equal [$run.exit_code $run.calls] [2 []]
+    }}
+    {name: "job: the first job of a repo joins it, and says so", run: {||
+      let mixed_case = [job "--repo" $NEW_NAME "--request-file" "<dir>/request.md"]
+      for arguments in [$typed $mixed_case [...$typed "--scout"] [job "--repo" $NEW_REPO "--issue" $"https://github.com/($NEW_REPO)/issues/5"]] {
+        let run = run-joining $arguments {files: $request}
+        assert-ended $run 0 {sent: true, joined: true, message_id: msg_1}
+        assert equal (do $first_words $run) ["gh repo clone" ...$started]
+        assert equal (handoff-record (open --raw $run.printed.body_file)).repo $NEW_REPO
+        assert equal (guard-in $run.path) $GUARD
+      }
+    }}
+    {name: "job: a repo that Orca lists gets the push guard it lacks and no more, and the line does not say that it joined", run: {||
+      let run = run-joining $typed {files: $request, is_listed: true}
+      assert-ended $run 0 {sent: true}
+      assert ("joined" not-in $run.printed)
+      assert equal (do $first_words $run) ["orca orchestration send"]
+      assert equal (guard-in $run.path) $GUARD
+
+      let gone = run-joining $typed {files: $request, is_listed: true, path: "C:/none"}
+      assert equal [$gone.exit_code $gone.stdout $gone.changes] [1 "" []]
+      assert ($gone.stderr has "the push guard of C:/none was not read") $gone.stderr
+    }}
+    {name: "job: what refuses the job refuses it before the repo joins", run: {||
+      for case in [
+        [flags exit_code refused];
+        [[...$typed "--previous" "12"] 5 "no previous job"]
+        [[job "--repo" $NEW_REPO "--idea" "3"] 6 "no such idea"]
+      ] {
+        let run = run-joining $case.flags {files: $request}
+        assert-ended $run $case.exit_code {sent: false, refused: $case.refused}
+        assert ("joined" not-in $run.printed)
+        assert equal $run.changes []
+        assert equal (files-in $run.root) []
+
+        let listed = run-joining $case.flags {files: $request, is_listed: true}
+        assert-ended $listed $case.exit_code {sent: false, refused: $case.refused}
+        assert equal $listed.changes []
+        assert not (open --raw $"($listed.path)/.git/config" | str contains "guard-push")
+      }
+    }}
+    {name: "job --scout: a look that is asked for while the repo joins refuses this one, which says that the repo joined", run: {||
+      let look = {next_id: 1, look: {handoff: "20260106-090000-abcd", at: (time-ago 0sec)}, ideas: []} | to json
+      let clone = reply "" | insert makes_clone {origin: $"https://github.com/($NEW_NAME).git", is_empty: false}
+      let run = run-joining [...$typed "--scout"] {
+        files: $request, answers: {"gh repo clone": ($clone | insert writes {"state/ideas/octo-dev--gadgets.json": $look}), "orca bot item list": (accepted {items: []})}
+      }
+      assert-ended $run 6 {sent: false, refused: "a look is running", joined: true}
+      assert equal (do $first_words $run) ["gh repo clone" ...($started | drop 1)]
+      assert not ($"($run.folder)/state/handoffs" | path exists)
+    }}
+    {name: "job: what goes wrong after the repo joined is printed with `joined`", run: {||
+      let refused = run-joining $typed {files: $request, answers: {"orca orchestration send": (declined bot_paused)}}
+      assert-ended $refused 1 {sent: false, refused: bot_paused, joined: true}
+      assert equal (do $first_words $refused) ["gh repo clone" ...$started]
+      let changed = run-joining $typed {files: $request, answers: {"orca orchestration send": (accepted {})}}
+      assert equal [$changed.exit_code ($changed.stdout | str trim)] [10 '{"joined":true}'] $changed.stderr
+      assert ($changed.stderr starts-with "Orca output changed: ") $changed.stderr
+      let listed = run-joining $typed {files: $request, is_listed: true, answers: {"orca orchestration send": (accepted {})}}
+      assert equal [$listed.exit_code $listed.stdout] [10 ""] $listed.stderr
+    }}
+    {name: "job: a join that failed halfway is taken up by the next job", run: {||
+      let failed = run-joining $typed {files: $request, answers: {"gh label create": (reply "" 1 "gh: Server Error\n")}}
+      assert-ended $failed 1 {sent: false, refused: "not joined"}
+      assert not ($failed.changes | any {|call| $call starts-with "orca " })
+      let again = run-joining $typed {files: $request, root: $failed.root}
+      assert-ended $again 0 {sent: true, joined: true}
+      assert equal (do $first_words $again) $started
+    }}
+    {name: "join: a repo with no commit is refused, and no file is left of it", run: {||
+      for arguments in [$JOIN $typed] {
+        let run = run-joining $arguments {files: $request, is_empty: true}
+        assert-ended $run 4 {refused: empty}
+        assert equal ($run.stderr | str trim) $"Jobs may not run in ($NEW_REPO): its default branch has no commit to work from. ($choices)"
+        assert equal ($run.changes | without-ids) [(clone-call $run.place)]
+        assert equal (files-in $run.root) []
+      }
+    }}
+    {name: "join: gh takes a fork itself for the repo of its clone, a new clone or not", run: {||
+      let call = $"gh repo set-default ($NEW_NAME)"
+      let places_of = {|run| calls-in $run.folder | zip (places-in $run.folder) | where {|pair| ($pair.0 | str join " ") == $call } | each { $in.1 | path expand } }
+      let options = {view: (repo-view {fork: true}), labels: [pallas pallas-claimed]}
+      let new = run-joining $JOIN $options
+      assert-ended $new 0 {made: [clone guard orca]}
+      assert equal (do $places_of $new) [($new.place | path expand)]
+      let listed = run-joining $JOIN ($options | merge {root: $new.root, path: $new.path, is_listed: true})
+      assert-ended $listed 0 {made: []}
+      assert equal $listed.changes [$call]
+      assert equal (do $places_of $listed) [($new.place | path expand)]
+      let failed = run-joining $JOIN ($options | insert answers {"gh repo set-default": (reply "" 1 "no such remote\n")})
+      assert-ended $failed 1 {joined: false, refused: "not joined"}
+      assert ($failed.stderr has "no such remote") $failed.stderr
+      let rehearsed = run-joining [...$JOIN "--dry-run"] $options
+      assert equal ($rehearsed.stderr | lines | where $it has "set-default" | str replace --regex '\["[^"]*"' '["gh"') [$"Would run in ($rehearsed.place): [\"gh\",\"repo\",\"set-default\",\"($NEW_NAME)\"]"]
+    }}
+    {name: "join: gh is pointed at the repo in a clone with several remotes, when it takes another one", run: {||
+      let call = $"gh repo set-default ($NEW_NAME)"
+      for case in [
+        [remotes default changes];
+        [[fork] "" [$call]]
+        [[fork] "someone/gadgets\n" [$call]]
+        [[fork] $"($NEW_NAME)\n" []]
+        [[] "" []]
+      ] {
+        let root = new-folder
+        let path = $"($root)/github.com/($NEW_NAME)"
+        clone-at $path $"https://github.com/($NEW_NAME).git"
+        for remote in $case.remotes { ^git -C $path remote add $remote "https://github.com/someone/gadgets.git" }
+        let options = {root: $root, path: $path, is_listed: true, labels: [pallas pallas-claimed], answers: {"gh repo set-default --view": (reply $case.default)}}
+        let run = run-joining $JOIN $options
+        assert-ended $run 0 {joined: true, made: [guard]}
+        assert equal $run.changes $case.changes
+        let views = calls-in $run.folder | zip (places-in $run.folder) | where {|pair| ($pair.0 | str join " ") == "gh repo set-default --view" } | each { $in.1 | path expand }
+        assert equal $views (if $case.remotes == [] { [] } else { [($path | path expand)] })
+      }
+    }}
+    {name: "job: a repo whose clone Orca lists under its old name is refused, and not cloned again", run: {||
+      let old = "octo-dev/widgetry"
+      let answers = {$"gh api repos/($old)": (repo-view), "orca repo list": (repos-with "C:/clones/widgetry" $old)}
+      for arguments in [$typed $JOIN] {
+        let run = run-joining $arguments {files: $request, answers: $answers}
+        assert-ended $run 4 {refused: "clone under its old name"}
+        let words = $"Orca has its clone at C:/clones/widgetry under its old name, ($old): the origin of that clone must be set to its new address, https://github.com/($NEW_NAME).git"
+        assert ($run.stderr starts-with $"Jobs may not run in ($NEW_REPO): ($words). ") $run.stderr
+        assert equal $run.changes []
+      }
+      let gone = run-joining $typed {files: $request, answers: {$"gh api repos/($REPO)": (github-refusal 404 "Not Found")}}
+      assert-ended $gone 0 {sent: true, joined: true}
+      let unread = run-joining $typed {files: $request, answers: {$"gh api repos/($REPO)": (github-refusal 502 "Bad Gateway")}}
+      assert-ended $unread 1 {sent: false, refused: "not read"}
+      assert equal $unread.changes []
+    }}
+    {name: "job: a repo that cannot join ends it as join ends, and nothing is saved or sent", run: {||
+      for case in [
+        [options exit_code refused];
+        [{view: (repo-view {archived: true})} 4 archived]
+        [{view: (github-refusal 404 "Not Found")} 4 "not on GitHub"]
+        [{other_rows: {$NEW_REPO: {landing: excluded}}} 4 excluded]
+        [{files: $app_file, app_refusal: $not_installed} 4 "app not installed"]
+        [{files: $app_file, app_refusal: $no_token} 1 "not read"]
+        [{answers: {"orca repo add": (declined repo_invalid)}} 1 "not joined"]
+      ] {
+        let options = $case.options | upsert files ($request | merge ($case.options.files? | default {}))
+        let run = run-joining $typed $options
+        assert-ended $run $case.exit_code {sent: false, refused: $case.refused}
+        assert equal $run.stderr (run-joining $JOIN $options).stderr
+        assert not ($run.changes | any {|call| $call starts-with "orca orchestration send" })
+        assert not ($run.folder | path join state handoffs | path exists)
+      }
+    }}
+    {name: "job: an issue of a renamed repo is handed on under the new name", run: {||
+      let clone = run-joining $JOIN
+      let answers = {"gh api repos/octo-dev/widgetry": (repo-view), "orca repo list": (repos-with $clone.path)}
+      let arguments = [job "--repo" "octo-dev/widgetry" "--issue" "https://github.com/octo-dev/widgetry/issues/5"]
+      let run = run-joining $arguments {answers: $answers}
+      assert-ended $run 0 {sent: true}
+      assert ("joined" not-in $run.printed)
+      assert-holds (handoff-record (open --raw $run.printed.body_file)) {repo: $NEW_REPO, source: $"https://github.com/($NEW_REPO)/issues/5"}
+    }}
+    {name: "job --dry-run: joins nothing", run: {||
+      let run = run-joining [...$typed "--dry-run"] {files: $request}
+      assert-ended $run 0 {dry_run: true, sent: false}
+      assert ("joined" not-in $run.printed)
+      assert equal $run.changes []
+      assert equal (files-in $run.root) []
+    }}
+    {name: "job --resend: does not join the repo", run: {||
+      let files = $SAVED_JOB | items {|name, text| {$name: ($text | str replace --all $REPO $NEW_REPO)} } | into record
+      let run = run-joining [job "--resend" "<dir>/state/handoffs/20260105-090000-abcd.md"] {files: $files}
+      assert-ended $run 4 {sent: false, refused: "not a listed repo"}
+      assert equal $run.changes []
+    }}
+    {name: "backlog --repo: reads a repo that has not joined, and joins nothing", run: {||
+      let issues = [1 2] | each {|number| listed-issue $number }
+      let answers = {$"gh issue list -R ($NEW_REPO) ": (reply ($issues | to json)), $"gh pr list -R ($NEW_REPO) ": (reply "[]")}
+      let run = run-joining [backlog "--repo" $NEW_REPO] {answers: $answers}
+      assert equal $run.exit_code 0 $run.stderr
+      let lines = $run.stdout | lines | each { from json }
+      assert equal ($lines | where number? != null | get number) [1 2]
+      assert equal ($lines | get repo | uniq) [$NEW_REPO]
+      assert equal $run.changes []
+      let kept_out = run-joining [backlog "--repo" $NEW_REPO] {answers: $answers, other_rows: {$NEW_REPO: {landing: excluded}}}
+      assert-ended $kept_out 4 {refused: excluded}
+      assert equal ($kept_out.stderr | str trim) $"Jobs may not run in ($NEW_REPO): the policy keeps it out. ($choices)"
+    }}
+    {name: "backlog: without --repo reads only the repos that have joined", run: {||
+      let run = run-joining [backlog] {answers: (open-work [])}
+      assert equal $run.exit_code 0 $run.stderr
+      assert not ($run.calls | any {|call| $call has $NEW_REPO })
+    }}
+    {name: "repos --all: the login's other repos that could join follow, by their last push", run: {||
+      let on_github = {|name, day, changes| {nameWithOwner: $name, isArchived: false, isEmpty: false, isFork: false, pushedAt: $"2026-01-($day)T09:00:00Z"} | merge $changes }
+      let rows = [
+        (do $on_github "Octo-Dev/Older" "02" {}) (do $on_github "octo-dev/undated" "01" {pushedAt: null}) (do $on_github $NEW_NAME "05" {})
+        (do $on_github $REPO "06" {}) (do $on_github "octo-dev/kept-out" "07" {})
+        (do $on_github "octo-dev/closed" "08" {isArchived: true}) (do $on_github "octo-dev/forked" "09" {isFork: true})
+        (do $on_github "octo-dev/empty" "10" {isEmpty: true})
+      ]
+      let options = {
+        owners: {octo-dev: {}, octo-labs: {}}, other_rows: {"octo-dev/kept-out": {landing: excluded}, $OTHER_REPO: {landing: excluded}}
+        answers: {"gh repo list": (reply ($rows | to json))}
+      }
+      let run = run-factory [repos "--all"] $options
+      assert equal $run.exit_code 0 $run.stderr
+      assert equal ($run.stdout | lines) [$REPO "octo-dev/gadgets (not joined)" "octo-dev/older (not joined)" "octo-dev/undated (not joined)"]
+      assert equal $run.changes []
+      let reads = $run.calls | where $it starts-with "gh repo"
+      assert equal [($reads | length) ($reads.0 | split row " " | get 3)] [1 octo-dev]
+      let short = run-factory [repos] $options
+      assert equal ($short.stdout | lines) [$REPO]
+      assert not ($short.calls | any {|call| $call starts-with "gh repo" })
+    }}
+    {name: "repos --all: shows 30 that have not joined, and counts the rest", run: {||
+      for case in [[count last]; [30 "octo-dev/tool-1 (not joined)"] [32 "and 2 more"]] {
+        let rows = 1..$case.count | each {|number|
+          {nameWithOwner: $"octo-dev/tool-($number)", isArchived: false, isEmpty: false, isFork: false, pushedAt: ((2026-01-01T00:00:00Z + ($number * 1hr)) | format date "%Y-%m-%dT%H:%M:%SZ")}
+        }
+        let run = run-factory [repos "--all"] {owners: {octo-dev: {}}, other_rows: {$OTHER_REPO: {landing: excluded}}, answers: {"gh repo list": (reply ($rows | to json))}}
+        let lines = $run.stdout | lines
+        assert equal ($lines | where $it ends-with "(not joined)" | length) 30
+        assert equal [$lines.0 $lines.1 ($lines | last)] [$REPO $"octo-dev/tool-($case.count) \(not joined\)" $case.last]
+      }
+    }}
+    {name: "repos --all: a list that GitHub did not give is an error", run: {||
+      let run = run-factory [repos "--all"] {owners: {octo-dev: {}}, answers: {"gh repo list": (reply "" 1 "gh: Server Error\n")}}
+      assert-holds $run {exit_code: 1, stdout: ""}
+      assert ($run.stderr has "Server Error") $run.stderr
+    }}
+  ]
+}
+
 # With --dry-run a subcommand changes nothing, writes no file and prints what it would run.
 def dry-run-cases []: nothing -> list<any> {
   let mail = {"handoff.md": $HANDOFF, $SAVED_REQUEST: "Mend the parser.\n"}
@@ -7969,7 +8565,7 @@ const DOCTOR_READS = [
   "orca account list" "orca --version" "orca bot chats" "orca agent list" "orca repo list" "orca bot work list" "orca bot item list"
   "orca bot item show" "orca auth status" "orca automations trigger-options" "orca bot list" "orca automations list"
   "orca automations runs" "orca agent models" "orca orchestration worker-show" "claude --version" "gh auth status" "gh api " "gh run list"
-  "gh label list"
+  "gh label list" "gh repo set-default --view"
   "chezmoi managed" "chezmoi verify"
 ]
 
@@ -8073,6 +8669,7 @@ def protection-answers [rules: record, classic: record]: nothing -> list<any> {
 const REPO_VIEW = {
   default_branch: main, visibility: private, private: true, delete_branch_on_merge: true
   squash_merge_commit_title: COMMIT_OR_PR_TITLE, squash_merge_commit_message: COMMIT_MESSAGES
+  full_name: $REPO
 }
 
 def agents-of [sessions: list<string>]: nothing -> record {
@@ -8191,6 +8788,7 @@ def run-doctor [arguments: list<string>, options: record = {}]: nothing -> recor
     if $options.source? == offline { ^git -C $source remote set-url origin $"($folder)/gone" }
   }
   if $options.source? == missing { rm --recursive $source }
+  if $options.is_guarded? != false { set-guard $clone.path }
   let clone_path = $options.clone_path? | default $clone.path
   let managed = if $options.managed? != null { do $options.managed (doctor-managed $home) } else { doctor-managed $home }
   let heads = fixture read-heads.checked.json | update data.repository.hasVulnerabilityAlertsEnabled true
@@ -8236,7 +8834,7 @@ def run-doctor [arguments: list<string>, options: record = {}]: nothing -> recor
     {call: "chezmoi verify", replies: [(reply "")]}
     {call: "orca bot chats", replies: [(reply (fixture "bot-chats.json" | to json))]}
     {call: "orca agent list", replies: [(agents-of [])]}
-    {call: "orca repo list", replies: [(reply (fixture "repo-list.json" | update result.repos.0.path $clone_path | to json))]}
+    {call: "orca repo list", replies: [(repo-list $clone_path)]}
     {call: "gh api user", replies: [(reply "octo-dev\n")]}
     {call: "gh api graphql", replies: [(reply ($heads | to json))]}
     {call: $"gh api repos/($REPO)/contents/AGENTS.md", replies: [(github-refusal 404 "Not Found")]}
@@ -8690,7 +9288,7 @@ def idea-cases []: nothing -> list<any> {
     {name: "job --scout and --idea: a repo that no job may run in is refused, and a dry run writes nothing", run: {||
       for arguments in [$look $start] {
         let files = $request | merge (stored-ideas [(stored-idea 4)])
-        assert-ended (run-factory $arguments {files: $files, row: null, answers: $no_jobs}) 4 {sent: false, refused: "not a listed repo"}
+        assert-ended (run-factory $arguments {files: $files, row: null, answers: $no_jobs}) 4 {sent: false, refused: "no row"}
         let dry = run-factory [...$arguments "--dry-run"] {files: $files, answers: $no_jobs}
         assert equal [$dry.exit_code $dry.changes] [0 []] $dry.stderr
         assert equal (open --raw $"($dry.folder)/($IDEAS_FILE)") ($files | get $IDEAS_FILE)
@@ -8809,6 +9407,19 @@ def idea-cases []: nothing -> list<any> {
       assert equal (ideas-of $look).look.handoff $STEM
       let again = run-factory $open {files: ($idea_handoff | merge (stored-ideas (ideas-of $idea).ideas) | merge $done)}
       assert-ended $again 0 {item: 12}
+    }}
+    {name: "open: a clone that git cannot read leaves no mark, and a refused handoff leaves the clone as it is", run: {||
+      for files in [($idea_handoff | merge (stored-ideas [(stored-idea 4)])) ($scout_handoff | merge (stored-ideas []))] {
+        let run = run-factory $open {files: ($files | merge $done), answers: ($no_jobs | merge {"orca repo list": (repo-list "C:/none")})}
+        assert-holds $run {exit_code: 1, stdout: "", changes: []}
+        assert ($run.stderr has "the push guard of C:/none was not read") $run.stderr
+        assert equal (open --raw $"($run.folder)/($IDEAS_FILE)") ($files | get $IDEAS_FILE)
+      }
+      let clone = git-clone []
+      let dropped = $idea_handoff | merge (stored-ideas [(stored-idea 4 {dropped: (time-ago 1min)})]) | merge $done
+      let refused = run-factory $open {files: $dropped, answers: ($no_jobs | merge $clone.answers)}
+      assert-ended $refused 0 {decision: refused, reason: "idea 4 was dropped"}
+      assert not (open --raw $"($clone.path)/.git/config" | str contains "guard-push")
     }}
     {name: "admit and open: ideas that cannot be read end the run and make no item", run: {||
       for arguments in [$admit $open] {
@@ -9024,7 +9635,8 @@ def doctor-cases []: nothing -> list<any> {
         "23f. could not run: orca exited 1: down" "23g. could not run: orca --version failed: down"
         "24. could not run: orca exited 1: down" "25. could not run: orca exited 1: down"
         "26. warning: branch protection was not read: gh api user failed: down" "27. could not run: gh api user failed: down"
-        "29. could not run: gh api user failed: down"
+        "29. could not run: gh api user failed: down" "30. could not run: gh api user failed: down" "31. could not run: gh api user failed: down"
+        "32. could not run: gh api user failed: down"
       ] $down.stderr
       assert equal $down.exit_code 1
     }}
@@ -9140,7 +9752,7 @@ def doctor-cases []: nothing -> list<any> {
       let down = run-doctor ["--quiet"] {answers: [{call: "", replies: [(reply "" 1 "down\n")]}]}
       assert equal [$down.exit_code $down.lines] [1 [
         "orca --version failed: down" "12 checks could not run: orca exited 1: down" "gh is not signed in: down"
-        "2 checks could not run: chezmoi managed failed: down" "4 checks could not run: gh api user failed: down"
+        "2 checks could not run: chezmoi managed failed: down" "7 checks could not run: gh api user failed: down"
         "check 23g could not run: orca --version failed: down"
       ]] $down.stderr
       let newer = {call: "orca --version", replies: [(reply "1.4.999\n")]}
@@ -9162,7 +9774,7 @@ def doctor-cases []: nothing -> list<any> {
       assert equal $ruleset.lines [
         "CI: runs on main" "AGENTS.md: present" "visibility: private" "Dependabot alerts: enabled"
         "squash merge commit: title COMMIT_OR_PR_TITLE, message COMMIT_MESSAGES" "delete branch on merge: on"
-        "default branch main: protected against force pushes and deletion by a ruleset" "labels: present"
+        "default branch main: protected against force pushes and deletion by a ruleset" "labels: present" "push guard: on"
         "AGENTS.md:4: Never force-push; push a branch and open a PR."
       ]
       assert-reads-only $ruleset
@@ -9178,17 +9790,24 @@ def doctor-cases []: nothing -> list<any> {
       for kind in $kinds {
         let run = run-doctor ["--repo" $REPO] {answers: (protection-answers $kind.rules $kind.classic)}
         assert equal $run.exit_code 0 $run.stderr
-        assert equal ($run.lines | length) 8
+        assert equal ($run.lines | length) 9
         assert equal [$run.lines.1 $run.lines.6] ["AGENTS.md: missing" $"default branch main: ($kind.words)"]
       }
       for case in [
         [labels line];
-        [[bug] $"labels: pallas, pallas-claimed missing; run provision.nu labels ($REPO)"]
-        [[Pallas bug] $"labels: pallas-claimed missing; run provision.nu labels ($REPO)"]
+        [[bug] $"labels: pallas, pallas-claimed missing; run factory.nu join --repo ($REPO)"]
+        [[Pallas bug] $"labels: pallas-claimed missing; run factory.nu join --repo ($REPO)"]
         [[pallas-claimed Pallas] "labels: present"]
       ] {
         assert equal (run-doctor ["--repo" $REPO] {answers: [{call: "gh label list", replies: [(labels-of $case.labels)]}]}).lines.7 $case.line
       }
+      let unguarded = run-doctor ["--repo" $REPO] {is_guarded: false}
+      assert equal $unguarded.lines.8 $"push guard: off; run factory.nu join --repo ($REPO)"
+      let unreadable = run-doctor ["--repo" $REPO] {clone_path: "C:/none"}
+      assert equal [$unreadable.exit_code ($unreadable.lines | length)] [0 9] $unreadable.stderr
+      assert ($unreadable.lines.8 =~ '^push guard: not read \(the push guard of C:/none was not read: .+\)$') $unreadable.lines.8
+      let unlisted = run-doctor ["--repo" $REPO] {answers: [{call: "orca repo list", replies: [(accepted {repos: []})]}]}
+      assert equal $unlisted.lines.8 "push guard: set when the repo joins, since Orca lists no clone of it"
       let unread_label = run-doctor ["--repo" $REPO] {answers: [{call: "gh label list", replies: [(github-refusal 502 "Server Error")]}]}
       assert equal [$unread_label.exit_code $unread_label.stdout] [1 ""]
       assert ($unread_label.stderr has $"the labels of ($REPO) were not read: gh: Server Error \(HTTP 502\)") $unread_label.stderr
@@ -9629,22 +10248,71 @@ def doctor-cases []: nothing -> list<any> {
     {name: "doctor 29: a repo that intake reads needs both labels", run: {||
       let lacking = {answers: [{call: "gh label list", replies: [(labels-of [pallas])]}]}
       let run = run-doctor [] $lacking
-      assert equal [$run.exit_code $run.lines] [1 [$"29. ($REPO): label pallas-claimed missing; run provision.nu labels ($REPO)"]] $run.stderr
+      assert equal [$run.exit_code $run.lines] [1 [$"29. ($REPO): label pallas-claimed missing; run factory.nu join --repo ($REPO)"]] $run.stderr
       assert equal (run-doctor [] ($lacking | insert rows {repos: {$REPO: {intake: false}}})).lines []
       let unread = run-doctor [] {answers: [{call: "gh label list", replies: [(github-refusal 502 "Server Error")]}]}
       assert equal [$unread.exit_code $unread.lines] [0 [$"29. warning: the labels of ($REPO) were not read: gh: Server Error \(HTTP 502\)"]] $unread.stderr
     }}
+    {name: "doctor 30: the push guard is on in the clone of each repo that jobs may run in", run: {||
+      let run = run-doctor [] {is_guarded: false}
+      let line = $"30. ($REPO): the push guard is off in ($run.clone); run factory.nu join --repo ($REPO)"
+      assert equal [$run.exit_code $run.lines] [1 [$line]] $run.stderr
+    }}
+    {name: "doctor 31: a clone whose repo has another name on GitHub is warned of", run: {||
+      let renamed = {call: $"gh api repos/($REPO)", replies: [(reply ($REPO_VIEW | merge {full_name: "Octo-Dev/Gizmos"} | to json))]}
+      let run = run-doctor [] {answers: [...(protection-answers (reply $RULESET) (not-protected)) $renamed]}
+      let words = $"($REPO) is called octo-dev/gizmos on GitHub by now: set the origin of ($run.clone) to its new address"
+      assert equal [$run.exit_code $run.lines] [0 [$"31. warning: ($words)"]] $run.stderr
+    }}
+    {name: "doctor 32: a clone with several remotes in which gh takes another repo is warned of", run: {||
+      let clone = git-clone []
+      set-guard $clone.path
+      let default_is = {|answer| {call: "gh repo set-default --view", replies: [$answer]} }
+      for remote in [origin fork] {
+        ^git -C $clone.path remote add $remote $"https://github.com/($remote)/widgets.git"
+        let run = run-doctor [] {clone_path: $clone.path, answers: [(do $default_is (reply $"Octo-Dev/Widgets\n"))]}
+        assert equal [$run.exit_code $run.lines] [0 []] $run.stderr
+        assert equal ($run.calls | where $it has "set-default" | length) (if $remote == origin { 0 } else { 1 })
+        assert-reads-only $run
+      }
+      for answer in ["" "fork/widgets\n"] {
+        let run = run-doctor [] {clone_path: $clone.path, answers: [(do $default_is (reply $answer))]}
+        let words = $"($REPO): its clone has several remotes, and gh does not take ($REPO) for its repo in ($clone.path); run factory.nu join --repo ($REPO)"
+        assert equal [$run.exit_code $run.lines] [0 [$"32. warning: ($words)"]] $run.stderr
+      }
+      let unsaid = run-doctor [] {clone_path: $clone.path, answers: [(do $default_is (reply "" 4 "please run: gh auth login\n"))]}
+      assert equal [$unsaid.exit_code $unsaid.lines] [0 [$"32. warning: ($REPO): gh did not say which repo it takes in ($clone.path): please run: gh auth login"]] $unsaid.stderr
+    }}
+    {name: "doctor 30, 31 and 32: of two clones of a repo, the one that Orca lists first is checked", run: {||
+      let clones = [(git-clone []) (git-clone [])]
+      for clone in $clones {
+        for remote in [origin fork] { ^git -C $clone.path remote add $remote $"https://github.com/($remote)/widgets.git" }
+      }
+      let page = fixture "repo-list.json"
+      let listed = $page.result.repos.0
+      let both = $page | update result.repos [($listed | merge {path: $clones.0.path}) ($listed | merge {id: "other", path: $clones.1.path})]
+      let answers = [
+        {call: "orca repo list", replies: [(reply ($both | to json))]}
+        {call: "gh repo set-default --view", replies: [(reply "")]}
+        ...(protection-answers (reply $RULESET) (not-protected))
+        {call: $"gh api repos/($REPO)", replies: [(reply ($REPO_VIEW | merge {full_name: "Octo-Dev/Gizmos"} | to json))]}
+      ]
+      let run = run-doctor [] {answers: $answers}
+      let checked = $run.lines | where $it =~ '^3[012]\.'
+      assert equal ($checked | length) 3 $run.stdout
+      for line in $checked { assert ($line has $clones.0.path) $line }
+    }}
     {name: "doctor 28: the app must be able to write to each repo, when one is set up", run: {||
       let refusal = "as-bot: the app is not installed on octo-dev/widgets"
-      let refused = run-doctor [] {app_refusal: $refusal, state_files: $APP_FILE}
+      let refused = run-doctor [] {app_refusal: {words: $refusal, exit_code: 3}, state_files: $APP_FILE}
       assert equal $refused.lines [$"28. ($REPO): ($refusal)"] $refused.stderr
       assert equal (run-doctor [] {state_files: $APP_FILE}).lines []
-      for case in [[refusal line]; [null "GitHub App: octo-bot[bot] may work here"] [$refusal $"GitHub App: ($refusal)"]] {
+      for case in [[refusal line]; [null "GitHub App: octo-bot[bot] may work here"] [{words: $refusal, exit_code: 3} $"GitHub App: ($refusal)"]] {
         let joining = run-doctor ["--repo" octo-dev/widgets] {app_refusal: $case.refusal, state_files: $APP_FILE}
         assert ($case.line in ($joining.stdout | lines)) $joining.stdout
       }
       assert not ((run-doctor ["--repo" octo-dev/widgets]).stdout has "GitHub App:")
-      assert equal (run-doctor [] {app_refusal: $refusal}).lines []
+      assert equal (run-doctor [] {app_refusal: {words: $refusal, exit_code: 3}}).lines []
       let broken = run-doctor [] {state_files: {"app/app.json": "{}"}}
       assert equal ($broken.lines | length) 1
       assert ($broken.lines.0 ends-with "app/app.json names no app.") $broken.stdout
@@ -11169,13 +11837,13 @@ def app-cases []: nothing -> list<any> {
       assert-ended $run 0 {closed: true}
       assert equal (facts-written $run | last) "closed how=answered issue=closed"
       assert equal (calls-as-app $run.folder) ["token-for-octo-dev/widgets: gh issue close 5 -R octo-dev/widgets --reason completed"]
-      let refused = run-close answered {steps: $agreed, files: $app_file, app_refusal: "GitHub gave no token"}
+      let refused = run-close answered {steps: $agreed, files: $app_file, app_refusal: {words: "GitHub gave no token", exit_code: 1}}
       assert-ended $refused 0 {closed: true}
       assert ($refused.printed.notes.0 has "GitHub gave no token")
       assert not ($refused.changes | any { $in starts-with "gh " })
     }}
     {name: "app: nothing is written as the owner when the app gives no token", run: {||
-      let options = {steps: $passed, pr: ($by_app | insert draft true), files: $app_file, app_refusal: "GitHub gave no token"}
+      let options = {steps: $passed, pr: ($by_app | insert draft true), files: $app_file, app_refusal: {words: "GitHub gave no token", exit_code: 1}}
       let run = run-factory $NEXT $options
       assert equal $run.exit_code 1
       assert ($run.stderr has "GitHub gave no token") $run.stderr
@@ -11705,7 +12373,8 @@ def feedback-cases []: nothing -> list<any> {
 const AS_BOT = path self ../../dot_config/orca-factory/executable_as-bot
 
 # Stands in for GitHub's API and for gh. It writes the header of each request beside the
-# address it went to, and answers from the files installation, user and grant.
+# address it went to, and answers from the files installation, user and grant. A missing one is
+# a failure, with the HTTP status in the file status, which also goes with an answer there is.
 const API_STAND_IN = r#'here="$(dirname "$0")"
 for address in "$@"; do :; done
 { echo "$address"; cat; echo; } >> "$here/requests"
@@ -11714,8 +12383,14 @@ case "$address" in
   */users/*) answer="$here/user" ;;
   *) answer="$here/grant" ;;
 esac
-[ -s "$answer" ] || exit 22
+asks_status=
+case " $* " in *" --write-out "*) asks_status=1 ;; esac
+if [ ! -s "$answer" ]; then
+  [ -z "$asks_status" ] || printf '\n%s' "$(cat "$here/status")"
+  exit 22
+fi
 cat "$answer"
+[ -z "$asks_status" ] || printf '\n%s' "$(cat "$here/status" 2>/dev/null || echo 200)"
 '#
 
 # A clone with a linked worktree, an app folder with a new key, and the stand-ins.
@@ -11804,6 +12479,40 @@ def as-bot-cases []: nothing -> list<any> {
       assert equal [$refused.exit_code ($refused.stderr | str trim)] [1 "as-bot: GitHub gave no token for octo-dev/widgets"]
       assert equal (run-ext git ["-C" $place.tree config "--worktree" "--get" user.name]).stdout ""
     }}
+    {name: "as-bot check: says that the app is not installed only when GitHub does", run: {||
+      let not_known = "as-bot: GitHub did not say whether the app is installed on octo-dev/widgets"
+      for case in [
+        [status exit_code words];
+        ["404" 3 "as-bot: the app is not installed on octo-dev/widgets"]
+        ["401" 1 $not_known]
+        ["502" 1 $not_known]
+        ["000" 1 $not_known]
+      ] {
+        let place = app-place
+        rm $"($place.folder)/bin/installation"
+        $case.status | save $"($place.folder)/bin/status"
+        for arguments in [[check octo-dev/widgets] [token octo-dev/widgets] [setup]] {
+          let run = run-as-bot-in $place.folder $place.tree $arguments
+          assert equal [$run.exit_code $run.stdout ($run.stderr | str trim)] [$case.exit_code "" $case.words]
+        }
+      }
+      let moved = app-place
+      '{"message":"Moved Permanently","url":"https://api.github.com/repositories/1/installation"}' | save --force $"($moved.folder)/bin/installation"
+      "301" | save $"($moved.folder)/bin/status"
+      let run = run-as-bot-in $moved.folder $moved.tree [check octo-dev/widgets]
+      assert equal [$run.exit_code $run.stdout ($run.stderr | str trim)] [1 "" $not_known]
+      let unkeyed = app-place
+      rm $"($unkeyed.folder)/app/key.pem"
+      assert equal (run-as-bot-in $unkeyed.folder $unkeyed.tree [check octo-dev/widgets]).exit_code 1
+    }}
+    {name: "as-bot: an unknown command exits with 2, and a malformed repo with 1", run: {||
+      let place = app-place
+      for case in [[arguments exit_code]; [[] 2] [[verify octo-dev/widgets] 2] [[check octo-dev/widgets/pulls] 1] [[token widgets] 1]] {
+        let run = run-as-bot-in $place.folder $place.tree $case.arguments
+        assert equal [$run.exit_code $run.stdout] [$case.exit_code ""] $run.stderr
+      }
+      assert not ($"($place.folder)/bin/requests" | path exists)
+    }}
     {name: "as-bot gh: runs with the token, and never merges", run: {||
       let place = app-place {origin: "https://github.com/octo-dev/widgets"}
       let run = run-as-bot-in $place.folder $place.tree [gh pr create "--title" "fix: a b"]
@@ -11870,12 +12579,14 @@ def main [--only: string = ""] {
   shipped-policy-text | save $policy_file
   $env.SHIPPED_POLICY = load-policy $policy_file
   $env.CASE_FOLDERS = $folder
+  $env.GUARDED_CLONE = (git-clone []).path
+  set-guard $env.GUARDED_CLONE
 
   let cases = [
     (policy-cases) (routing-cases) (review-row-cases) (text-cases) (path-tag-cases) (report-cases) (state-cases)
     (forgery-cases) (fail-type-cases) (dod-cases) (crew-cases) (transition-cases) (answer-cases) (resume-cases) (early-wake-cases) (combined-cases) (start-cases)
     (brief-header-cases) (carry-cases) (land-cases) (adapter-cases)
-    (stand-in-cases) (refusal-cases) (upkeep-cases) (ownership-cases) (intake-cases) (backlog-cases) (idea-cases) (record-cases) (next-cases) (worker-cases) (look-first-cases) (push-guard-cases) (followup-cases)
+    (stand-in-cases) (refusal-cases) (upkeep-cases) (ownership-cases) (join-cases) (intake-cases) (backlog-cases) (idea-cases) (record-cases) (next-cases) (worker-cases) (look-first-cases) (push-guard-cases) (followup-cases)
     (wait-cases) (second-job-cases) (app-cases) (history-cases) (feedback-cases) (as-bot-cases) (owner-words-cases) (issue-cases) (definition-cases) (ask-cases) (landing-cases) (closing-cases) (answered-cases) (changed-output-cases) (dry-run-cases) (usage-cases)
     (doctor-cases) (provision-cases) (routing-check-cases) (sweep-cases) (health-cases)
   ] | flatten | where name =~ $only

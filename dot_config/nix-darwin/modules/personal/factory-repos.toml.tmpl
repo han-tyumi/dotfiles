@@ -1,14 +1,17 @@
-{{- /* The personal layer's rows for the Orca factory's policy. A tracked fragment names
-       public repos only: any other repo's row goes in
-       ~/.config/orca-factory/repos.local.toml on the machine, and a repo with no row takes
-       no job and no upkeep.
+{{- /* The personal layer's rows for the Orca factory's policy. The owner's row lets
+       jobs run in every repo of the owner's: one that Orca lists already as it is, and any
+       other once its first job has made it join. A row of its own changes a key for one repo,
+       and with landing = "excluded" keeps it out. A tracked fragment names public repos only:
+       a private repo's row goes in ~/.config/orca-factory/repos.local.toml on the machine.
 
        The dotfiles repo takes no job at all, and upkeep only reports on it. Its mise pins
        render from a template, dot_config/mise/config.toml.tmpl, so the pins detector
-       finds no pin in it.
+       finds no pin in it. */ -}}
+[owners."han-tyumi"]
+landing = "ask"
+maintenance = "report"
+pr_feedback = "on"
 
-       An [owners] row would bring in every repo of that owner's that Orca lists, so there is
-       none: each repo that joins has its own row. */ -}}
 [repos."han-tyumi/dotfiles"]
 landing = "excluded"
 maintenance = "report"
@@ -16,7 +19,4 @@ maintenance = "report"
 # The title is held to 64 characters: the squash merge appends the pull request's number,
 # and the repo's commit rules allow a subject of 72.
 [repos."han-tyumi/preen"]
-landing = "ask"
-pr_feedback = "on"
 title_pattern = '^(?=.{1,64}$)(build|chore|ci|docs|feat|fix|perf|refactor|revert|style|test)(\([a-z0-9./-]+\))?!?: [^A-Z ].*$'
-maintenance = "report"

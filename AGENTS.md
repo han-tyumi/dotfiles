@@ -263,22 +263,39 @@ worktrees, and brings you each finished pull request to approve or to merge your
 - **Small lead chats** — the two settings files keep the lead's chats small by turning
   off what it never uses. A new Claude Code tool or skill that shows up in the lead's
   chats is measured, then added to the files.
-- **Repos join by row** — `policy.toml.tmpl` splices each enabled layer's
+- **Repos join on first use** — an `[owners."<owner>"]` row in the policy covers every repo
+  of that owner's, and a `[repos."<owner>/<name>"]` row changes a key for one repo. The first
+  job for a repo that Orca does not list makes it join: `factory.nu job` clones it to
+  `<clone_root>/github.com/<owner>/<name>` (`clone_root` is a key of the policy), sets the
+  push guard (below), makes the two labels that intake reads and adds the clone to Orca last.
+  A clone that is there already is used as it is; a repo with no commit yet cannot join.
+  `factory.nu join --repo <owner>/<name>` does the same without a job. A repo you added to
+  Orca yourself takes jobs as it is, and its first one sets the push guard; `join` makes
+  whatever else it lacks, which is the two labels, and points `gh` at the repo itself where it
+  would take another one: in the clone of a fork, whose parent it takes, and in one with
+  several remotes, which `doctor.nu` warns of. `factory.nu repos --all` also lists your own
+  repos (those under the login `gh` is signed in as) that have not joined, without archived
+  ones, forks and empty ones. A repo renamed on GitHub needs the origin of its clone set to
+  the new address: until then `doctor.nu` warns, and a job under the new name is refused.
+  Intake, upkeep and the sweep read only repos that Orca lists.
+- **Rows** — `policy.toml.tmpl` splices each enabled layer's
   `factory-repos.toml.tmpl`, then `~/.config/orca-factory/repos.local.toml`, an
   untracked file on the machine. A tracked fragment names public repos only; a private
   repo's row, and the `[rates]` table, go in `repos.local.toml`, so no tracked file
   names a private repo or holds a cost figure. A row takes effect at the next
-  `apploi -c`, and only for a repo Orca lists. A row's `review_min` sets the lowest review
-  level its jobs get. A repo with no row takes no job and no
-  upkeep; a repo given a row in both a fragment and `repos.local.toml` is a TOML error
-  that stops every script until one row goes. `doctor.nu --repo <owner>/<name>` prints
+  `apploi -c`. A row's `review_min` sets the lowest review level its jobs get, and
+  `landing = "excluded"` keeps a repo out. A repo with no row of its own or its owner's takes
+  no job and no upkeep; a repo given a row in both a fragment and `repos.local.toml` is a TOML
+  error that stops every script until one row goes. `doctor.nu --repo <owner>/<name>` prints
   what a repo lacks before it joins. In `personal`'s fragment the dotfiles row
   takes no job at all, and upkeep only reports on it. The pins detector finds no pin
   there, since the mise pins render from `dot_config/mise/config.toml.tmpl`; the
   security detector is silent in any repo whose Dependabot alerts are off, which the
   doctor warns of.
-- **The push guard** — once per clone the factory works in, on either OS, by hand: it
-  goes in the clone's own config, which its worktrees share.
+- **The push guard** — goes in the clone's own config, which its worktrees share. It is set
+  when a repo joins, and by every job whose clone lacks it; `doctor.nu` fails for a clone
+  without it. To set it sooner, on either OS, run `factory.nu join --repo <owner>/<name>`, or
+  by hand:
 
   ```bash
   git -C <clone> config hook.factory-guard-push.event pre-push
@@ -286,17 +303,17 @@ worktrees, and brings you each finished pull request to approve or to merge your
   ```
 - **Its own GitHub identity** — with a GitHub App set up on the machine, the factory's
   commits, pushes, PRs and comments are the app's (`<slug>[bot]`), through `as-bot`.
-  Merges, and the issues and chats you write, stay yours. The app is a private one on
-  your account, with write access to contents, issues, pull requests, actions and
-  workflows, and installed on the factory's repos only. Its webhook is optional (see
-  **GitHub events** below). Its two files go in
-  `~/.local/state/orca-factory/app/`, by hand and never in this repo: `app.json`
-  (`{"slug", "client_id", "bot_id"}`, where `bot_id` is the `id` that
-  `gh api 'users/<slug>[bot]'` prints) and `key.pem`, the private key. Without
-  `app.json` the factory acts under your login, and does not see what the app opened, so
-  every machine that runs the factory needs both files. A job keeps the identity it was
-  opened with. A repo that joins needs the app installed on it too: `doctor.nu` fails
-  when it is not, and `doctor.nu --repo` has a line for it.
+  Merges, and the issues and chats you write, stay yours. The app is a private one on your
+  account, with write access to contents, issues, pull requests, actions and workflows,
+  and installed on every repo the factory may work in. Its webhook is optional (see
+  **GitHub events** below). Its two files go in `~/.local/state/orca-factory/app/`, by
+  hand and never in this repo: `app.json` (`{"slug", "client_id", "bot_id"}`, where
+  `bot_id` is the `id` that `gh api 'users/<slug>[bot]'` prints) and `key.pem`, the
+  private key. Without `app.json` the factory acts under your login, and does not see what
+  the app opened, so every machine that runs the factory needs both files. A job keeps the
+  identity it was opened with. A repo joins only when the app is installed on it, which
+  installing it on all your repos settles: `doctor.nu` fails for a listed repo without it,
+  and `doctor.nu --repo` has a line for it.
 - **Approving a pull request** — a reviewed one waits on its item with an `Approve` button,
   and with the app set up it also asks for your review on GitHub. The button or an approving
   review merges it, at the reviewed commit only: a new commit, further work or anything you
@@ -350,11 +367,11 @@ worktrees, and brings you each finished pull request to approve or to merge your
   that answer, and an issue's item asks once whether to close the issue.
 - **Asking what there is to do** — ask the bot in its Home chat ("what is there to do?") and it
   lists the open issues it could start, five for each repo, bugs first, with a count of what
-  else is open. Name a repo to see more of it. Answer "start 2 and 5" and it starts a job for
-  each. The list holds the issues you or the factory's app wrote that have no job, also those
-  whose earlier job has ended; intake takes one marked "queued" by itself.
-  An issue that is no longer open starts no job, unless the job follows up an earlier one:
-  reopen it, or type the request.
+  else is open. Name a repo to see more of it, also one that has not joined. Answer "start 2
+  and 5" and it starts a job for each. The list holds the issues you or the factory's app
+  wrote that have no job, also those whose earlier job has ended; intake takes one marked
+  "queued" by itself. An issue that is no longer open starts no job, unless the job follows
+  up an earlier one: reopen it, or type the request.
 - **Looking for ideas** — ask "look for things to do in <repo>", with a focus if you like, and a
   planner reads that repo for work that no issue or pull request covers. It changes nothing and
   brings at most eight ideas, on its item and in the list above: three for each repo, all of

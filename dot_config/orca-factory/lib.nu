@@ -4831,6 +4831,7 @@ export const HELP_FLAGS = [
   ["worktree list" [--limit]]
   ["worktree rm" [--worktree --delete-branch]]
   ["repo list" []]
+  ["repo add" [--path]]
   ["orchestration run-use" [--id]]
   ["agent list" [--state]]
   ["agent send" []]
@@ -5235,6 +5236,63 @@ export def read-protection [gh: string, repo: string]: nothing -> record {
   let rules = run-ext $gh [api $"repos/($repo)/rules/branches/($branch)"]
   let classic = run-ext $gh [api $"repos/($repo)/branches/($branch)/protection"]
   {branch: $branch} | merge (branch-protection $rules $classic --private=($settings.private? == true))
+}
+
+# The push guard, as the settings of a clone that turn it on.
+export const GUARD_SETTINGS = [
+  [key value];
+  ["hook.factory-guard-push.event" "pre-push"]
+  ["hook.factory-guard-push.command" "~/.config/orca-factory/guard-push"]
+]
+
+# The settings of the push guard, {key, value}, that a clone lacks. Raises when git cannot read
+# the clone.
+export def missing-guard [git: string, path: string]: nothing -> list<any> {
+  let settings = $GUARD_SETTINGS | insert run {|setting| run-ext $git ["-C" $path config "--local" "--get-all" $setting.key] }
+
+  # Git exits with 1 for a setting that is not there.
+  let unread = $settings | where {|setting| $setting.run.exit_code not-in [0 1] } | get -o 0.run
+  if $unread != null { error make {msg: $"the push guard of ($path) was not read: ($unread.stderr | str trim)"} }
+  $settings | where {|setting| $setting.run.stdout != $"($setting.value)\n" } | select key value
+}
+
+# Whether gh, run in a clone with several remotes, takes another repo than this one for the
+# clone's own, or none. `tools` is {git, gh}. gh reads that from the clone's settings alone and
+# asks GitHub nothing. A clone that git cannot read has no remotes here. Raises when gh does
+# not say.
+export def takes-other-repo [tools: record, path: string, repo: string]: nothing -> bool {
+  let remotes = run-ext $tools.git ["-C" $path remote]
+  if $remotes.exit_code != 0 or ($remotes.stdout | lines | length) < 2 { return false }
+  let default = do { cd $path; run-ext $tools.gh [repo set-default "--view"] }
+  if $default.exit_code != 0 { error make {msg: $"gh did not say which repo it takes in ($path): ($default.stderr | str trim)"} }
+  ($default.stdout | str trim | lowercase) != $repo
+}
+
+# Moves a folder to a path of its own. Where a folder stands already, `mv` puts this one inside
+# it: it is removed again, and the script raises.
+export def move-to-place [from: string, to: string] {
+  mv $from $to
+  let nested = $to | path join ($from | path basename)
+  if ($nested | path exists) {
+    rm --recursive --force --permanent $nested
+    error make {msg: $"($to) was made by something else meanwhile"}
+  }
+}
+
+# The two labels of the factory's intake.
+export def factory-labels [policy: record]: nothing -> list<string> {
+  [$policy.factory.intake_label $policy.factory.claimed_label]
+}
+
+# The labels of the factory's intake that a repo lacks. Raises when they were not read.
+export def missing-labels [gh: string, policy: record, repo: string]: nothing -> list<string> {
+  let run = run-ext $gh [label list "-R" $repo "--limit" "1000" "--json" name]
+  if $run.exit_code != 0 {
+    let said = $run.stderr | str trim | lines | last | default $"exit ($run.exit_code)"
+    error make {msg: $"the labels of ($repo) were not read: ($said)"}
+  }
+  let names = $run.stdout | from json | get name | each {|name| $name | lowercase }
+  factory-labels $policy | where {|label| ($label | lowercase) not-in $names }
 }
 
 # The repos Orca knows that live on GitHub, as [{repo, id, path}].

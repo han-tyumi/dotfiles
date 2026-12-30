@@ -18,7 +18,10 @@ describes, in this order:
 
 1. The bot, created in Orca under the name `Pallas`, then `chezmoi apply` for its files. Its
    picture and default model are set in Orca.
-2. The GitHub App's two files, then the push guard in each clone.
+2. The GitHub App's two files. A repo joins on its first job, which also clones it and sets
+   the push guard. One that Orca lists already takes jobs as it is; run
+   `nu ~/.config/orca-factory/factory.nu join --repo <owner>/<name>` once for the two labels
+   by which intake takes its issues, or when `doctor.nu` says so.
 3. The machine's own repo rows in `repos.local.toml`.
 4. `nu ~/.config/orca-factory/provision.nu`, then enable the automations it wrote.
 5. The app's webhook, if this machine is to receive it. Only one machine can.

@@ -630,24 +630,59 @@ def check-nul-ignored [context: record]: nothing -> list<any> {
   $findings
 }
 
-# The labels of the factory's intake that a repo lacks.
-def missing-labels [context: record, repo: string]: nothing -> list<string> {
-  let factory = (require-policy $context).factory
-  let run = run-ext $context.gh [label list "-R" $repo "--limit" "1000" "--json" name]
-  if $run.exit_code != 0 { error make {msg: $"the labels of ($repo) were not read: (last-words $run)"} }
-  let names = $run.stdout | from json | get name | each {|name| $name | lowercase }
-  [$factory.intake_label $factory.claimed_label] | where {|label| ($label | lowercase) not-in $names }
-}
+# How to give a repo what it lacks.
+def joining-words [repo: string]: nothing -> string { $"run factory.nu join --repo ($repo)" }
 
 def lacking-labels [missing: list<string>, repo: string]: nothing -> string {
-  $"($missing | str join ', ') missing; run provision.nu labels ($repo)"
+  $"($missing | str join ', ') missing; (joining-words $repo)"
+}
+
+# The clones that jobs run in: the first one Orca lists of each repo, unless the policy excludes
+# it.
+def job-clones [context: record]: nothing -> list<any> {
+  listed-clones $context | uniq-by repo | where {|clone| not $clone.policy.excluded }
+}
+
+# Whether the push guard is on in each clone that jobs run in. A clone that git cannot read is
+# left to `check-nul-ignored`.
+def check-push-guard [context: record]: nothing -> list<any> {
+  job-clones $context | each {|clone|
+    let missing = try { missing-guard $context.git $clone.path } catch { [] }
+    if $missing != [] { failure $"($clone.repo): the push guard is off in ($clone.path); (joining-words $clone.repo)" }
+  } | compact
+}
+
+# Whether gh takes the repo itself for the one that each clone jobs run in is about, so that a
+# worker's pull request is not opened in another. A clone that git cannot read is left to
+# `check-nul-ignored`.
+def check-gh-default [context: record]: nothing -> list<any> {
+  job-clones $context | each {|clone|
+    let read = try { {is_other: (takes-other-repo ($context | select git gh) $clone.path $clone.repo), error: null} } catch {|problem| {is_other: false, error: $problem.msg} }
+    if $read.error != null {
+      warning $"($clone.repo): ($read.error)"
+    } else if $read.is_other {
+      warning $"($clone.repo): its clone has several remotes, and gh does not take ($clone.repo) for its repo in ($clone.path); (joining-words $clone.repo)"
+    }
+  } | compact
+}
+
+# Whether GitHub has the repo of each clone that jobs run in under another name by now. A repo
+# that GitHub does not show is left to `check-protection`.
+def check-renamed [context: record]: nothing -> list<any> {
+  job-clones $context | each {|clone|
+    let run = api-read $context [$"repos/($clone.repo)"]
+    let name = if $run.exit_code == 0 { try { $run.stdout | from json | get full_name | lowercase } catch { null } }
+    if $name not-in [null $clone.repo] {
+      warning $"($clone.repo) is called ($name) on GitHub by now: set the origin of ($clone.path) to its new address"
+    }
+  } | compact
 }
 
 # Whether each repo that intake reads has the labels it needs. An issue of a repo without them
 # is never claimed.
 def check-labels [context: record]: nothing -> list<any> {
   allowed-clones $context | where {|clone| $clone.policy.intake } | each {|clone|
-    let read = try { {missing: (missing-labels $context $clone.repo), error: null} } catch {|problem| {missing: [], error: $problem.msg} }
+    let read = try { {missing: (missing-labels $context.gh (require-policy $context) $clone.repo), error: null} } catch {|problem| {missing: [], error: $problem.msg} }
     if $read.error != null {
       warning $read.error
     } else if $read.missing != [] {
@@ -684,6 +719,9 @@ const CHECKS = [
   ["27" check-nul-ignored true]
   ["28" check-app true]
   ["29" check-labels true]
+  ["30" check-push-guard true]
+  ["31" check-renamed true]
+  ["32" check-gh-default true]
 ]
 
 def run-check [name: string, context: record]: nothing -> list<any> {
@@ -723,6 +761,9 @@ def run-check [name: string, context: record]: nothing -> list<any> {
     "check-nul-ignored" => (check-nul-ignored $context)
     "check-app" => (check-app $context)
     "check-labels" => (check-labels $context)
+    "check-push-guard" => (check-push-guard $context)
+    "check-renamed" => (check-renamed $context)
+    "check-gh-default" => (check-gh-default $context)
   }
 }
 
@@ -737,8 +778,16 @@ def repo-file [context: record, repo: string, name: string]: nothing -> any {
 # Which of the factory's two labels a repo has and lacks, in one line.
 def label-line [context: record, repo: string]: nothing -> string {
   if $context.policy == null { return "labels: not checked, since the policy file does not load" }
-  let missing = missing-labels $context $repo
+  let missing = missing-labels $context.gh (require-policy $context) $repo
   if $missing == [] { "labels: present" } else { $"labels: (lacking-labels $missing $repo)" }
+}
+
+# Whether the push guard is on in a repo's clone, in one line.
+def guard-line [context: record, repo: string]: nothing -> string {
+  let clone = list-repos $context.orca | where repo == $repo | get -o 0
+  if $clone == null { return "push guard: set when the repo joins, since Orca lists no clone of it" }
+  let missing = try { missing-guard $context.git $clone.path } catch {|problem| return $"push guard: not read \(($problem.msg | one-line)\)" }
+  if $missing == [] { "push guard: on" } else { $"push guard: off; (joining-words $repo)" }
 }
 
 # What a repo lacks before it joins, one line each.
@@ -775,6 +824,7 @@ def repo-lines [context: record, repo: string]: nothing -> list<string> {
     $"delete branch on merge: (if $view.delete_branch_on_merge? == true { 'on' } else { 'off' })"
     $"default branch ($branch): ($protection.words)"
     (label-line $context $repo)
+    (guard-line $context $repo)
   ] ++ (if $app_check != null {
     [$"GitHub App: (if $app_check.exit_code == 0 { $'($app | shown-author) may work here' } else { last-words $app_check })"]
   } else { [] }) ++ (if $agents != null { push-lines AGENTS.md $agents } else { [] }) ++ (

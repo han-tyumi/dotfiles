@@ -3,16 +3,17 @@
 # Runs the factory's jobs, one step for each call. Everything the script knows about a job
 # is on the job's item, so a call needs no memory of the one before.
 #
-# A subcommand prints one JSON object on stdout (`repos`: one repo on each line; `backlog`:
-# one object on each line) and words for a person on stderr. With --dry-run it changes
-# nothing, writes no file and prints the commands it would run on stderr.
+# A subcommand prints one JSON object on stdout (`backlog`: one object on each line; `repos`:
+# the name of a repo on each line, where ` (not joined)` after one is no part of it, and a last
+# line `and <n> more` counts those left out) and words for a person on stderr. With --dry-run it
+# changes nothing, writes no file and prints the commands it would run on stderr.
 #
 # Exit codes:
 #   0   done
 #   1   something the script ran failed
 #   2   wrong arguments
 #   3   a cap is spent
-#   4   the policy excludes the repo
+#   4   no job may run in the repo: the policy excludes it, or it cannot join
 #   5   the item holds no job
 #   6   refused: a worker did not become ready or did not stop, a follow-up has no worker to
 #       reach or nothing left to say, no missed line is left to ask about, a merge or a close
@@ -57,6 +58,17 @@ const SENT_REPORT_WAIT = 5sec
 # How long the script waits before it writes a comment again that Orca refused.
 const COMMENT_WAIT = 2sec
 
+# How long the script waits before it reads Orca's repos again, when one it added is not
+# among them yet.
+const LISTED_WAIT = 1sec
+
+# How long it waits before it sets the push guard again, when git could not write the clone's
+# settings.
+const GUARD_WAIT = 200ms
+
+# After how long an unfinished clone is what a run that was killed left behind.
+const CLONE_ENDS_WITHIN = 1hr
+
 # How long a job waits for its checks before it looks again.
 const CHECKS_WAIT = 10min
 
@@ -85,6 +97,11 @@ const IDEAS_OF_EACH = 3
 # read that reaches it was cut: gh lists the newest first, so the lowest numbers are missing.
 const BACKLOG_READ = 1000
 
+# How many of the owner's repos that have not joined `repos --all` shows, and how many of the
+# owner's repos it reads at most.
+const UNJOINED_SHOWN = 30
+const OWN_REPOS_READ = 1000
+
 # What a report path may hold, once its backslashes are forward slashes: letters, digits,
 # `/`, `:`, `.`, `_`, `-` and spaces.
 const REPORT_PATH = '^[\p{L}\p{N}/:._ -]+$'
@@ -92,8 +109,25 @@ const REPORT_PATH = '^[\p{L}\p{N}/:._ -]+$'
 # The name `job` gives the file of a job's handoff, without `.md`.
 const HANDOFF_NAME = '^\d{8}-\d{6}-[0-9a-f]{4}$'
 
-# A repo's name on GitHub.
-const REPO_NAME = '^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$'
+# A repo's name on GitHub, of which neither part is made of dots only.
+const REPO_NAME = '^(?!\.+/)[A-Za-z0-9._-]+/(?!\.+$)[A-Za-z0-9._-]+$'
+
+# The forms the address of a repo on GitHub may take as the origin of a clone: those that
+# `as-bot setup` takes too.
+const GITHUB_ORIGIN = '^(https://([^/@:]+@)?github\.com/|git@github\.com:|ssh://git@github\.com/)(?<repo>[^/]+/[^/]+?)(\.git)?/?$'
+
+# The exit code with which `as-bot` says that the app is not installed on a repo.
+const APP_NOT_INSTALLED = 3
+
+# What a person is told of a repo that the policy excludes, by the reason `policy-for` gives.
+const EXCLUDED_WORDS = {
+  "no row": "they run only in repos with a row of their own or their owner's in the policy"
+  "invalid policy": "its row in the policy or its owner's is not valid"
+  "not owned": "its owner is not one the factory works for"
+  "excluded": "the policy keeps it out"
+  "wrong os": "the policy keeps it off this system"
+  "factory source": "the factory itself is made from this clone"
+}
 
 # How long a run waits for another one that is changing the ideas of a repo, and when a lock
 # counts as left behind. A change takes no longer than reading and writing one small file.
@@ -159,7 +193,10 @@ def show [context: record, result: record] {
   print ($result | merge (if $context.dry_run { {dry_run: true} } else { {} }) | to json --raw)
 }
 
-def announce [command: list<string>] { print --stderr $"Would run: ($command | to json --raw)" }
+def announce [command: list<string>, --folder: string] {
+  let place = if $folder != null { $" in ($folder)" } else { "" }
+  print --stderr $"Would run($place): ($command | to json --raw)"
+}
 
 def save-text [context: record, file: string, text: string] {
   if $context.dry_run { return }
@@ -438,7 +475,7 @@ def follow-pull-request [context: record, state: record, pr: any, facts: record]
 }
 
 def main [] {
-  print --stderr "Usage: factory.nu <repos|backlog|idea|policy|draft|job|forward|returned|admit|open|state|record|next|start|followup|note|wait|ask|land|close|stalled|sweep|health> [flags]"
+  print --stderr "Usage: factory.nu <repos|join|backlog|idea|policy|draft|job|forward|returned|admit|open|state|record|next|start|followup|note|wait|ask|land|close|stalled|sweep|health> [flags]"
   exit 2
 }
 
@@ -450,13 +487,289 @@ def list-allowed-repos [context: record, login: string]: nothing -> list<any> {
   | uniq-by repo
 }
 
-# Lists the repos that jobs may run in, one on each line.
+# The other repos under the owner's own login on GitHub that could join, by the last push, the
+# newest first.
+def list-unjoined-repos [context: record, login: string]: nothing -> list<string> {
+  let policy = load-policy $context.policy
+  let listed = list-repos $context.orca | get repo
+  let place = {login: $login, path: null, os: $nu.os-info.name}
+  let fields = [nameWithOwner isArchived isEmpty isFork pushedAt]
+  gh-output $context.gh [
+    repo list $login "--no-archived" "--source" "--limit" $"($OWN_REPOS_READ)" "--json" ($fields | str join ",")
+  ]
+  | read-rows "gh repo list" $fields
+  | where {|row| not ($row.isArchived or $row.isEmpty or $row.isFork) }
+  | sort-by --reverse {|row| $row.pushedAt | default "" }
+  | each {|row| $row.nameWithOwner | lowercase }
+  | where {|repo| $repo not-in $listed and not (policy-for $policy $repo $place).excluded }
+}
+
+# Lists the repos that jobs may run in, one on each line. With --all, the other repos under the
+# owner's own login that could join follow, each marked as not joined.
 def "main repos" [
+  --all
   --orca: path = "orca", --gh: path = "gh", --state: path, --policy: path, --dry-run
 ] {
   run-command {||
     let context = open-context {orca: $orca, gh: $gh, state: $state, policy: $policy, dry_run: $dry_run}
-    for place in (list-allowed-repos $context (github-login $context)) { print $place.repo }
+    let login = github-login $context
+    let allowed = list-allowed-repos $context $login
+    let unjoined = if $all { list-unjoined-repos $context $login } else { [] }
+    for place in $allowed { print $place.repo }
+    for repo in ($unjoined | first $UNJOINED_SHOWN) { print $"($repo) \(not joined\)" }
+    let more = ($unjoined | length) - $UNJOINED_SHOWN
+    if $more > 0 { print $"and ($more) more" }
+  }
+}
+
+# How a repo stands with the factory: its name in lower case as `repo`, the `path` of its clone
+# in Orca or null, its `policy`, every clone that Orca lists as `listed`, the repos that jobs may
+# run in as `allowed`, and as `bar` why this one may never be one of them, {code, words}, or null.
+def read-standing [context: record, repo: string, login: string]: nothing -> record {
+  let policy = load-policy $context.policy
+  let name = $repo | lowercase
+  let listed = listed-repos $context.orca $context.gh $policy --login $login
+  let clones = $listed | where repo == $name
+  let clone = $clones | where {|clone| not $clone.policy.excluded } | append $clones | get -o 0
+  let own_policy = $clone.policy? | default { policy-for $policy $name {login: $login, path: null, os: $nu.os-info.name} }
+  let bar = if $name !~ $REPO_NAME {
+    {code: "not a repo's name", words: "this is not the full name of a repo, <owner>/<name>"}
+  } else if $own_policy.excluded {
+    {code: $own_policy.reason, words: ($EXCLUDED_WORDS | get $own_policy.reason)}
+  }
+  {
+    repo: $name, path: $clone.path?, policy: $own_policy, bar: $bar, listed: $listed
+    allowed: ($listed | where {|clone| not $clone.policy.excluded } | get repo | uniq)
+  }
+}
+
+# Ends the script when `bar`, {code, words}, keeps a repo from joining. `refusal` is what the
+# command prints of a run that did nothing.
+def require-unbarred [standing: record, bar: any, refusal: record] {
+  if $bar == null { return }
+  stop 4 ($refusal | insert refused $bar.code) (unlisted-words $standing.repo $standing.allowed --why $bar.words)
+}
+
+# How a repo that may join stands, as `read-standing` has it, with its name as GitHub writes it
+# as `full_name`, and `is_fork`. GitHub knows a renamed repo by its old name too: it is the new
+# one from here on. Only reads, and ends the script when the repo cannot join.
+def require-joinable [context: record, asked: record, refusal: record]: nothing -> record {
+  require-unbarred $asked $asked.bar $refusal
+  let run = run-ext $context.gh [api $"repos/($asked.repo)"]
+  if $run.exit_code != 0 {
+    if (api-status $run) == "404" {
+      require-unbarred $asked {code: "not on GitHub", words: "GitHub shows no such repo to the account gh is signed in as"} $refusal
+    }
+    stop 1 ($refusal | insert refused "not read") $"GitHub did not show ($asked.repo): ($run.stderr)"
+  }
+  let view = $run.stdout | from json
+  let missing = $view | missing-fields [full_name archived]
+  if $missing != [] { error make {msg: $"gh api gave a repo with no ($missing | str join ', ')"} }
+
+  let name = $view.full_name | lowercase
+  let standing = if $name == $asked.repo { $asked } else { read-standing $context $name (github-login $context) }
+  require-unbarred $standing $standing.bar $refusal
+  let bar = if $view.permissions?.push? != true {
+    {code: "no push permission", words: "the account gh is signed in as may not push to it"}
+  } else if $view.archived { {code: "archived", words: "it is archived"} }
+  require-unbarred $standing $bar $refusal
+  if (app-author $context.state) != null {
+    let check = run-as-bot $context.state [check $name]
+    if $check.exit_code == $APP_NOT_INSTALLED {
+      require-unbarred $standing {code: "app not installed", words: "the factory's GitHub App is not installed on it"} $refusal
+    }
+    if $check.exit_code != 0 {
+      let said = $check.stderr | str trim | lines | last | default $"exit ($check.exit_code)"
+      stop 1 ($refusal | insert refused "not read") $"Whether the factory's GitHub App may work in ($name) was not settled: ($said)"
+    }
+  }
+  if $standing.path == null { require-no-old-clone $context $standing $refusal }
+  $standing | merge {full_name: $view.full_name, is_fork: ($view.fork? == true)}
+}
+
+# Ends the script when Orca lists a clone of this repo under a name it had before, which only
+# GitHub can tell: a second clone would leave the work in the first one behind.
+def require-no-old-clone [context: record, standing: record, refusal: record] {
+  let owner = $standing.repo | split row "/" | first
+  for clone in ($standing.listed | where {|clone| $clone.repo starts-with $"($owner)/" }) {
+    let run = run-ext $context.gh [api $"repos/($clone.repo)"]
+    if $run.exit_code != 0 and (api-status $run) != "404" {
+      stop 1 ($refusal | insert refused "not read") $"GitHub did not show ($clone.repo): ($run.stderr)"
+    }
+    let name = if $run.exit_code == 0 { $run.stdout | from json | get full_name? | default "" }
+    if $name != null and ($name | lowercase) == $standing.repo {
+      require-unbarred $standing {
+        code: "clone under its old name"
+        words: $"Orca has its clone at ($clone.path) under its old name, ($clone.repo): the origin of that clone must be set to its new address, https://github.com/($name).git"
+      } $refusal
+    }
+  }
+}
+
+# Whether a folder is in a clone with at least one commit checked out.
+def has-commit [folder: string]: nothing -> bool {
+  (run-ext git ["-C" $folder rev-parse "--verify" "--quiet" "HEAD^{commit}"]).exit_code == 0
+}
+
+# Whether a folder is the top of a git work tree that has a commit and whose origin is this repo
+# on GitHub.
+def is-clone-of [folder: string, repo: string]: nothing -> bool {
+  let place = run-ext git ["-C" $folder rev-parse "--is-inside-work-tree" "--show-prefix"]
+  let is_top = $place.exit_code == 0 and ($place.stdout | str trim) == "true"
+  let origin = run-ext git ["-C" $folder remote get-url origin]
+  let found = $origin.stdout | str trim | parse --regex $GITHUB_ORIGIN | get -o 0.repo
+  $is_top and (has-commit $folder) and $origin.exit_code == 0 and $found != null and ($found | lowercase) == $repo
+}
+
+# Removes what runs that were killed left of their clones for a folder. One that cannot be
+# removed stays, and keeps no new clone from being made.
+def remove-dead-clones [folder: string] {
+  let parent = $folder | path dirname
+  if not ($parent | path exists) { return }
+  let dead = ls --all --short-names $parent
+  | where type == dir and modified < ((date now) - $CLONE_ENDS_WITHIN)
+  | get name
+  | where {|name| ($name | parse --regex '^(?<folder>.+)\.[0-9a-f]{8}\.new$' | get -o 0.folder) == ($folder | path basename) }
+  for name in $dead {
+    try { rm --recursive --force --permanent ($parent | path join $name) }
+  }
+}
+
+# Clones a repo into a folder that does not exist, and returns whether the repo has a commit to
+# work from. The clone is made beside the folder and moved there once it is whole, so that no
+# run ever finds half a clone, or an empty one, in its place.
+def clone-whole [context: record, full_name: string, folder: string]: nothing -> bool {
+  remove-dead-clones $folder
+  let unfinished = $"($folder).(random uuid | str substring 0..7).new"
+  let outcome = try {
+    with-env {GIT_TERMINAL_PROMPT: "0"} { gh-output $context.gh [repo clone $full_name $unfinished] } | ignore
+    let is_whole = has-commit $unfinished
+    if $is_whole { move-to-place $unfinished $folder }
+    {is_whole: $is_whole, error: null}
+  } catch {|problem| {is_whole: false, error: $problem.msg} }
+  if ($unfinished | path exists) { rm --recursive --force --permanent $unfinished }
+  if $outcome.error != null { error make {msg: $outcome.error} }
+  $outcome.is_whole
+}
+
+# Gives a repo that Orca does not list its clone, and returns {path, made}. One that stands at
+# the repo's place already is used as it is, since it may hold work that was never pushed.
+def settle-clone [context: record, target: record, refusal: record]: nothing -> record {
+  let root = (load-policy $context.policy).factory.clone_root | slashed
+  let folder = $"($root)/github.com/($target.full_name)"
+  if ($folder | path exists) {
+    if not (is-clone-of $folder $target.repo) {
+      let words = $"($folder) is in the place of its clone and is not one, with a commit and a plain GitHub address as its origin"
+      require-unbarred $target {code: "not its clone", words: $words} $refusal
+    }
+    return {path: $folder, made: []}
+  }
+  if $context.dry_run { announce [$context.gh repo clone $target.full_name $folder] } else if not (clone-whole $context $target.full_name $folder) {
+    require-unbarred $target {code: "empty", words: "its default branch has no commit to work from"} $refusal
+  }
+  {path: $folder, made: [clone]}
+}
+
+# Gives Orca the clone of a repo, and returns where Orca has it.
+def add-to-orca [context: record, repo: string, folder: string]: nothing -> string {
+  let change = change-orca $context [repo add "--path" $folder "--json"]
+  if not $change.ok { error make {msg: (orca-words $change)} }
+  if $context.dry_run { $folder } else { listed-path $context $repo }
+}
+
+# Has gh take a repo itself for the one that its clone is about. `gh repo clone` makes it the
+# parent of a fork, and in a clone with several remotes gh may take another one: a bare
+# `gh pr create` of a worker's would then open its pull request there.
+def prefer-repo [context: record, path: string, full_name: string] {
+  let arguments = [repo set-default $full_name]
+  if $context.dry_run { return (announce --folder $path [$context.gh ...$arguments]) }
+  let run = do { cd $path; run-ext $context.gh $arguments }
+  if $run.exit_code != 0 { error make {msg: $"gh was not pointed at ($full_name) in ($path): ($run.stderr | str trim)"} }
+}
+
+# Where Orca has the clone of a repo that was just added.
+def listed-path [context: record, repo: string]: nothing -> any {
+  for attempt in 1..3 {
+    if $attempt > 1 { sleep $LISTED_WAIT }
+    let clone = list-repos $context.orca | where repo == $repo | get -o 0
+    if $clone != null { return $clone.path }
+  }
+  error make {msg: $"Orca took the clone but does not list it as ($repo) on GitHub"}
+}
+
+# Writes settings of the push guard in a clone, or announces them, and returns what git said
+# against one, or null.
+def write-guard [context: record, path: string, settings: list<any>]: nothing -> any {
+  for setting in $settings {
+    let arguments = ["-C" $path config "--local" "--replace-all" $setting.key $setting.value]
+    if $context.dry_run { announce [git ...$arguments] } else {
+      let run = run-ext git $arguments
+      if $run.exit_code != 0 { return ($run.stderr | str trim) }
+    }
+  }
+}
+
+# Turns the push guard on in a clone, and returns whether a setting of it was missing.
+def guard-clone [context: record, path: string]: nothing -> bool {
+  let is_made = not $context.dry_run or ($path | path exists)
+  let unset = if $is_made { missing-guard git $path } else { $GUARD_SETTINGS }
+  if (write-guard $context $path $unset) != null {
+    # Another run that is setting the guard in the same clone holds git's lock for a moment.
+    sleep $GUARD_WAIT
+    let problem = write-guard $context $path (missing-guard git $path)
+    if $problem != null { error make {msg: $"the push guard was not set in ($path): ($problem)"} }
+  }
+  $unset != []
+}
+
+# Makes the labels of the factory's intake that a repo lacks, and returns them.
+def add-labels [context: record, repo: string]: nothing -> list<string> {
+  let missing = missing-labels $context.gh (load-policy $context.policy) $repo
+  for label in $missing {
+    let arguments = [label create $label "-R" $repo]
+    if $context.dry_run { announce [$context.gh ...$arguments] } else {
+      let run = write-with-gh {gh: $context.gh, state: $context.state} $repo $arguments
+      if $run.exit_code != 0 { error make {msg: $"the label ($label) was not made: ($run.stderr | str trim)"} }
+    }
+  }
+  $missing
+}
+
+# Makes what a repo that may join still lacks, and returns {repo, path, made}. `target` is what
+# `require-joinable` returned. Ends the script when a step fails: what was made until then
+# stays, and the next run goes on from there. Orca is given the clone last, so that a repo it
+# lists lacks nothing of a join that ended halfway.
+def join-repo [context: record, target: record, refusal: record]: nothing -> record {
+  try {
+    let clone = if $target.path != null { {path: $target.path, made: []} } else { settle-clone $context $target $refusal }
+    let guard = if (guard-clone $context $clone.path) { [guard] } else { [] }
+    let tools = {git: git, gh: $context.gh}
+    if $target.is_fork or (takes-other-repo $tools $clone.path $target.repo) { prefer-repo $context $clone.path $target.full_name }
+    let labels = add-labels $context $target.repo | each {|label| $"label ($label)" }
+    let made = $clone.made ++ $guard ++ $labels
+    if $target.path != null { {repo: $target.repo, path: $target.path, made: $made} } else {
+      {repo: $target.repo, path: (add-to-orca $context $target.repo $clone.path), made: ($made ++ [orca])}
+    }
+  } catch {|problem|
+    if ($problem.msg starts-with "Orca output changed: ") { error make {msg: $problem.msg} }
+    let said = $problem.msg | str trim --right --char "."
+    stop 1 ($refusal | insert refused "not joined") $"($target.repo) did not join: ($said). factory.nu join --repo ($target.repo) goes on from there."
+  }
+}
+
+# Makes a repo ready for jobs: its clone, the push guard, the two labels of intake and its place
+# in Orca, each only when it is missing, and gh's default repo in a clone where gh would take
+# another one.
+def "main join" [
+  --repo: string
+  --orca: path = "orca", --gh: path = "gh", --state: path, --policy: path, --dry-run
+] {
+  require-flags {repo: $repo}
+  run-command {||
+    let context = open-context {orca: $orca, gh: $gh, state: $state, policy: $policy, dry_run: $dry_run}
+    let refusal = {joined: false}
+    let target = require-joinable $context (read-standing $context $repo (github-login $context)) $refusal
+    show $context ({joined: (not $dry_run)} | merge (join-repo $context $target $refusal))
   }
 }
 
@@ -538,8 +851,9 @@ def change-ideas [place: record, change: closure]: nothing -> any {
 def idea-facts [items: list<any>]: nothing -> record { {now: (date now), handoffs: ($items | get handoff)} }
 
 # Ends the script unless `refusal`, {code, words} with what else to print as `extra`, is null.
-def require-unrefused [refusal: any] {
-  if $refusal != null { stop 6 ({sent: false, refused: $refusal.code} | merge ($refusal.extra? | default {})) $refusal.words }
+# `printed` is what the command prints of any run that hands nothing on.
+def require-unrefused [refusal: any, printed: record] {
+  if $refusal != null { stop 6 ($printed | insert refused $refusal.code | merge ($refusal.extra? | default {})) $refusal.words }
 }
 
 # Why an idea cannot become a job, or null. `idea` is null when the repo has none of this id.
@@ -553,9 +867,10 @@ def idea-refusal [place: record, id: int, idea: any, standing: any]: nothing -> 
   }
 }
 
-# Marks an idea as started by a handoff and returns it. `start` is {id, handoff, items, is_resent}:
-# a handoff that is sent once more may start the idea that it started before, however old that
-# is by now. Ends the script when the idea cannot be started.
+# Marks an idea as started by a handoff and returns it. `start` is {id, handoff, items, is_resent,
+# refusal}, with `refusal` what is printed when nothing is handed on. A handoff that is sent once
+# more may start the idea that it started before, however old that is by now. Ends the script
+# when the idea cannot be started.
 def start-idea [place: record, start: record]: nothing -> record {
   let facts = idea-facts $start.items
   let outcome = change-ideas $place {|store|
@@ -566,19 +881,20 @@ def start-idea [place: record, start: record]: nothing -> record {
     let started = {handoff: $start.handoff, at: (time-text $facts.now), item: null}
     {store: (change-idea $store $start.id {started: $started}), result: {refusal: null, idea: $idea}}
   }
-  require-unrefused $outcome.refusal
+  require-unrefused $outcome.refusal $start.refusal
   $outcome.idea
 }
 
-# Records that a handoff asks for a look for ideas. `start` is {handoff, items}. Ends the script
-# when the repo has a look already: an open item of one, or another handoff that is to make one.
+# Records that a handoff asks for a look for ideas. `start` is {handoff, items, refusal}. Ends
+# the script when the repo has a look already: an open item of one, or another handoff that is
+# to make one.
 def start-look [place: record, start: record] {
   let running = running-look $start.items $place.repo
   if $running != null {
     require-unrefused {
       code: "a look is running", extra: {item: $running}
       words: $"Item ($running) is already looking for ideas in ($place.repo)."
-    }
+    } $start.refusal
   }
   let now = date now
   let refusal = change-ideas $place {|store|
@@ -587,7 +903,7 @@ def start-look [place: record, start: record] {
     }
     {store: ($store | merge {look: {handoff: $start.handoff, at: (time-text $now)}}), result: null}
   }
-  require-unrefused $refusal
+  require-unrefused $refusal $start.refusal
 }
 
 # Makes what a handoff started free again: its idea is listed, and its repo may be looked
@@ -678,8 +994,9 @@ def "main idea" [
 # many issues are `startable`, how many `more` there are than were shown, how many `ideas` are
 # listed, and what cannot be started from here. `cut` on that line says that the repo has more
 # open than was read. Without --repo it shows the first few of each repo that jobs may run in,
-# and with it more issues and every idea of that one; --all shows every issue of it. A repo with
-# nothing to count has no line, and when that is every one of them, one line says so.
+# and with it more issues and every idea of that one, which need not have joined; --all shows
+# every issue of it. A repo with nothing to count has no line, and when that is every one of
+# them, one line says so.
 #
 # A repo that cannot be read, or of which gh leaves out a field, is a line on stderr and leaves
 # the other repos be. So are a repo's ideas that cannot be read, which leave its issues be. The
@@ -693,10 +1010,10 @@ def "main backlog" [
   run-command {||
     let context = open-context {orca: $orca, gh: $gh, state: $state, policy: $policy, dry_run: $dry_run}
     let login = github-login $context
-    let allowed = list-allowed-repos $context $login
-    let places = if $repo == null { $allowed } else { $allowed | where repo == ($repo | lowercase) }
-    if $repo != null and $places == [] {
-      stop 4 {refused: "not a listed repo"} (unlisted-words $repo ($allowed | get repo))
+    let places = if $repo == null { list-allowed-repos $context $login } else {
+      let standing = read-standing $context $repo $login
+      require-unbarred $standing $standing.bar {}
+      [($standing | select repo policy)]
     }
     let bot = (load-policy $context.policy).factory.bot
     let claims = (read-intake-state $"($context.state)/intake.json").claims
@@ -779,9 +1096,20 @@ def require-short [words: string] {
 }
 
 # What a person is told when jobs may not run in a repo. `allowed` names those they may run in.
-def unlisted-words [repo: string, allowed: list<string>]: nothing -> string {
+def unlisted-words [repo: string, allowed: list<string>, --why: string]: nothing -> string {
   let choices = if $allowed == [] { "none" } else { $allowed | str join ", " }
-  $"Jobs may not run in ($repo). The repos they may run in: ($choices)."
+  let reason = if $why != null { $": ($why)" } else { "" }
+  $"Jobs may not run in ($repo)($reason). The repos they may run in: ($choices)."
+}
+
+# The repo a new job goes to, as {repo, path, target}: the `path` of its clone in Orca, or as
+# `target` what `join-repo` takes when it is still to join. Only reads, and ends the script when
+# the repo cannot join.
+def settle-repo [context: record, repo: string]: nothing -> record {
+  let asked = read-standing $context $repo (github-login $context)
+  if $asked.repo in $asked.allowed { return {repo: $repo, path: $asked.path, target: null} }
+  let target = require-joinable $context $asked {sent: false}
+  {repo: $target.repo, path: $target.path, target: (if $target.repo not-in $target.allowed { $target })}
 }
 
 # Ends the script unless jobs may run in a repo.
@@ -811,24 +1139,28 @@ def require-previous-job [context: record, repo: string, item: int] {
 
 # Sends a saved body to a chat of the bot, and prints what came of it. Nothing of the
 # receipt is printed: a chat would take Orca's words in it for an instruction. `undo` runs when
-# Orca does not take the mail.
-def send-handoff [context: record, bot: string, place: list<string>, subject: string, body_file: string, --undo: closure] {
+# Orca does not take the mail. `--joined` says that the repo joined the factory for this job.
+def send-handoff [
+  context: record, bot: string, place: list<string>, subject: string, body_file: string, --undo: closure, --joined
+] {
   let mail = change-orca $context [
     orchestration send "--to" $"bot:($bot)" ...$place "--type" handoff "--subject" $subject
     "--body-file" $body_file "--json"
   ]
+  let join_mark = if $joined { {joined: true} } else { {} }
   if not $mail.ok {
     if $undo != null { do $undo }
-    stop 1 {sent: false, refused: $mail.error.code} $"($mail.error.code): ($mail.error.message)"
+    stop 1 ({sent: false, refused: $mail.error.code} | merge $join_mark) $"($mail.error.code): ($mail.error.message)"
   }
   if $context.dry_run { return (show $context {sent: false, body_file: $body_file, message_id: null}) }
   let receipt = $mail.result | require-fields "the send receipt" [messageId]
-  show $context {sent: true, body_file: $body_file, message_id: $receipt.messageId}
+  show $context ({sent: true, body_file: $body_file, message_id: $receipt.messageId} | merge $join_mark)
 }
 
 # Records in the repo's ideas what a handoff starts: the idea it is to carry out, which it
-# returns, or a look for new ones. `start` is {handoff, bot, is_resent}, and `job` has the marks
-# that `handoff-record` reads. Any other handoff starts neither.
+# returns, or a look for new ones. `start` is {handoff, bot, is_resent, refusal}, with `refusal`
+# what is printed when the start is refused, and `job` has the marks that `handoff-record` reads.
+# Any other handoff starts neither.
 def mark-start [context: record, job: record, start: record]: nothing -> any {
   if $job.scout? == null and $job.idea? == null { return null }
   let place = {context: $context, repo: $job.repo}
@@ -839,7 +1171,9 @@ def mark-start [context: record, job: record, start: record]: nothing -> any {
 
 # Hands a typed request, an issue or an idea to a new chat of the bot, or with --resend a saved
 # handoff once more. With --scout the request asks for a look for ideas, and its words say what
-# to look at. An idea's request is written from what the look found.
+# to look at. An idea's request is written from what the look found. A repo that has not joined
+# the factory yet joins first, except for --resend, and only once nothing else stands against
+# the job. What goes wrong after that is printed with `joined`.
 def "main job" [
   --repo: string
   --request-file: path
@@ -879,14 +1213,17 @@ def "main job" [
       require-listed-repo $context $job.repo
       let bot = (load-policy $context.policy).factory.bot
       let handoff = $body_file | path parse | get stem
-      mark-start $context $job {handoff: $handoff, bot: $bot, is_resent: true} | ignore
+      mark-start $context $job {handoff: $handoff, bot: $bot, is_resent: true, refusal: {sent: false}} | ignore
       let subject = job-subject $job.repo (issue-place $job.source).number?
       return (send-handoff $context $bot ["--chat" new] $subject $body_file --undo {|| release-handoff $context $job $handoff })
     }
 
     let request = if $request_file != null { open --raw $request_file | into string }
     if $request != null { require-short $request }
-    require-listed-repo $context $repo
+    let settled = settle-repo $context $repo
+    let is_renamed = ($settled.repo | lowercase) != ($repo | lowercase)
+    let place = if $place != null and $is_renamed { issue-place $"https://github.com/($settled.repo)/issues/($place.number)" } else { $place }
+    let repo = $settled.repo
     let bot = (load-policy $context.policy).factory.bot
     if $request != null and not $scout and not (is-new-job $request) { require-known-jobs $context $repo $bot ($known_jobs | into int) }
     if $previous != null { require-previous-job $context $repo $previous }
@@ -895,18 +1232,30 @@ def "main job" [
     let name = $"($context.state)/handoffs/($handoff)"
     let body_file = $"($name).md"
     let marks = {repo: ($repo | lowercase), scout: (if $scout { true }), idea: $idea}
+    let start = {handoff: $handoff, bot: $bot, is_resent: false, refusal: {sent: false}}
 
-    # The mark comes before the files, so that a refused start leaves none. A run that ends
-    # between the two leaves a mark whose handoff was never sent: like any mark without an item,
-    # it counts for `HANDOFF_HOLDS_FOR` and no longer.
-    let started = mark-start $context $marks {handoff: $handoff, bot: $bot, is_resent: false}
-    let words = if $started != null { idea-request $started } else { $request }
-    if $words != null { save-text $context $"($name)-request.md" $words }
-    save-text $context $body_file (handoff-body {
-      repo: $repo, issue: $place.url?, request_file: $"($name)-request.md", previous: $previous, scout: $scout, idea: $idea
-    })
-    let subject = job-subject ($place.repo? | default $repo) $place.number?
-    send-handoff $context $bot ["--chat" new] $subject $body_file --undo {|| release-handoff $context $marks $handoff }
+    # The start is tried without a change first, so that no repo joins, and no clone is given
+    # the guard, for one that is refused.
+    mark-start ($context | merge {dry_run: true}) $marks $start | ignore
+    if $settled.target == null { guard-clone $context $settled.path } else { join-repo $context $settled.target {sent: false} } | ignore
+    let has_joined = $settled.target != null and not $dry_run
+    let join_mark = if $has_joined { {joined: true} } else { {} }
+    try {
+      # The mark comes before the files, so that a refused start leaves none. A run that ends
+      # between the two leaves a mark whose handoff was never sent: like any mark without an
+      # item, it counts for `HANDOFF_HOLDS_FOR` and no longer.
+      let started = mark-start $context $marks ($start | merge {refusal: ({sent: false} | merge $join_mark)})
+      let words = if $started != null { idea-request $started } else { $request }
+      if $words != null { save-text $context $"($name)-request.md" $words }
+      save-text $context $body_file (handoff-body {
+        repo: $repo, issue: $place.url?, request_file: $"($name)-request.md", previous: $previous, scout: $scout, idea: $idea
+      })
+      let subject = job-subject ($place.repo? | default $repo) $place.number?
+      send-handoff $context $bot ["--chat" new] $subject $body_file --joined=$has_joined --undo {|| release-handoff $context $marks $handoff }
+    } catch {|problem|
+      if $has_joined { print ($join_mark | to json --raw) }
+      error make {msg: $problem.msg}
+    }
   }
 }
 
@@ -1137,16 +1486,27 @@ def "main open" [
     if $place != null and $kind != null { misuse "--kind is for a typed request: an issue's title and labels give its kind." }
     if $job.scout? != null and $kind != null { misuse "--kind is not for a look for ideas, which has its own." }
     let login = github-login $context
-    let rows = if $place != null { (read-repo $context $job.repo $login).policy }
+    let standing = read-repo $context $job.repo $login
+    let rows = $standing.policy
+    let refuse = {|reason| show $context {decision: refused, reason: $reason} }
+
+    # The claim is tried without a change here and made last, so that nothing that goes wrong
+    # in between leaves the handoff's mark.
     let refusal = if $place != null {
       issue-refusal $context $place $login $rows.factory.bot --follow-up=($job.previous != null)
     } else {
-      claim-handoff $context $job
+      claim-handoff ($context | merge {dry_run: true}) $job
     }
-    if $refusal != null { return (show $context {decision: refused, reason: $refusal}) }
+    if $refusal != null { return (do $refuse $refusal) }
     let issue = if $place != null { read-issue $context $place $login $rows none }
     let job_kind = if $job.scout? != null { $SCOUT } else { $issue.kind? | default (job-kind "" [] $kind []) }
     let row = if $issue != null { upkeep-row $job_kind ($issue.body | default "") $rows }
+
+    # Every job comes through here, also one of an issue that intake took up without `job`.
+    # A repo that was excluded since its handoff is given nothing.
+    if $standing.clone != null and not $rows.excluded { guard-clone $context $standing.clone.path | ignore }
+    let lapse = if $place == null { claim-handoff $context $job }
+    if $lapse != null { return (do $refuse $lapse) }
 
     # The item names the issue and holds none of its text.
     let source = if $place != null { ["--link" $place.url] } else { ["--description-file" $job.request_file] }

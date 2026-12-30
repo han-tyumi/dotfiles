@@ -19,11 +19,12 @@ export def snapshot-models [snapshot: record]: nothing -> record {
   } }
 }
 
-# The policy as the template renders it for a machine without a repo's row: its two
+# The policy as the template renders it for a machine without a repo's row: its three
 # values are filled in and its template actions dropped.
 export def shipped-policy-text []: nothing -> string {
   open --raw $POLICY_TEMPLATE
   | str replace '{{ .chezmoi.sourceDir | quote }}' '"C:/Users/dev/dotfiles"'
+  | str replace '{{ joinPath .chezmoi.homeDir "Developer" | quote }}' '"C:/Users/dev/Developer"'
   | str replace '{{ $localRepos | toJson }}' '[]'
   | str replace --all --regex '(?s)\{\{.*?\}\}' ''
 }
@@ -34,7 +35,9 @@ export def shipped-policy-text []: nothing -> string {
 # reads it half done. It answers from answers.json, a list of {call, replies}. The
 # first entry whose `call` the command line begins with answers: its first reply to the
 # first such call, and so on, the last one again after that. An entry with `keep`, a path
-# under the folder, copies that file as it is at the call to kept/<call file name>.
+# under the folder, copies that file as it is at the call to kept/<call file name>. A reply with
+# `makes_clone`, {origin, is_empty}, first makes a clone in the folder its last argument names.
+# One with `writes`, texts by path, whole or under the folder, then writes those files.
 export const STAND_IN = r#'def --wrapped main [...arguments: string] {
   let folder = $env.FILE_PWD
   let calls_folder = $folder | path join calls
@@ -43,7 +46,7 @@ export const STAND_IN = r#'def --wrapped main [...arguments: string] {
   let stamp = date now | into int | fill --alignment right --character "0" --width 20
   let name = $"($stamp)-(random chars --length 8).json"
   let unfinished = $folder | path join $"($name).part"
-  {arguments: $arguments, session: $env.ORCA_AGENT_SESSION_ID?, token: $env.GH_TOKEN?} | to json --raw | save $unfinished
+  {arguments: $arguments, session: $env.ORCA_AGENT_SESSION_ID?, token: $env.GH_TOKEN?, place: $env.PWD} | to json --raw | save $unfinished
   mv $unfinished ($calls_folder | path join $name)
 
   let begins = {|call, answer| ($call | str join " ") starts-with $answer.call }
@@ -58,6 +61,19 @@ export const STAND_IN = r#'def --wrapped main [...arguments: string] {
   }
   let count = $earlier | where {|call| do $begins $call $answer } | length
   let reply = $answer.replies | get ([$count (($answer.replies | length) - 1)] | math min)
+  if $reply.makes_clone? != null {
+    let clone = $arguments | last
+    let settings = ["-c" user.name=dev "-c" user.email=dev@example.com "-c" commit.gpgsign=false "-c" core.hooksPath=none]
+    mkdir $clone
+    ^git -C $clone init --quiet --initial-branch main
+    if not $reply.makes_clone.is_empty { ^git -C $clone ...$settings commit --quiet --allow-empty --message "A commit." }
+    ^git -C $clone remote add origin $reply.makes_clone.origin
+  }
+  for file in ($reply.writes? | default {} | transpose name text) {
+    let path = $folder | path join $file.name
+    mkdir ($path | path dirname)
+    $file.text | save --force $path
+  }
   print --no-newline $reply.stdout
   print --no-newline --stderr $reply.stderr
   exit $reply.exit_code
@@ -101,6 +117,11 @@ export def sessions-in [folder: string]: nothing -> list<any> {
   stand-in-records $folder | get session
 }
 
+# The folder each call of the stand-in ran in, in the order of the calls.
+export def places-in [folder: string]: nothing -> list<string> {
+  stand-in-records $folder | get place
+}
+
 # The calls that ran with the token `as-bot-stand-in` gives, each as one line.
 export def calls-as-app [folder: string]: nothing -> list<string> {
   stand-in-records $folder | where {|call| $call.token? != null and $call.token starts-with "token-for-" }
@@ -111,10 +132,10 @@ export def calls-as-app [folder: string]: nothing -> list<string> {
 export const APP_FILE = {"app/app.json": '{"slug":"octo-bot","client_id":"Iv1.test","bot_id":77}'}
 
 # The environment that has a stand-in for `as-bot` beside the one for `gh`. Its token names
-# the repo it is for, and `refusal` makes every call fail with that text.
+# the repo it is for, and `refusal`, {words, exit_code}, makes every call fail.
 export def as-bot-stand-in [folder: string, refusal: any = null]: nothing -> record {
   let file = $folder | path join as-bot
-  let answer = if $refusal == null { 'echo "token-for-$2"' } else { $"echo '($refusal)' >&2; exit 1" }
+  let answer = if $refusal == null { 'echo "token-for-$2"' } else { $"echo '($refusal.words)' >&2; exit ($refusal.exit_code)" }
   $"#!/bin/sh\n($answer)\n" | save --force $file
   {ORCA_FACTORY_AS_BOT: $file}
 }

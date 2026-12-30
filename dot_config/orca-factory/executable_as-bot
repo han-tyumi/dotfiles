@@ -8,6 +8,10 @@
 #                             the factory needs there
 #   as-bot credential <owner/repo> <get|store|erase>   Git's credential helper
 #
+# It exits with 3 when GitHub says that the app is not installed on the repo, with 2 for a
+# command it does not know, and with 1 for any other failure, a malformed <owner/repo> among
+# them. A missing <owner/repo> is 1 or 2, by the shell. `gh` ends with its own code.
+#
 # The app's folder holds `app.json` ({slug, client_id, bot_id}) and its private key,
 # `key.pem`. No token is written to disk or put on a command line.
 set -eu
@@ -73,8 +77,18 @@ installation_grant() {
   require_repo "$1"
   proof="$(app_proof)"
   slug="$(app_field slug)"
-  installation="$(call_github "$proof" "$api/repos/$1/installation")" ||
-    fail "the app is not installed on $1, or GitHub did not answer"
+  is_answered=yes
+  answer="$(call_github "$proof" --write-out '\n%{http_code}' "$api/repos/$1/installation")" || is_answered=no
+  status="$(printf '%s' "$answer" | tail -n 1 | tr -d '\r')"
+  case "$is_answered $status" in
+    "yes 200") ;;
+    *" 404")
+      echo "as-bot: the app is not installed on $1" >&2
+      exit 3
+      ;;
+    *) fail "GitHub did not say whether the app is installed on $1" ;;
+  esac
+  installation="$(printf '%s' "$answer" | sed '$d')"
   printf '%s' "$installation" | grep -q "\"app_slug\"[[:space:]]*:[[:space:]]*\"$slug\"" ||
     fail "the app is not named $slug, as app.json says"
   path="$(printf '%s' "$installation" | grep -o 'app/installations/[0-9]*/access_tokens' | head -n 1)"
@@ -124,8 +138,8 @@ setup() {
   repo_token "$repo" >/dev/null
   self="$(cd "$(dirname "$0")" && pwd -P)/$(basename "$0")"
   git config extensions.worktreeConfig true
-  git config --worktree user.name "$slug[bot]"
-  git config --worktree user.email "$bot_id+$slug[bot]@users.noreply.github.com"
+  git config --worktree user.name "${slug}[bot]"
+  git config --worktree user.email "$bot_id+${slug}[bot]@users.noreply.github.com"
   git config --worktree commit.gpgsign false
   git config --worktree --replace-all url.https://github.com/.insteadOf git@github.com:
   git config --worktree --add url.https://github.com/.insteadOf ssh://git@github.com/
@@ -144,7 +158,7 @@ setup() {
       *) fail "origin does not reach github.com as the app, but goes to $address" ;;
     esac
   done
-  echo "$slug[bot]"
+  echo "${slug}[bot]"
 }
 
 check() {
@@ -158,9 +172,9 @@ check() {
   slug="$(app_field slug)"
   bot_id="$(app_field bot_id)"
   token="$(grant_token "$grant")"
-  bot="$(call_github "$token" "$api/users/$slug%5Bbot%5D")" || fail "GitHub did not say who $slug[bot] is"
-  printf '%s' "$bot" | grep -q "\"id\"[[:space:]]*:[[:space:]]*$bot_id[^0-9]" ||
-    fail "the id of $slug[bot] is not $bot_id, as app.json says"
+  bot="$(call_github "$token" "$api/users/$slug%5Bbot%5D")" || fail "GitHub did not say who ${slug}[bot] is"
+  printf '%s' "$bot" | grep -q "\"id\"[[:space:]]*:[[:space:]]*${bot_id}[^0-9]" ||
+    fail "the id of ${slug}[bot] is not $bot_id, as app.json says"
 }
 
 # The app could merge and approve, but both are the owner's to do. This stops a slip, not a

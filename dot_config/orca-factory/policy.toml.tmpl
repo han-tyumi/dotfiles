@@ -38,6 +38,9 @@ bot = "Pallas"
 # renaming the bot leaves it as it is.
 bot_folder = "pallas"
 source_dir = {{ .chezmoi.sourceDir | quote }}
+
+# A repo that joins without a clone in Orca is cloned to github.com/<owner>/<name> under here.
+clone_root = {{ joinPath .chezmoi.homeDir "Developer" | quote }}
 owners = []
 local_repos = {{ $localRepos | toJson }}
 max_jobs = 4

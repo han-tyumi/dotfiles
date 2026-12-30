@@ -149,7 +149,7 @@ def main [
 # Makes the factory's two labels in a repo, or sets them as they are.
 def "main labels" [repo: string, --gh: path = "gh", --policy: path] {
   let policy_record = try { load-policy ($policy | default $OWN_POLICY) } catch {|problem| fail $problem.msg 1 }
-  for label in [$policy_record.factory.intake_label $policy_record.factory.claimed_label] {
+  for label in (factory-labels $policy_record) {
     let run = run-ext $gh [label create $label "-R" $repo "--force"]
     if $run.exit_code != 0 { fail $"gh label create ($label) failed: ($run.stderr | str trim)" 1 }
     print $"($repo): label ($label)"
