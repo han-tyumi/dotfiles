@@ -17,8 +17,9 @@
 #   6   refused: a worker did not become ready or did not stop, a follow-up has no worker to
 #       reach or nothing left to say, no missed line is left to ask about, a merge or a close
 #       lacks its ground, `gh` is signed in as another account than the job's, the owner was
-#       not shown a repo's open jobs, the owner's added words have no open job to go to, or
-#       `health` runs outside the Home chat
+#       not shown a repo's open jobs, the owner's added words have no open job to go to, a
+#       look for ideas already runs in the repo, an idea is not one that can be started or
+#       dropped, or `health` runs outside the Home chat
 #   7   Orca started no worker
 #   8   the request is too long to hand on
 #   9   the task holds a line that only the script may write
@@ -77,6 +78,9 @@ const IN_REVIEW = "more in the attached review"
 const BACKLOG_OF_EACH = 5
 const BACKLOG_OF_ONE = 15
 
+# How many ideas of each repo `backlog` shows. Of the one `--repo` names it shows all.
+const IDEAS_OF_EACH = 3
+
 # How many open issues, and how many open pull requests, `backlog` reads of a repo at most. A
 # read that reaches it was cut: gh lists the newest first, so the lowest numbers are missing.
 const BACKLOG_READ = 1000
@@ -88,10 +92,14 @@ const REPORT_PATH = '^[\p{L}\p{N}/:._ -]+$'
 # The name `job` gives the file of a job's handoff, without `.md`.
 const HANDOFF_NAME = '^\d{8}-\d{6}-[0-9a-f]{4}$'
 
-# How long an issue that `job` handed off counts as having a job before an item says so. Its
-# chat makes the item within a minute or two, so a quarter of an hour leaves room for a slow
-# start, and an issue whose job was refused is soon listed again.
-const HANDOFF_HOLDS_FOR = 15min
+# A repo's name on GitHub.
+const REPO_NAME = '^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$'
+
+# How long a run waits for another one that is changing the ideas of a repo, and when a lock
+# counts as left behind. A change takes no longer than reading and writing one small file.
+const IDEAS_LOCK_TRIES = 10
+const IDEAS_LOCK_WAIT = 200ms
+const IDEAS_LOCK_BREAKS_AFTER = 1min
 
 def slashed []: string -> string { str replace --all '\' '/' }
 
@@ -430,7 +438,7 @@ def follow-pull-request [context: record, state: record, pr: any, facts: record]
 }
 
 def main [] {
-  print --stderr "Usage: factory.nu <repos|backlog|policy|draft|job|forward|returned|admit|open|state|record|next|start|followup|note|wait|ask|land|close|stalled|sweep|health> [flags]"
+  print --stderr "Usage: factory.nu <repos|backlog|idea|policy|draft|job|forward|returned|admit|open|state|record|next|start|followup|note|wait|ask|land|close|stalled|sweep|health> [flags]"
   exit 2
 }
 
@@ -485,16 +493,197 @@ def recent-handoffs [context: record, now: datetime]: nothing -> list<string> {
   | compact
 }
 
-# Lists the open issues a job could start from, a line for each, and after those of a repo one
-# line of counts: how many are `startable`, how many `more` there are than were shown, and what
-# cannot be started from here. `cut` on that line says that the repo has more open than was
-# read. Without --repo it shows the first few of each repo that jobs may run in, and with it
-# more of that one; --all shows every issue of it. A repo with nothing to count has no line,
-# and when that is every one of them, one line says so.
+# Takes the lock of a repo's ideas and returns its token. Another run holds it only while it
+# reads and writes the file, so this one gives up after about two seconds.
+def take-ideas-lock [file: string]: nothing -> any {
+  mkdir ($file | path dirname)
+  let token = random uuid
+  for attempt in 1..$IDEAS_LOCK_TRIES {
+    if $attempt > 1 { sleep $IDEAS_LOCK_WAIT }
+
+    # A lock that another run removes at this moment, or that Windows will not let go of, is left
+    # to the next try.
+    try { if (date now) - (ls --all $file | get 0.modified) > $IDEAS_LOCK_BREAKS_AFTER { rm --force $file } }
+    let is_written = try { {token: $token} | to json | save --raw $file; true } catch { false }
+    let read = if $is_written { try { open --raw $file | from json | get token } catch { null } }
+    if $read == $token { return $token }
+  }
+  error make {msg: $"Another run holds ($file)."}
+}
+
+# Changes a repo's ideas. `place` is {context, repo}, and `change` takes what `read-ideas`
+# returns and gives {store, result}, where a null `store` leaves the file as it is. Returns the
+# result. No other run writes the file in between, so `change` must not end the script. The new
+# text takes the file's place in one step, so a run that only reads never sees half of it.
+def change-ideas [place: record, change: closure]: nothing -> any {
+  let file = ideas-file $place.context.state $place.repo
+  if $place.context.dry_run { return (do $change (read-ideas $file)).result }
+  let lock = $file | str replace --regex '\.json$' '.lock'
+  let token = take-ideas-lock $lock
+  let outcome = try {
+    let changed = do $change (read-ideas $file)
+    if $changed.store != null {
+      let new_file = $"($file).new"
+      prune-ideas $changed.store (date now) | to json | save --force --raw $new_file
+      mv --force $new_file $file
+    }
+    {result: $changed.result, error: null}
+  } catch {|problem| {result: null, error: $problem.msg} }
+  if (try { open --raw $lock | from json | get token } catch { null }) == $token { rm --force $lock }
+  if $outcome.error != null { error make {msg: $outcome.error} }
+  $outcome.result
+}
+
+# What `idea-standing` needs. `items` are the states of the bot's open items.
+def idea-facts [items: list<any>]: nothing -> record { {now: (date now), handoffs: ($items | get handoff)} }
+
+# Ends the script unless `refusal`, {code, words} with what else to print as `extra`, is null.
+def require-unrefused [refusal: any] {
+  if $refusal != null { stop 6 ({sent: false, refused: $refusal.code} | merge ($refusal.extra? | default {})) $refusal.words }
+}
+
+# Why an idea cannot become a job, or null. `idea` is null when the repo has none of this id.
+def idea-refusal [place: record, id: int, idea: any, standing: any]: nothing -> any {
+  if $idea == null { return {code: "no such idea", words: $"There is no idea ($id) in ($place.repo)."} }
+  match $standing {
+    "started" => {code: "idea started", words: $"A job for idea ($id) was started already \(($idea.title)\)."}
+    "dropped" => {code: "idea dropped", words: $"Idea ($id) was dropped \(($idea.title)\)."}
+    "expired" => {code: "idea expired", words: $"Idea ($id) is too old to start \(($idea.title)\). Look for ideas again."}
+    _ => null
+  }
+}
+
+# Marks an idea as started by a handoff and returns it. `start` is {id, handoff, items, is_resent}:
+# a handoff that is sent once more may start the idea that it started before, however old that
+# is by now. Ends the script when the idea cannot be started.
+def start-idea [place: record, start: record]: nothing -> record {
+  let facts = idea-facts $start.items
+  let outcome = change-ideas $place {|store|
+    let idea = $store.ideas | where id == $start.id | get -o 0
+    let standing = if $idea != null { idea-standing (without-own-start $idea ($facts | insert handoff $start.handoff)) $facts }
+    let refusal = if $start.is_resent and $standing == "expired" { null } else { idea-refusal $place $start.id $idea $standing }
+    if $refusal != null { return {store: null, result: {refusal: $refusal, idea: null}} }
+    let started = {handoff: $start.handoff, at: (time-text $facts.now), item: null}
+    {store: (change-idea $store $start.id {started: $started}), result: {refusal: null, idea: $idea}}
+  }
+  require-unrefused $outcome.refusal
+  $outcome.idea
+}
+
+# Records that a handoff asks for a look for ideas. `start` is {handoff, items}. Ends the script
+# when the repo has a look already: an open item of one, or another handoff that is to make one.
+def start-look [place: record, start: record] {
+  let running = running-look $start.items $place.repo
+  if $running != null {
+    require-unrefused {
+      code: "a look is running", extra: {item: $running}
+      words: $"Item ($running) is already looking for ideas in ($place.repo)."
+    }
+  }
+  let now = date now
+  let refusal = change-ideas $place {|store|
+    if (is-look-awaited $store $now) and $store.look.handoff != $start.handoff {
+      return {store: null, result: {code: "a look is running", words: $"A look for ideas in ($place.repo) was just asked for."}}
+    }
+    {store: ($store | merge {look: {handoff: $start.handoff, at: (time-text $now)}}), result: null}
+  }
+  require-unrefused $refusal
+}
+
+# Makes what a handoff started free again: its idea is listed, and its repo may be looked
+# through. `job` is the handoff as `read-handoff` reads it. A failure is only told, since both
+# come free by themselves.
+def release-handoff [context: record, job: record, handoff: string] {
+  if $job.scout? == null and $job.idea? == null { return }
+  try {
+    change-ideas {context: $context, repo: $job.repo} {|store|
+      let look = if $store.look.handoff? != $handoff { $store.look }
+      let ideas = $store.ideas | each {|idea|
+        if $idea.started.handoff? == $handoff and $idea.started.item == null { $idea | merge {started: null} } else { $idea }
+      }
+      {store: ($store | merge {look: $look, ideas: $ideas}), result: null}
+    }
+  } catch {|problem| print --stderr $"The ideas of ($job.repo) were not updated: ($problem.msg | one-line)" }
+}
+
+# What `lapsed-reason` needs to know of a handoff, as its `start`.
+def start-facts [context: record, job: record, bot: string]: nothing -> record {
+  {handoff: (handoff-field $job).handoff, items: (list-job-items $context.orca $bot), now: (date now)}
+}
+
+# Marks what the handoff of an idea or of a look starts as its own, right before Orca makes the
+# item, and returns null. When it makes no job any more, nothing is marked and the reason is
+# returned. The check and the mark are one step, so of two handoffs only one makes an item. When
+# Orca makes none after all, the mark holds the idea or the look no longer than
+# `HANDOFF_HOLDS_FOR`, and the same handoff may be opened again.
+def claim-handoff [context: record, job: record]: nothing -> any {
+  if $job.scout? == null and $job.idea? == null { return null }
+  let start = start-facts $context $job (load-policy $context.policy).factory.bot
+  change-ideas {context: $context, repo: $job.repo} {|store|
+    let reason = lapsed-reason $store $job $start
+    if $reason != null { return {store: null, result: $reason} }
+    let mark = {handoff: $start.handoff, at: (time-text $start.now)}
+    let marked = if $job.scout? != null { $store | merge {look: $mark} } else {
+      change-idea $store $job.idea {started: ($mark | insert item null)}
+    }
+    {store: $marked, result: null}
+  }
+}
+
+# Records that a handoff has made its item: its idea keeps the item's number, and an open item
+# stands for the look itself. A failure is only told, since the item names the handoff.
+def settle-handoff [context: record, job: record, item: int] {
+  if $job.scout? == null and $job.idea? == null { return }
+  let handoff = (handoff-field $job).handoff
+  try {
+    change-ideas {context: $context, repo: $job.repo} {|store|
+      let settled = if $job.scout? != null { $store | merge {look: null} } else {
+        change-idea $store $job.idea {started: {handoff: $handoff, at: (time-text (date now)), item: $item}}
+      }
+      {store: $settled, result: null}
+    }
+  } catch {|problem| print --stderr $"The ideas of ($job.repo) were not updated: ($problem.msg | one-line)" }
+}
+
+# Drops an idea, so that it is listed no more and no look brings it again. One whose job was
+# started is refused.
+def "main idea" [
+  --repo: string
+  --drop: int
+  --orca: path = "orca", --gh: path = "gh", --state: path, --policy: path, --dry-run
+] {
+  require-flags {repo: $repo, drop: $drop}
+  if $repo !~ $REPO_NAME { misuse $"($repo) is not a repo's name." }
+  if $drop < 1 { misuse "--drop takes the number of an idea, from 1 on." }
+  run-command {||
+    let context = open-context {orca: $orca, gh: $gh, state: $state, policy: $policy, dry_run: $dry_run}
+    let place = {context: $context, repo: ($repo | lowercase)}
+    let facts = idea-facts (list-job-items $context.orca (load-policy $context.policy).factory.bot)
+    let outcome = change-ideas $place {|store|
+      let idea = $store.ideas | where id == $drop | get -o 0
+      let standing = if $idea != null { idea-standing $idea $facts }
+      if $standing in [null started] {
+        return {store: null, result: {refusal: (idea-refusal $place $drop $idea $standing), title: null}}
+      }
+      let dropped = $idea.dropped | default (time-text $facts.now)
+      {store: (change-idea $store $drop {dropped: $dropped}), result: {refusal: null, title: $idea.title}}
+    }
+    if $outcome.refusal != null { stop 6 {refused: $outcome.refusal.code} $outcome.refusal.words }
+    show $context {dropped: $drop, title: $outcome.title}
+  }
+}
+
+# Lists the work a job could start from. The open issues of a repo come first, a line for each,
+# then the ideas that a look through it found, a line for each, then one line of counts: how
+# many issues are `startable`, how many `more` there are than were shown, how many `ideas` are
+# listed, and what cannot be started from here. `cut` on that line says that the repo has more
+# open than was read. Without --repo it shows the first few of each repo that jobs may run in,
+# and with it more issues and every idea of that one; --all shows every issue of it. A repo with
+# nothing to count has no line, and when that is every one of them, one line says so.
 #
 # A repo that cannot be read, or of which gh leaves out a field, is a line on stderr and leaves
-# the other repos be. The exit code is then 1, with the lines of the others printed: 10 is for
-# Orca's own output.
+# the other repos be. So are a repo's ideas that cannot be read, which leave its issues be. The
+# exit code is then 1, with all the other lines printed: 10 is for Orca's own output.
 def "main backlog" [
   --repo: string
   --all
@@ -521,20 +710,33 @@ def "main backlog" [
       awaited: $awaited
       items: (list-open-states $context.orca $bot)
     }
+    let idea_facts = idea-facts $facts.items
     let readings = $places | par-each --keep-order --threads 6 {|place|
       try {
         let open_work = read-open-work $context $place.repo
         let startable = startable-work $open_work ($facts | insert policy $place.policy)
-        {work: ($startable | insert cut $open_work.cut), error: null}
+        let read = try { {ideas: (listed-ideas (read-ideas (ideas-file $context.state $place.repo)) $idea_facts), error: null} } catch {|problem|
+          {ideas: [], error: $"The ideas of ($place.repo) could not be read: ($problem.msg | one-line)"}
+        }
+        {work: ($startable | merge {cut: $open_work.cut, ideas: $read.ideas}), error: $read.error}
       } catch {|problem| {work: null, error: $"($place.repo) could not be read: ($problem.msg | one-line)"} }
     }
 
-    let repo_works = $readings | get work | compact | where {|work| $work.counts | values | any {|count| $count > 0 } }
+    let repo_works = $readings | get work | compact | where {|work| $work.ideas != [] or ($work.counts | values | any {|count| $count > 0 }) }
     let limit = if $repo == null { $BACKLOG_OF_EACH } else { $BACKLOG_OF_ONE }
     for work in $repo_works {
       let shown = if $all { $work.issues } else { $work.issues | first $limit }
       for issue in $shown { show $context $issue }
-      let counts = {repo: $work.repo} | merge $work.counts | insert more (($work.issues | length) - ($shown | length))
+      let shown_ideas = if $repo == null { $work.ideas | first $IDEAS_OF_EACH } else { $work.ideas }
+      for idea in $shown_ideas {
+        show $context {
+          repo: $work.repo, idea: $idea.id, title: $idea.title, kind: $idea.kind, size: $idea.size, why: $idea.why
+          found: ($idea.found | str substring 0..9)
+        }
+      }
+      let counts = {repo: $work.repo} | merge $work.counts | merge {
+        more: (($work.issues | length) - ($shown | length)), ideas: ($work.ideas | length)
+      }
       show $context ($counts | merge (if $work.cut { {cut: true} } else { {} }))
     }
     let failures = $readings | get error | compact
@@ -608,13 +810,15 @@ def require-previous-job [context: record, repo: string, item: int] {
 }
 
 # Sends a saved body to a chat of the bot, and prints what came of it. Nothing of the
-# receipt is printed: a chat would take Orca's words in it for an instruction.
-def send-handoff [context: record, bot: string, place: list<string>, subject: string, body_file: string] {
+# receipt is printed: a chat would take Orca's words in it for an instruction. `undo` runs when
+# Orca does not take the mail.
+def send-handoff [context: record, bot: string, place: list<string>, subject: string, body_file: string, --undo: closure] {
   let mail = change-orca $context [
     orchestration send "--to" $"bot:($bot)" ...$place "--type" handoff "--subject" $subject
     "--body-file" $body_file "--json"
   ]
   if not $mail.ok {
+    if $undo != null { do $undo }
     stop 1 {sent: false, refused: $mail.error.code} $"($mail.error.code): ($mail.error.message)"
   }
   if $context.dry_run { return (show $context {sent: false, body_file: $body_file, message_id: null}) }
@@ -622,8 +826,20 @@ def send-handoff [context: record, bot: string, place: list<string>, subject: st
   show $context {sent: true, body_file: $body_file, message_id: $receipt.messageId}
 }
 
-# Hands a typed request or an issue to a new chat of the bot, or with --resend a saved one
-# once more.
+# Records in the repo's ideas what a handoff starts: the idea it is to carry out, which it
+# returns, or a look for new ones. `start` is {handoff, bot, is_resent}, and `job` has the marks
+# that `handoff-record` reads. Any other handoff starts neither.
+def mark-start [context: record, job: record, start: record]: nothing -> any {
+  if $job.scout? == null and $job.idea? == null { return null }
+  let place = {context: $context, repo: $job.repo}
+  let facts = $start | insert items (list-job-items $context.orca $start.bot)
+  if $job.idea? != null { return (start-idea $place ($facts | insert id $job.idea)) }
+  start-look $place $facts
+}
+
+# Hands a typed request, an issue or an idea to a new chat of the bot, or with --resend a saved
+# handoff once more. With --scout the request asks for a look for ideas, and its words say what
+# to look at. An idea's request is written from what the look found.
 def "main job" [
   --repo: string
   --request-file: path
@@ -631,15 +847,23 @@ def "main job" [
   --beside: string
   --resend: path
   --issue: string
+  --idea: int
+  --scout
   --adopt: string
   --orca: path = "orca", --gh: path = "gh", --state: path, --policy: path, --dry-run
 ] {
   refuse-unbuilt-flags job {adopt: ($adopt != null)}
-  if $resend != null and [$repo $request_file $previous $beside $issue] != [null null null null null] {
-    misuse "--resend goes with none of --repo, --request-file, --issue, --previous and --beside."
+  if $resend != null and ($scout or [$repo $request_file $previous $beside $issue $idea] != [null null null null null null]) {
+    misuse "--resend goes with none of --repo, --request-file, --issue, --idea, --scout, --previous and --beside."
   }
+  if $idea != null and ($scout or [$issue $request_file $previous] != [null null null]) {
+    misuse "--idea goes with none of --issue, --request-file, --scout and --previous."
+  }
+  if $scout and [$issue $previous] != [null null] { misuse "--scout goes with neither --issue nor --previous." }
+  if $beside != null and ($scout or $idea != null) { misuse "--beside goes with neither --scout nor --idea, which may stand beside any job." }
+  if $idea != null and $idea < 1 { misuse "--idea takes the number of an idea, from 1 on." }
   if $issue != null and $request_file != null { misuse "--issue goes without --request-file." }
-  if $resend == null { require-flags ({repo: $repo} | merge (if $issue == null { {request-file: $request_file} } else { {} })) }
+  if $resend == null { require-flags ({repo: $repo} | merge (if $issue == null and $idea == null { {request-file: $request_file} } else { {} })) }
   let place = issue-place $issue
   if $issue != null and $place.repo? != ($repo | lowercase) { misuse $"This is no plain link to an issue in ($repo), like https://github.com/($repo)/issues/1." }
   let known_jobs = $beside | default "" | split row "," | str trim | compact --empty
@@ -654,23 +878,35 @@ def "main job" [
       if $job.request_file != null and not ($job.request_file | path exists) { error make {msg: $"The request ($job.request_file) is gone."} }
       require-listed-repo $context $job.repo
       let bot = (load-policy $context.policy).factory.bot
-      return (send-handoff $context $bot ["--chat" new] (job-subject $job.repo (issue-place $job.source).number?) $body_file)
+      let handoff = $body_file | path parse | get stem
+      mark-start $context $job {handoff: $handoff, bot: $bot, is_resent: true} | ignore
+      let subject = job-subject $job.repo (issue-place $job.source).number?
+      return (send-handoff $context $bot ["--chat" new] $subject $body_file --undo {|| release-handoff $context $job $handoff })
     }
 
-    let request = if $issue == null { open --raw $request_file | into string }
+    let request = if $request_file != null { open --raw $request_file | into string }
     if $request != null { require-short $request }
     require-listed-repo $context $repo
     let bot = (load-policy $context.policy).factory.bot
-    if $request != null and not (is-new-job $request) { require-known-jobs $context $repo $bot ($known_jobs | into int) }
+    if $request != null and not $scout and not (is-new-job $request) { require-known-jobs $context $repo $bot ($known_jobs | into int) }
     if $previous != null { require-previous-job $context $repo $previous }
 
-    let name = $"($context.state)/handoffs/(file-stamp)"
+    let handoff = file-stamp
+    let name = $"($context.state)/handoffs/($handoff)"
     let body_file = $"($name).md"
-    if $request != null { save-text $context $"($name)-request.md" $request }
+    let marks = {repo: ($repo | lowercase), scout: (if $scout { true }), idea: $idea}
+
+    # The mark comes before the files, so that a refused start leaves none. A run that ends
+    # between the two leaves a mark whose handoff was never sent: like any mark without an item,
+    # it counts for `HANDOFF_HOLDS_FOR` and no longer.
+    let started = mark-start $context $marks {handoff: $handoff, bot: $bot, is_resent: false}
+    let words = if $started != null { idea-request $started } else { $request }
+    if $words != null { save-text $context $"($name)-request.md" $words }
     save-text $context $body_file (handoff-body {
-      repo: $repo, issue: $place.url?, request_file: $"($name)-request.md", previous: $previous
+      repo: $repo, issue: $place.url?, request_file: $"($name)-request.md", previous: $previous, scout: $scout, idea: $idea
     })
-    send-handoff $context $bot ["--chat" new] (job-subject ($place.repo? | default $repo) $place.number?) $body_file
+    let subject = job-subject ($place.repo? | default $repo) $place.number?
+    send-handoff $context $bot ["--chat" new] $subject $body_file --undo {|| release-handoff $context $marks $handoff }
   }
 }
 
@@ -768,6 +1004,7 @@ def "main returned" [
     let facts = {bot: $bot, job: $job, body_file: $body_file}
     let started = started-item $context $facts
     if $started != null { return (show $context {started: true, item: $started}) }
+    release-handoff $context $job ($body_file | path parse | get stem)
     let asked = asked-item $context $facts
     if $asked != null { return (show $context {started: false, item: $asked, asked: false}) }
     let added = change-item $context [add "--title" $FAILED_START_TITLE "--description-file" $body_file "--status" planned]
@@ -826,8 +1063,9 @@ def read-issue [context: record, issue: record, login: string, policy: record, c
   $view | insert kind (job-kind $view.title ($view.labels | each { get name }) null $policy.auto_admit)
 }
 
-# Says whether a handoff's job may run, and prints its request. An issue is one only when the
-# account that runs the factory wrote it, it is open and no open item links it.
+# Says whether a handoff's job may run, and prints its request, with `scout` when it asks for a
+# look for ideas. An issue is one only when the account that runs the factory wrote it, it is
+# open and no open item links it. An idea and a look are refused for a `lapsed-reason`.
 def "main admit" [
   --handoff: path
   --usage: path
@@ -845,9 +1083,16 @@ def "main admit" [
     let gate = usage-gate (read-usage $usage $now) $rows $now
     if $gate.weekly_hold { return (do $refuse $"weekly limit at ($gate.weekly)%") }
 
+    if $job.scout? != null or $job.idea? != null {
+      let store = read-ideas (ideas-file $context.state $job.repo)
+      let reason = lapsed-reason $store $job (start-facts $context $job $rows.factory.bot)
+      if $reason != null { return (do $refuse $reason) }
+    }
+
     let place = issue-place $job.source
     let request = if $place == null {
       {request: (open --raw $job.request_file | into string | first-characters 1500)}
+      | merge (if $job.scout? != null { {scout: true} } else { {} })
     } else {
       let refusal = issue-refusal $context $place $login $rows.factory.bot --follow-up=($job.previous != null)
       if $refusal != null { return (do $refuse $refusal) }
@@ -874,7 +1119,8 @@ def author-field [context: record]: nothing -> record {
   if $author == null { {} } else { {author: $author} }
 }
 
-# Makes the job's item from its handoff. An issue is refused as `admit` refuses it.
+# Makes the job's item from its handoff. An issue, an idea and a look are refused as `admit`
+# refuses them.
 def "main open" [
   --handoff: path
   --title: string
@@ -889,14 +1135,17 @@ def "main open" [
     let job = read-handoff $context open $handoff
     let place = issue-place $job.source
     if $place != null and $kind != null { misuse "--kind is for a typed request: an issue's title and labels give its kind." }
+    if $job.scout? != null and $kind != null { misuse "--kind is not for a look for ideas, which has its own." }
     let login = github-login $context
     let rows = if $place != null { (read-repo $context $job.repo $login).policy }
     let refusal = if $place != null {
       issue-refusal $context $place $login $rows.factory.bot --follow-up=($job.previous != null)
+    } else {
+      claim-handoff $context $job
     }
     if $refusal != null { return (show $context {decision: refused, reason: $refusal}) }
     let issue = if $place != null { read-issue $context $place $login $rows none }
-    let job_kind = $issue.kind? | default (job-kind "" [] $kind [])
+    let job_kind = if $job.scout? != null { $SCOUT } else { $issue.kind? | default (job-kind "" [] $kind []) }
     let row = if $issue != null { upkeep-row $job_kind ($issue.body | default "") $rows }
 
     # The item names the issue and holds none of its text.
@@ -910,7 +1159,7 @@ def "main open" [
     try {
       record-fact $context $item job ({
         repo: $job.repo, issue: ($place.url? | default none), login: $login, previous: $job.previous, kind: $job_kind
-      } | merge (if $row != null { {row: $row} } else { {} }) | merge (handoff-field $job) | merge (author-field $context))
+      } | merge (if $row != null { {row: $row} } else { {} }) | merge (handoff-field $job) | merge (if $job.idea? != null { {idea: $job.idea} } else { {} }) | merge (author-field $context))
     } catch {|problem|
       let cancel = change-orca $context [
         bot item cancel $"($item)" "--reason" "The job could not be recorded." "--json"
@@ -918,6 +1167,7 @@ def "main open" [
       let outcome = if $cancel.ok { "It was canceled." } else { $"It was not canceled: (orca-words $cancel)" }
       error make {msg: $"Item ($item) could not be recorded as a job: ($problem.msg) ($outcome)"}
     }
+    settle-handoff $context $job $item
     show $context {item: $item}
   }
 }
@@ -992,7 +1242,21 @@ def read-reported-pr [context: record, state: record, url: string]: nothing -> a
   if $is_own { {url: $url, number: $view.number, branch: $view.headRefName, base: $view.baseRefName} }
 }
 
-# Writes a worker's report on the job's item.
+# The ideas in the file that a scout wrote beside its report, as `merge-ideas` takes them. Raises
+# the reason that the report is rejected for. The commit is the one that the scout's worktree
+# stands on, or null when git cannot say.
+def read-look [job: record, report: record, file: string]: nothing -> record {
+  if $report.ideas? == null { error make {msg: "role-line"} }
+  let folder = $file | path dirname
+  let ideas_file = $"($folder)/(ideas-file-name $report.k)"
+  let text = try { open --raw $ideas_file | into string } catch { "" }
+  let ideas = parse-ideas $text $report.ideas
+  let head = run-ext git ["-C" $folder rev-parse HEAD]
+  let commit = $head.stdout | str trim
+  {ideas: $ideas, item: $job.item, at: (time-text (date now)), commit: (if $commit =~ '^[0-9a-f]{40}$' { $commit })}
+}
+
+# Writes a worker's report on the job's item. The ideas of a scout go into the repo's ideas too.
 def "main record" [
   --item: int
   --report: path
@@ -1038,8 +1302,9 @@ def "main record" [
       }
     }
 
-    # Only the check of a request can end with nothing to change.
-    if $given.role == "plan" and $given.outcome == "done" and $given.recommend == "none" and not (needs-no-change $job $given) {
+    # Only the check of a request and a look for ideas can end with nothing to change.
+    let is_look = is-look-done $job $given
+    if $given.role == "plan" and $given.outcome == "done" and $given.recommend == "none" and not ($is_look or (needs-no-change $job $given)) {
       return (do $reject role-line)
     }
 
@@ -1052,6 +1317,18 @@ def "main record" [
       )
     }
     if $is_recorded { return (show $context {recorded: true}) }
+
+    let look = if $is_look {
+      try { {found: (read-look $job $given $file)} } catch {|problem| {reason: $problem.msg} }
+    }
+    if $look.reason? != null { return (do $reject $look.reason) }
+    let look_fields = if $look == null { {} } else {
+      let added = change-ideas {context: $context, repo: $job.repo} {|store|
+        let merged = merge-ideas $store $look.found
+        {store: $merged, result: (count-added $merged $item $worker.at)}
+      }
+      {ideas: $given.ideas, added: $added}
+    }
 
     if $given.role == "implement" and $given.pr != "none" {
       let pr = read-reported-pr $context $job $given.pr
@@ -1087,7 +1364,7 @@ def "main record" [
       dispatch: $worker.dispatch
       model: $worker.model
       effort: $worker.effort
-    } | merge ($given | select ...$role_fields)
+    } | merge ($given | select ...$role_fields) | merge $look_fields
     keep-report $context $job $fields
     record-fact $context $item report $fields
     show $context {recorded: true}
@@ -1255,6 +1532,9 @@ def "main start" [
       answers: (if $retry_of == null and $role == "review" { read-answers $job $job.notes })
       others: (if $retry_of == null and $role == "implement" { read-others $context $job $place.policy })
       done_means: (if $done_means_file != null { open --raw $done_means_file | into string })
+      known_ideas: (if $retry_of == null and $job.kind == $SCOUT {
+        known-titles (read-ideas (ideas-file $context.state $job.repo)) (idea-facts (list-job-items $orca $place.policy.factory.bot))
+      })
       retried_task: $retried_task
       usage: (refresh-usage $orca (read-usage $usage $now) $now)
       now: $now
@@ -2169,6 +2449,15 @@ def abandon-job [context: record, job: record, ground: string]: nothing -> list<
   $unended ++ $uncommitted ++ $worktrees.kept ++ ([$kept_branch $kept_pr $kept_issue] | compact)
 }
 
+# What a look for ideas found, a line each, for the owner. The job ends also when the repo's ideas
+# cannot be read.
+def look-words [context: record, state: record]: nothing -> list<string> {
+  try {
+    let store = read-ideas (ideas-file $context.state $state.repo)
+    look-notes $state.repo ($store.ideas | where item == $state.item)
+  } catch {|problem| [$"The look through ($state.repo) is over. ($problem.msg)"] }
+}
+
 # Ends a job: its workers, its reminders, its reviewer's branch, its worktrees unless it was
 # abandoned, and its item, unless an earlier run closed that already. `--issue` is for the ask
 # `no-change` alone, whose options neither approve nor merge anything: there the owner's own words
@@ -2220,8 +2509,10 @@ def "main close" [
       if not $job.closed and $report_file != null and $report.role == "implement" {
         change-item $context [comment $"($item)" "--text" "Implement report" "--file" $report_file] | ignore
       }
+      let found = if (is-look-done $job $report) { look-words $context $job } else { [] }
       let unfinished = $ended ++ (remove-worktrees $context $job)
-      if not $job.closed { finish-item $context $item ($no_change | default $next | default "Left to my owner") }
+      let result = $found | get -o 0 | default $no_change | default $next | default "Left to my owner"
+      if not $job.closed { finish-item $context $item $result }
 
       # A run that stopped after the item was done, and before that was recorded, may have left
       # the issue open.
@@ -2230,7 +2521,7 @@ def "main close" [
       let notes = [$settled.note? ...$unfinished] | compact
 
       # The ask has shown the owner what the planner found.
-      if ($job.asks | last).code? == "no-change" { $notes } else { [$no_change ...$notes] | compact }
+      if ($job.asks | last).code? == "no-change" { $notes } else { [...$found $no_change ...$notes] | compact }
     } else {
       let ground = abandon-ground $context $job
       if $ground == null {

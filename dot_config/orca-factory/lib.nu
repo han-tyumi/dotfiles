@@ -15,6 +15,9 @@ const REVIEW_ROWS = [light deep risk]
 const SMALL_JOB_FILE_LIMIT = 15
 const LENS_KEYS = [approach docs verify security deps workflow ui]
 export const OWNER_REQUEST = "owner request"
+
+# The kind of a job that looks for ideas: work worth doing in a repo that nothing tracks yet.
+export const SCOUT = "scout"
 const OWN_AS_BOT = path self as-bot
 
 # Stands in a changed-path list for the paths GitHub left out.
@@ -62,10 +65,11 @@ const ENDED_LINK_STATES = [stopped failed]
 # Why a worker's report can be rejected.
 const REPORT_REASONS = [
   first-line header-line role-line sha row lenses findings ran verdict-must verdict-ran no-report pr
+  ideas
 ]
 
 # The comment fields that hold a number.
-const NUMBER_FIELDS = [k max n f number count assumptions must should nit slices]
+const NUMBER_FIELDS = [k max n f number count assumptions must should nit slices ideas added idea]
 
 const SONNET_FINISHING = r#'Keep working until everything the user asked for is done, and only stop to ask when you can't go on without the user or before a risky step.'#
 
@@ -538,14 +542,21 @@ export def reduce-checks [buckets: list<string>, head_age: int]: nothing -> stri
   }
 }
 
+# How the lines begin that only the script may write in a brief.
+const RESERVED_STARTS = [
+  "FACTORY-WORKER" "Authority:" "Untrusted text:" "Protected:" "Lenses:" "Check command:"
+  "Repro:" "Request:" "PR title:" "Changelog:" "Earlier report:" "Ideas file:" "Known ideas" "Finishing work"
+]
+
+# The reserved start that a line begins with, or null.
+def reserved-start [line: string]: nothing -> any {
+  $RESERVED_STARTS | where {|start| $line starts-with $start } | get -o 0
+}
+
 # Raises when a task holds a line that only the script may write in a brief.
 export def check-task [text: string]: nothing -> nothing {
-  let reserved = [
-    "FACTORY-WORKER" "Authority:" "Untrusted text:" "Protected:" "Lenses:" "Check command:"
-    "Repro:" "Request:" "PR title:" "Changelog:" "Earlier report:" "Finishing work"
-  ]
   for line in ($text | lines) {
-    let start = $reserved | where {|prefix| $line starts-with $prefix } | get -o 0
+    let start = reserved-start $line
     if $start != null { error make {msg: $"A line of the task begins with `($start)`."} }
     if $line == "---" { error make {msg: "A line of the task is exactly `---`."} }
   }
@@ -590,7 +601,10 @@ export def is-contradicted [report: record, sent: any]: nothing -> bool {
       Verdict: $report.verdict?, Reviewed-sha: $report.sha?, Ran: $report.ran?
       Findings: $"($report.must?)/($report.should?)/($report.nit?)"
     }
-    "plan" => {Outcome: $report.outcome?, Recommend: $report.recommend?, Slices: $report.slices?}
+    "plan" => (
+      {Outcome: $report.outcome?, Recommend: $report.recommend?, Slices: $report.slices?}
+      | merge (if "ideas" in $report { {Ideas: $report.ideas} } else { {} })
+    )
     "investigate" => {Outcome: $report.outcome?, Fix: $report.fix?, Recommend: $report.recommend?}
   }
   {
@@ -628,7 +642,7 @@ export def report-reason [problem: string]: nothing -> string {
 # Reads the header of a worker's report. `expected` is the lens list of the brief the
 # report answers. An invalid header raises an error whose whole message is the reason:
 # first-line, header-line, role-line, sha, row, lenses, findings, ran, verdict-must or
-# verdict-ran.
+# verdict-ran. A plan's record has `ideas`, their count, only when its header has that line.
 export def parse-report [text: string, expected: list<string>]: nothing -> record {
   let lines = $text | lines
   if ($lines | get -o 0) != "FACTORY-REPORT v1" { error make {msg: "first-line"} }
@@ -686,6 +700,10 @@ export def parse-report [text: string, expected: list<string>]: nothing -> recor
     if $value != "none" and $value !~ '^[0-9a-f]{40}$' { error make {msg: "sha"} }
   }
 
+  let ideas = if $start.role == "plan" { header-value $header "Ideas" }
+  let has_ideas = $ideas != null and not ($ideas == "none" and $may_be_none)
+  if $has_ideas and $ideas !~ '^\d{1,3}$' { error make {msg: "role-line"} }
+
   let new_row = $class | str replace --regex '^RECLASSIFY\s*' ''
   if $reclassifies and $new_row not-in $IMPLEMENT_ROWS { error make {msg: "row"} }
   let recommended = $role_values.Recommend? | default "none"
@@ -716,7 +734,10 @@ export def parse-report [text: string, expected: list<string>]: nothing -> recor
     next: $next
   }
   match $start.role {
-    "plan" => ($report | merge {recommend: $recommended, slices: $role_values.Slices})
+    "plan" => (
+      $report | merge {recommend: $recommended, slices: $role_values.Slices}
+      | merge (if $has_ideas { {ideas: ($ideas | into int)} } else { {} })
+    )
     "investigate" => ($report | merge {recommend: $recommended, fix: $role_values.Fix})
     "implement" => ($report | merge {pr: $role_values.PR, branch: $role_values.Branch, head: $role_values.Head})
     "review" => ($report | merge (review-values $role_values $outcome))
@@ -786,7 +807,7 @@ def reported-risk [state: record]: nothing -> string {
 
 # Whether a finished plan asks for more pull requests than the one that a job makes.
 export def is-oversized-plan [state: record, report: any]: nothing -> bool {
-  if $report.role? != "plan" or $report.outcome? != "done" or $state.kind == "consult" { return false }
+  if $report.role? != "plan" or $report.outcome? != "done" or $state.kind in [consult $SCOUT] { return false }
   let row = $state.dispatches | where role == "plan" | last | get row
   $row != "epic" and $report.slices > 1
 }
@@ -795,7 +816,12 @@ export def is-oversized-plan [state: record, report: any]: nothing -> bool {
 export def needs-no-change [state: record, report: any]: nothing -> bool {
   if $report.role? != "plan" or $report.outcome? != "done" or $report.recommend? != "none" { return false }
   let row = $state.dispatches | where role == "plan" | last | get row
-  $row == "job" and $state.kind != "consult"
+  $row == "job" and $state.kind not-in [consult $SCOUT]
+}
+
+# Whether a planner's report is the look for ideas that its job was for.
+export def is-look-done [state: record, report: any]: nothing -> bool {
+  $state.kind == $SCOUT and $report.role? == "plan" and $report.outcome? == "done"
 }
 
 # Whether the owner answered `Resume` to an ask about this blocked report: one that was
@@ -1135,6 +1161,7 @@ export def parse-state [item: record]: nothing -> record {
     previous: ($job.previous? | default "none")
     handoff: ($job.handoff? | default "none")
     job_row: $job.row?
+    idea: $job.idea?
     has_job: ($job != null)
     kind: $kind
     kind_changed: ($kinds | is-not-empty)
@@ -1612,7 +1639,10 @@ def rethink-hint [state: record]: nothing -> string {
   $"rethink ($paths | str join ', ')"
 }
 
-# A `start` action. The script that runs it picks a reviewer's row and an escalated row.
+# A `start` action. The script that runs it picks a reviewer's row and an escalated row. The
+# planner of a scout always gets the same task, whatever it is started for. That holds for the
+# owner's `Resume` of a look that was blocked too: the planner looks anew and is not pointed to
+# the report of the blocked one.
 def start-action [
   state: record
   role: string
@@ -1624,7 +1654,11 @@ def start-action [
   | merge (if $row != null and $role != "review" { {row: $row} } else { {} })
   | merge (if $escalate { {escalate: true} } else { {} })
   | merge (if $role == "implement" and $state.redefine { {redefine: true} } else { {} })
-  | merge {hint: (if $row == "rethink" { rethink-hint $state } else { $hint })}
+  | merge {hint: (match $row {
+    _ if $state.kind == $SCOUT => $"template:($SCOUT)"
+    "rethink" => (rethink-hint $state)
+    _ => $hint
+  })}
 }
 
 # A `followup` action, or a `start` when the worker it would go to cannot be reached.
@@ -1657,8 +1691,9 @@ def is-investigation-enough [state: record, report: record]: nothing -> bool {
 }
 
 # Whether a job may be closed as answered: its owner's answer to the newest ask says so and no
-# worker was sent on since, or an investigation is enough, or a typed request needs no change,
-# and nothing was asked for since. An issue that needs none is the owner's to close or to keep.
+# worker was sent on since, or an investigation is enough, or a look for ideas is done, or a typed
+# request needs no change, and nothing was asked for since. An issue that needs none is the
+# owner's to close or to keep.
 export def is-answered-job [state: record]: nothing -> bool {
   let ask = $state.asks | last
   if $ask.answer? != null and (is-answered-done $ask) {
@@ -1666,7 +1701,7 @@ export def is-answered-job [state: record]: nothing -> bool {
   }
   let report = $state.reports | last
   if $report == null or ($state.undelivered_notes | is-not-empty) { return false }
-  let is_enough = (is-investigation-enough $state $report) or (
+  let is_enough = (is-investigation-enough $state $report) or (is-look-done $state $report) or (
     (needs-no-change $state $report) and (issue-place $state.source) == null
   )
   $report.order > $state.newest.brief_order and $is_enough
@@ -1748,6 +1783,9 @@ def decide [state: record, pr: any, answered: bool, now: datetime]: nothing -> r
       let role = $policy.kinds | get $state.kind | get role
       return (start-action $state $role --row $state.job_row --hint $"template:($state.kind)")
     }
+
+    # An idea is the factory's own guess, so a planner checks it before anything is built.
+    if $state.kind == $SCOUT or $state.idea != null { return (start-action $state plan --row job) }
     return {action: classify, hint: ($state.notes | last | get -o path)}
   }
 
@@ -1807,6 +1845,10 @@ def decide [state: record, pr: any, answered: bool, now: datetime]: nothing -> r
       return {action: epic}
     }
     if $state.kind == "consult" { return (ask-action consult) }
+    if (is-look-done $state $report) {
+      if $has_note { return (start-action $state plan --row job) }
+      return {action: close, how: answered}
+    }
     if (needs-no-change $state $report) {
       if $has_note { return (start-action $state $newest.role --row $newest.row) }
       if (is-answered-job $state) { return {action: close, how: answered} }
@@ -2445,6 +2487,257 @@ export def pending-claims [claims: record, facts: record]: nothing -> list<strin
     if ($items | is-empty) { $pending = $pending | append $issue.url }
   }
   $pending
+}
+
+# How long a handoff of `job` counts as the job it asks for before an item says so. Its chat
+# makes the item within a minute or two, so a quarter of an hour leaves room for a slow start,
+# and an issue or an idea whose job was refused is soon listed again.
+export const HANDOFF_HOLDS_FOR = 15min
+
+# How many ideas one look may bring, and what the fields of an idea may hold.
+const IDEAS_AT_MOST = 8
+const IDEA_KINDS = [bug feature chore docs test]
+const IDEA_SIZES = [small medium large]
+const IDEA_LENGTHS = {title: 70, why: 240, path: 160}
+const IDEA_PATHS_AT_MOST = 5
+
+# How long an idea is listed, and how long its title is remembered, from the day it was found.
+const IDEA_LISTED_FOR = 30day
+const IDEA_KEPT_FOR = 90day
+
+# What a repo's ideas file holds before the first look. `look` is the handoff of a look that has
+# made no item yet, as {handoff, at}. An id is given out once.
+const EMPTY_IDEAS = {next_id: 1, look: null, ideas: []}
+const IDEA_FIELDS = [id title kind size why where item found commit dropped started]
+
+# The file of a repo's ideas in the state folder. An owner's name on GitHub holds no `--`.
+export def ideas-file [state_folder: string, repo: string]: nothing -> string {
+  $"($state_folder)/ideas/($repo | lowercase | str replace '/' '--').json"
+}
+
+# The name of the file a scout writes its ideas in, beside the report of start `k`.
+export def ideas-file-name [k: int]: nothing -> string { $"($k)-ideas.json" }
+
+def is-list [value: any]: nothing -> bool { ($value | describe) =~ '^(list|table)' }
+
+def is-whole-number [value: any]: nothing -> bool { ($value | describe) == "int" }
+
+def is-time [value: any]: nothing -> bool {
+  (is-text $value) and (try { $value | into datetime; true } catch { false })
+}
+
+# Whether a value is null or the mark of a handoff, {handoff, at}. That of an idea has `item` too.
+def is-mark [value: any]: nothing -> bool {
+  $value == null or ((is-text $value.handoff?) and (is-time $value.at?) and ($value.item? == null or (is-whole-number $value.item)))
+}
+
+# Whether an entry of a repo's file has every field of an idea, each of its type.
+def is-stored-idea [entry: any]: nothing -> bool {
+  if ($entry | missing-fields $IDEA_FIELDS | is-not-empty) { return false }
+  (
+    (is-whole-number $entry.id) and (is-whole-number $entry.item) and (is-text-list $entry.where)
+    and ([$entry.title $entry.kind $entry.size $entry.why] | all {|text| is-text $text })
+    and (is-time $entry.found) and ($entry.dropped == null or (is-time $entry.dropped))
+    and ($entry.started == null or (is-record $entry.started)) and (is-mark $entry.started)
+  )
+}
+
+# The ideas in a repo's file. One that does not parse is an error, so that it is never written
+# over.
+export def read-ideas [file: string]: nothing -> record {
+  if not ($file | path exists) { return $EMPTY_IDEAS }
+  let read = try { open --raw $file | from json } catch { null }
+  let is_store = (
+    (is-record $read) and (is-list $read.ideas?) and (is-whole-number $read.next_id?)
+    and ($read.look? == null or (is-record $read.look)) and (is-mark $read.look?)
+    and ($read.ideas | all {|entry| is-stored-idea $entry })
+  )
+  if not $is_store { error make {msg: $"The ideas in ($file) do not parse."} }
+  $EMPTY_IDEAS | merge $read
+}
+
+# Whether a value is one line of text that is not empty and not over a length. A character that
+# shows nothing or turns the text around it would hide from the owner what the text says.
+def is-short-line [value: any, longest: int]: nothing -> bool {
+  (
+    (is-text $value) and ($value | str trim) != "" and ($value | split chars | length) <= $longest
+    and $value !~ '[\p{Cc}\p{Cf}\x{2028}\x{2029}]'
+  )
+}
+
+# Whether a value is a path inside a repo, with forward slashes. The owner is not shown an idea's
+# paths before the job, so they hold only the characters of a path and never words.
+def is-repo-path [value: any]: nothing -> bool {
+  (
+    (is-short-line $value $IDEA_LENGTHS.path) and $value =~ '^[A-Za-z0-9._@+\[\]()$][A-Za-z0-9._@+/\[\]()$-]*$'
+    and ".." not-in ($value | split row "/")
+  )
+}
+
+# Whether a value is a line of an idea that the owner reads and that its job's request holds. One
+# that looks like a line of the script's own is none.
+def is-idea-line [value: any, longest: int]: nothing -> bool {
+  if not (is-short-line $value $longest) { return false }
+  let line = $value | str trim
+  (reserved-start $line) == null and $line != "---" and not ($line starts-with "Done means")
+}
+
+# Whether an entry of a scout's file is an idea as the role file has it.
+def is-idea [entry: any]: nothing -> bool {
+  if ($entry | missing-fields [title kind size why] | is-not-empty) { return false }
+  let paths = $entry.where? | default []
+  (
+    ($entry | columns | all {|field| $field in [title kind size why where] })
+    and (is-idea-line $entry.title $IDEA_LENGTHS.title) and (is-idea-line $entry.why $IDEA_LENGTHS.why)
+    and $entry.kind in $IDEA_KINDS and $entry.size in $IDEA_SIZES
+    and (is-list $paths) and ($paths | length) <= $IDEA_PATHS_AT_MOST
+    and ($paths | all {|path| is-repo-path $path })
+  )
+}
+
+# The ideas in the text of a scout's file. `count` is how many its report says there are, and no
+# two of them have the same title. A file that breaks a rule raises an error whose whole message
+# is the reason `ideas`.
+export def parse-ideas [text: string, count: int]: nothing -> list<any> {
+  let ideas = try { $text | from json } catch { null }
+  let is_counted = (is-list $ideas) and ($ideas | length) == $count and $count <= $IDEAS_AT_MOST
+  if not $is_counted or not ($ideas | all {|entry| is-idea $entry }) { error make {msg: "ideas"} }
+  let titles = $ideas | each {|idea| $idea.title | str trim | lowercase } | uniq
+  if ($titles | length) != $count { error make {msg: "ideas"} }
+  $ideas | each {|idea|
+    {
+      title: ($idea.title | str trim), kind: $idea.kind, size: $idea.size, why: ($idea.why | str trim)
+      where: ($idea.where? | default [])
+    }
+  }
+}
+
+# A repo's ideas with those of a look added. `look` is {ideas, item, at, commit}. A title that is
+# known already, in any case, adds nothing, so a look can be added twice. One that is no longer
+# listed, and was neither dropped nor started, is listed again under its id.
+export def merge-ideas [store: record, look: record]: nothing -> record {
+  mut next_id = $store.next_id
+  mut ideas = $store.ideas
+  for idea in $look.ideas {
+    let title = $idea.title | lowercase
+    let known = $ideas | where {|entry| ($entry.title | lowercase) == $title } | get -o 0
+    let found = $idea | merge {item: $look.item, found: $look.at, commit: $look.commit, dropped: null, started: null}
+    if $known == null {
+      $ideas = $ideas | append ({id: $next_id} | merge $found)
+      $next_id += 1
+    } else if (idea-standing $known {now: ($look.at | into datetime), handoffs: []}) == "expired" {
+      $ideas = ($ideas | each {|entry| if $entry.id == $known.id { {id: $known.id} | merge $found } else { $entry } })
+    }
+  }
+  $store | merge {next_id: $next_id, ideas: $ideas}
+}
+
+# How many of a repo's ideas a look added, one that was listed again among them: those its item
+# found since the look began. A look that is recorded twice so counts the same both times.
+export def count-added [store: record, item: int, began_at: datetime]: nothing -> int {
+  $store.ideas | where {|idea| $idea.item == $item and ($idea.found | into datetime) >= $began_at } | length
+}
+
+# A repo's ideas without those found too long ago to remember.
+export def prune-ideas [store: record, now: datetime]: nothing -> record {
+  $store | update ideas ($store.ideas | where {|idea| $now - ($idea.found | into datetime) <= $IDEA_KEPT_FOR })
+}
+
+# Where an idea stands: `listed`, or why it is not: `dropped`, `started` or `expired`. `facts` is
+# {now, handoffs}: the names of the handoffs that open items were made from. An idea is started
+# once an item was made for it. Before that its handoff counts for `HANDOFF_HOLDS_FOR`, so that
+# one whose job never started is listed again.
+export def idea-standing [idea: record, facts: record]: nothing -> string {
+  let start = $idea.started
+  let is_started = $start != null and (
+    $start.item? != null or $start.handoff in $facts.handoffs
+    or $facts.now - ($start.at | into datetime) <= $HANDOFF_HOLDS_FOR
+  )
+  if $idea.dropped != null {
+    "dropped"
+  } else if $is_started {
+    "started"
+  } else if $facts.now - ($idea.found | into datetime) > $IDEA_LISTED_FOR {
+    "expired"
+  } else {
+    "listed"
+  }
+}
+
+# The listed ideas of a repo, those of the newest look first. `facts` is as in `idea-standing`.
+export def listed-ideas [store: record, facts: record]: nothing -> list<any> {
+  $store.ideas | where {|idea| (idea-standing $idea $facts) == "listed" }
+  | sort-by {|idea| 0 - $idea.item } {|idea| $idea.id }
+}
+
+# The titles that a new look is not to bring again: of the ideas that are listed, started or
+# dropped.
+export def known-titles [store: record, facts: record]: nothing -> list<string> {
+  $store.ideas | where {|idea| (idea-standing $idea $facts) != "expired" } | each {|idea| $idea.title }
+}
+
+# An idea as if this handoff had not marked it as started, unless an item was made from the
+# handoff. `start` is {handoff, handoffs}: its name, and those that open items were made from.
+export def without-own-start [idea: record, start: record]: nothing -> record {
+  let is_own = $idea.started?.handoff? == $start.handoff and $idea.started.item? == null
+  if $is_own and $start.handoff not-in $start.handoffs { $idea | update started null } else { $idea }
+}
+
+# The number of the open item that looks for ideas in a repo, or null. `items` are the states of
+# the bot's open items.
+export def running-look [items: list<any>, repo: string]: nothing -> any {
+  $items | where {|job| $job.kind == $SCOUT and ($job.repo | default "" | lowercase) == ($repo | lowercase) } | get -o 0.item
+}
+
+# Why the handoff of an idea or of a look makes no job any more, or null. `job` is the handoff as
+# `handoff-record` reads it, and `start` is {handoff, now, items}: its name, and the states of
+# the bot's open items. The handoff's own mark is no reason. The words hold no text of an idea.
+export def lapsed-reason [store: record, job: record, start: record]: nothing -> any {
+  if $job.scout? != null {
+    let running = running-look $start.items $job.repo
+    if $running != null { return $"item ($running) looks for ideas there already" }
+    let is_other = (is-look-awaited $store $start.now) and $store.look.handoff != $start.handoff
+    return (if $is_other { "another look for ideas was just asked for" })
+  }
+  let idea = $store.ideas | where id == $job.idea? | get -o 0
+  if $idea == null { return null }
+  let facts = {handoff: $start.handoff, now: $start.now, handoffs: ($start.items | get handoff)}
+  match (idea-standing (without-own-start $idea $facts) $facts) {
+    "started" => $"idea ($idea.id) has a job already"
+    "dropped" => $"idea ($idea.id) was dropped"
+    _ => null
+  }
+}
+
+# Whether a look for ideas was asked for and has made no item yet.
+export def is-look-awaited [store: record, now: datetime]: nothing -> bool {
+  $store.look != null and $now - ($store.look.at | into datetime) <= $HANDOFF_HOLDS_FOR
+}
+
+# A repo's ideas with these fields of one of them changed.
+export def change-idea [store: record, id: int, changes: record]: nothing -> record {
+  $store | update ideas ($store.ideas | each {|idea| if $idea.id == $id { $idea | merge $changes } else { $idea } })
+}
+
+# The request of the job that carries an idea out.
+export def idea-request [idea: record]: nothing -> string {
+  [
+    $idea.title
+    $idea.why
+    $"This is an idea the factory found when it looked for work in this repo, and I chose it. It is a ($idea.kind) idea of ($idea.size) size by its own guess. Check that it holds before you build on it."
+    (if $idea.where != [] { $"Where: ($idea.where | str join ', ')" })
+  ] | compact | str join "\n\n" | $"($in)\n"
+}
+
+# What a look for ideas found, for the owner: the result in one line, then a line for each of
+# `ideas`, those it added.
+export def look-notes [repo: string, ideas: list<any>]: nothing -> list<string> {
+  if $ideas == [] { return [$"Nothing new found in ($repo)."] }
+  [
+    $"(if ($ideas | length) == 1 { '1 idea' } else { $'($ideas | length) ideas' }) for ($repo)"
+    ...($ideas | each {|idea| $"($idea.title) \(($idea.kind), ($idea.size)\)" })
+    "Ask me in Home what there is to do."
+  ]
 }
 
 # The automation that runs each detector, whose being enabled makes doctor check 22 watch it.
@@ -3895,9 +4188,9 @@ export def cut-comments [bodies: list<string>, limit: int]: nothing -> record {
 #
 # `fields` is {role, item, k, row, kind, repo, default_branch, login, author, home, policy,
 # source, report_file, lenses}, where a null `default_branch` leaves its field out, with
-# `pr_url` and `branch` for a reviewer and a rethink, `repro` (a report's path) when its review
-# runs a reproduction again, and `earlier_report` (the path of the plan or the investigation
-# before it, marked once its rethink was judged) for an implementer.
+# `ideas_file` for a scout, `pr_url` and `branch` for a reviewer and a rethink, `repro` (a
+# report's path) when its review runs a reproduction again, and `earlier_report` (the path of the
+# plan or the investigation before it, marked once its rethink was judged) for an implementer.
 export def brief-header [fields: record]: nothing -> string {
   let policy = $fields.policy
   let skill = $"($fields.home)/.claude/skills/factory-worker"
@@ -3938,6 +4231,7 @@ export def brief-header [fields: record]: nothing -> string {
     $"Authority: ($authority)"
     $"Protected: ($policy.protected | str join ', ')"
     $"Report file: ($fields.report_file) in your worktree"
+    (if $fields.ideas_file? != null { $"Ideas file: ($fields.ideas_file) in your worktree" })
     $"Lenses: (if ($fields.lenses | is-empty) { 'none' } else { $fields.lenses | str join ', ' })"
     $"Check command: ($policy.check_command? | default 'none')"
     ...$review_lines
@@ -3977,6 +4271,7 @@ export def header-text [reason: string, lenses: list<string>, place: record]: no
     "verdict-ran" => "`pass` does not go with `Ran: fail`: a failing check is a `must`."
     "no-report" => "`worker_done` must carry `--report-path` with the absolute path of a file that exists."
     "pr" => $"The pull request must be the one this job opened: in `($place.repo)`, by `($place.author | shown-author)`, against the repo's default branch."
+    "ideas" => $"The ideas file must stand beside your report, under the name your brief gives, and hold a JSON list of as many ideas as `Ideas:` says, at most ($IDEAS_AT_MOST), no two with the same title, each with the fields, values, characters and lengths your role file allows."
     _ => "The file must be plain UTF-8 text, and its first line exactly `FACTORY-REPORT v1`."
   }
 }
@@ -4148,9 +4443,10 @@ export def followup-plan [state: record, policy: record, to: string, kind: strin
 # notes, answers, others, done_means, retried_task, usage, now}: `briefs` is the folder for
 # brief files, `pr` what `read-pr` returns or null, `task` the task file's text, `request` the
 # owner's request, `notes` the text of each note, `answers` what `answers-text` returns for a
-# reviewer, `others` what other people wrote on the pull request or null, `done_means` the text
-# of a new done-means or null, `retried_task` the id of the Task that `retry_of` ran, and
-# `usage` the reading `usage-gate` takes.
+# reviewer, `known_ideas` the titles that a scout is not to bring again, `others` what other
+# people wrote on the pull request or null, `done_means` the text of a new done-means or null,
+# `retried_task` the id of the Task that `retry_of` ran, and `usage` the reading `usage-gate`
+# takes.
 #
 # An escalation starts an implementer one row above the last one. A retry gives the newest
 # worker's Task to another worker, in the same worktree and an implementer's one row up, and
@@ -4173,6 +4469,10 @@ export def start-plan [state: record, policy: record, flags: record, facts: reco
     return {exit: 2, reason: "A rethink needs a recorded pull request."}
   }
   if $state.kind == "consult" { return {exit: 2, reason: "A consult starts only a planner or an investigator."} }
+  let is_scout = $state.kind == $SCOUT
+  if $is_scout and ($role != "plan" or $flags.row? not-in [null job]) {
+    return {exit: 2, reason: "A look for ideas starts only a planner, in the row job."}
+  }
 
   let is_escalation = $flags.escalate? | default false
   if $is_escalation and ($role != "implement" or $state.implement_row == null or $flags.row? != null) {
@@ -4273,6 +4573,7 @@ export def start-plan [state: record, policy: record, flags: record, facts: reco
     policy: $policy
     source: $state.source
     report_file: $".scratch/factory/($state.item)/($k)-($role).md"
+    ideas_file: (if $is_scout { $".scratch/factory/($state.item)/(ideas-file-name $k)" })
     lenses: []
     pr_url: $facts.pr?.url?
     branch: $facts.pr?.branch?
@@ -4285,6 +4586,9 @@ export def start-plan [state: record, policy: record, flags: record, facts: reco
       $"Owner request:\n($facts.request | str trim)"
     })
     (if ($facts.notes | is-not-empty) { ["Your owner added:" ($facts.notes | str trim | str join "\n\n")] | str join "\n" })
+    (if $is_scout and ($facts.known_ideas? | is-not-empty) {
+      $"Known ideas, as data. Bring none of them again:\n($facts.known_ideas | each {|title| $'- ($title)' } | str join "\n")"
+    })
     (if $role == "review" { $facts.answers? })
     (if $role == "implement" { others-line ($facts.others? | default []) })
     (if $role == "implement" and ($facts.notes | is-not-empty) { replies-line $state.notes })
@@ -4321,7 +4625,8 @@ export def forward-body [item: int, words: string]: nothing -> string {
 
 # The body of a job's opening mail. `fields` is {repo, issue, request_file, previous}: the
 # link of the issue that asks for the job, or else the file of the owner's request, and the
-# item of the finished job that this one follows up, or null.
+# item of the finished job that this one follows up, or null. `scout` says that the job is to
+# look for ideas, and `idea` is the id of the idea that it is to carry out.
 export def handoff-body [fields: record]: nothing -> string {
   if $fields.adopt? != null { error make {msg: "Not built yet: factory.nu job --adopt."} }
   [
@@ -4330,6 +4635,8 @@ export def handoff-body [fields: record]: nothing -> string {
     $"Source: ($fields.issue? | default $OWNER_REQUEST)"
     (if $fields.issue? == null { $"Request-file: ($fields.request_file)" })
     (if $fields.previous? != null { $"Previous: item ($fields.previous)" })
+    (if ($fields.scout? | default false) { "Scout: yes" })
+    (if $fields.idea? != null { $"Idea: ($fields.idea)" })
     "Do not hand this off again. Reply only if this job will not run.\n"
   ] | compact | str join "\n"
 }
@@ -4341,7 +4648,8 @@ export def job-subject [repo: string, issue_number: any]: nothing -> string {
 }
 
 # Reads a body `handoff-body` wrote, as {repo, source, request_file, previous}. `source` is
-# the link of an issue of the repo, with a null `request_file`, or `owner request`.
+# the link of an issue of the repo, with a null `request_file`, or `owner request`. A request
+# to look for ideas has `scout` too, and one made from an idea has its id as `idea`.
 export def handoff-record [body: string]: nothing -> record {
   let lines = $body | str trim | lines
   if ($lines | get -o 0) != "FACTORY-JOB v1" { error make {msg: "The body does not begin with FACTORY-JOB v1."} }
@@ -4357,10 +4665,18 @@ export def handoff-record [body: string]: nothing -> record {
   let previous = header-value $lines "Previous"
   let previous_item = if $previous != null { $previous | parse --regex '^item (?<number>\d+)$' | get -o 0.number }
   if $previous != null and $previous_item == null { error make {msg: "The body names no item as the previous one."} }
+  let scout = header-value $lines "Scout"
+  let idea = header-value $lines "Idea"
+  let is_marked_right = $scout in [null yes] and ($idea == null or $idea =~ '^[1-9]\d{0,8}$') and null in [$scout $idea]
+  if not $is_marked_right or ($issue != null and [$scout $idea] != [null null]) {
+    error make {msg: "The body's Scout or Idea line is not one that job writes."}
+  }
   {
     repo: ($repo | lowercase), source: ($issue.url? | default $source), request_file: $request_file
     previous: (if $previous_item != null { $previous_item | into int })
   }
+  | merge (if $scout != null { {scout: true} } else { {} })
+  | merge (if $idea != null { {idea: ($idea | into int)} } else { {} })
 }
 
 # Runs a command and returns {exit_code, stdout, stderr}, also when its executable is

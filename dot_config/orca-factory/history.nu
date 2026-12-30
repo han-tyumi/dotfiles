@@ -43,6 +43,7 @@ const PUBLIC_ANSWERS = [
 # back, and for any other reason.
 const TITLES = {
   plan: ["Checked the request" "Checking the request"]
+  look: ["Looked for ideas" "Looking for ideas"]
   rethink: ["Stepped back to look for a cause" "Stepping back to look for a cause"]
   investigate: ["Looked for the cause" "Looking for the cause"]
   build: ["Built it" "Building it" "Started building it"]
@@ -127,7 +128,9 @@ def outcome-words [report: record]: nothing -> any {
       let verdict = match $report.verdict? { "pass" => "passed", "changes" => "asked for changes", _ => "blocked it" }
       $"($verdict), ($found | default 'nothing found')"
     }
-    "plan" => (if ($report.slices? | default 1) > 1 {
+    "plan" => (if $report.added? != null {
+      if $report.added == 0 { "found nothing new" } else { $"found (counted $report.added idea)" }
+    } else if ($report.slices? | default 1) > 1 {
       $"needs ($report.slices) pull requests"
     } else if $report.recommend? not-in [null none] {
       $"go ahead, as a ($report.recommend) job"
@@ -158,7 +161,7 @@ def work-steps [state: record, reports: list<any>]: nothing -> list<any> {
         notes: ($state.notes | where order < $brief.order)
         has_builder: ($state.dispatches | any {|other| $other.role == "implement" and $other.order < $brief.order })
       }
-    } else if $worker.role == "review" or $brief.kind != "start" { $brief.kind } else if $worker.row? == "rethink" { "rethink" } else { $worker.role }
+    } else if $worker.role == "review" or $brief.kind != "start" { $brief.kind } else if $worker.row? == "rethink" { "rethink" } else if $state.kind? == $SCOUT { "look" } else { $worker.role }
 
     let names = if $worker.role == "review" {
       # A reviewer that ended without a report made no review, so the next one has its number.

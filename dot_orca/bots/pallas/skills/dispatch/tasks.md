@@ -1,7 +1,7 @@
 # Writing a task
 
 `tasks.md` holds the lead-written part of a brief. The script adds the fixed header above it and the lens blocks and the owner's request below it.
-Lines may not begin with `FACTORY-WORKER`, `Authority:`, `Untrusted text:`, `Protected:`, `Lenses:`, `Check command:`, `Repro:`, `Request:`, `PR title:`, `Changelog:`, `Earlier report:` or `Finishing work`, and no line is exactly `---`.
+Lines may not begin with `FACTORY-WORKER`, `Authority:`, `Untrusted text:`, `Protected:`, `Lenses:`, `Check command:`, `Repro:`, `Request:`, `PR title:`, `Changelog:`, `Earlier report:`, `Ideas file:`, `Known ideas` or `Finishing work`, and no line is exactly `---`.
 
 ```
 <Imperative title, under 70 characters>
@@ -25,5 +25,6 @@ Role notes:
 - An implementer that follows a plan or investigate report (the hint is its path) needs nothing for it: the script names that report in the brief.
 - A consult gets the question as its Goal and the line "Change nothing; answer in your report."
 - A routing review (my owner asks to review the routing) is a consult on plan `job` with the Goal "Do the review that `~/.config/orca-factory/routing.md` describes under Review."
-- An upkeep job (a hint that starts `template:`) gets the Goal "Do what the issue asks." and protected paths only as the issue names them.
+- A look for ideas (the hint `template:scout`) gets the Goal "Find work worth doing in this repo that no open issue or pull request covers" and the line "Change nothing; write the ideas file the brief names."
+- An upkeep job (any other hint that starts `template:`) gets the Goal "Do what the issue asks." and protected paths only as the issue names them.
 - The lead never writes a lens, a check command or a `Repro` line: the script adds them.

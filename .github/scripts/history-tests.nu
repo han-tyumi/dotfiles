@@ -80,6 +80,16 @@ def cases []: nothing -> list<any> {
       assert equal ($steps | get 3.findings) ["must: It drops the last row." "nit: A typo."]
       assert equal ($steps | get 4.left) ["The typo: it is a name."]
     }}
+    {name: "history-steps: a look for ideas is told as one, with how many it found", run: {||
+      let looked = $STATE | merge {kind: scout, dispatches: [(dispatch 1 1 plan)]}
+      for case in [[count outcome]; [2 "found 2 ideas"] [1 "found 1 idea"] [0 "found nothing new"]] {
+        let fields = {role: plan, recommend: none, slices: 0, ideas: 2, added: $case.count}
+        let step = steps-of ($looked | update reports [(report 2 1 $fields)]) | last
+        assert equal [$step.title $step.outcome] ["Looked for ideas" $case.outcome]
+      }
+      let running = steps-of ($looked | update dispatches [(dispatch 1 1 plan {link_state: working})]) | last
+      assert equal $running.title "Looking for ideas"
+    }}
     {name: "history-steps: an issue of another repo is not named", run: {||
       let state = $STATE | update source "https://github.com/octo-dev/secret/issues/5"
       assert equal (steps-of $state).title [Started]
