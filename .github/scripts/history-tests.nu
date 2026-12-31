@@ -90,6 +90,50 @@ def cases []: nothing -> list<any> {
       let running = steps-of ($looked | update dispatches [(dispatch 1 1 plan {link_state: working})]) | last
       assert equal $running.title "Looking for ideas"
     }}
+    {name: "history-steps: a consult's briefs are told as answers, until it is built", run: {||
+      let consult = $STATE | merge {source: null, kind: consult, asked_kind: consult, kind_order: null}
+      let nothing = {recommend: none, slices: 0}
+      for worker in [[role found]; [plan {role: plan, recommend: standard, slices: 1}] [investigate {role: investigate, recommend: routine, fix: yes}]] {
+        let state = $consult | update dispatches [(dispatch 1 1 $worker.role)]
+        let told = {|changes| steps-of ($state | merge $changes) | last | select title outcome }
+        assert equal (do $told {reports: [(report 2 1 $worker.found)]}) {title: "Answered the question", outcome: null}
+        assert equal (do $told {reports: [(report 2 1 ($worker.found | merge $nothing))]}) {title: "Answered the question", outcome: null}
+        assert equal (do $told {reports: [(report 2 1 ($worker.found | update role $worker.role | insert outcome blocked))]}) {
+          title: "Worked on the question", outcome: "could not go on"
+        }
+        assert equal (do $told {dispatches: [(dispatch 1 1 $worker.role {link_state: working})]}) {title: "Answering the question", outcome: "under way"}
+        let again = do $told {reports: [(report 2 1 $worker.found) (report 6 1 $worker.found)], followups: [(followup 5 1 owner)]}
+        assert equal $again.outcome null
+      }
+    }}
+    {name: "history-steps: a consult that was built, for the owner and for everyone", run: {||
+      let state = $STATE | merge {
+        source: null, kind: change, asked_kind: consult, kind_order: 5
+        dispatches: [(dispatch 1 1 plan) (dispatch 6 2 implement) (dispatch 8 3 plan)]
+        reports: [
+          (report 2 1 {role: plan, recommend: standard, slices: 1}) (report 7 2 {})
+          (report 9 3 {role: plan, recommend: standard, slices: 1})
+        ]
+        asks: [(ask 3 consult "Build it")]
+      }
+      let steps = steps-of $state
+      assert equal ($steps | select title public_title outcome | skip 1) [
+        [title public_title outcome];
+        ["Answered the question" null null]
+        ["Asked you: Which way?" "Gave the owner the answer" null]
+        ["You answered: Build it" "The owner answered: Build it" null]
+        ["Built it" null null]
+        ["Checked the request" null "go ahead, as a standard job"]
+      ]
+      let ended = steps-of ($state | update asks [(ask 3 consult Done)])
+      assert equal ($ended | where title == "You answered: Done").public_title ["The owner answered: Done"]
+      let thanked = {asks: [(ask 3 consult Thanks)], closed: true, closed_how: answered, closed_at: (time-of 99)}
+      assert equal (steps-of ($STATE | merge $thanked) | last 2 | select title public_title) [
+        [title public_title]; ["You answered: Thanks" "The owner answered"] [Answered null]
+      ]
+      let typed = steps-of ($state | update asks [(ask 3 consult "And the lexer?")])
+      assert equal ($typed | where title == "You answered: And the lexer?").public_title ["The owner answered"]
+    }}
     {name: "history-steps: an issue of another repo is not named", run: {||
       let state = $STATE | update source "https://github.com/octo-dev/secret/issues/5"
       assert equal (steps-of $state).title [Started]

@@ -47,8 +47,7 @@ const DOCTOR_GAP = 24hr
 
 const RAISABLE_CAPS = [dispatches reviews waits reruns fix checks conflict consult]
 const FOLLOWUPS = [fix polish checks conflict dod owner rereview header nudge]
-const UNBUILT_ASKS = [epic consult]
-
+const UNBUILT_ASKS = [epic]
 
 # How long Orca gets before it is asked again: whether a worker began its turn, and what a
 # reviewer sent with its report.
@@ -85,6 +84,9 @@ const FINDING_LENGTH = 200
 # How many lines of each of its lists a merge ask shows.
 const FINDINGS_SHOWN = 6
 const IN_REVIEW = "more in the attached review"
+
+# How much of a consult's report its ask shows, in characters.
+const ANSWER_LENGTH = 12000
 
 # How many issues of a repo `backlog` shows: of each repo, and of the one `--repo` names.
 const BACKLOG_OF_EACH = 5
@@ -1662,9 +1664,10 @@ def "main record" [
       }
     }
 
-    # Only the check of a request and a look for ideas can end with nothing to change.
+    # Only the check of a request, a look for ideas and a consult can end with nothing to change.
     let is_look = is-look-done $job $given
-    if $given.role == "plan" and $given.outcome == "done" and $given.recommend == "none" and not ($is_look or (needs-no-change $job $given)) {
+    let may_need_nothing = $is_look or $job.kind == "consult" or (needs-no-change $job $given)
+    if $given.role == "plan" and $given.outcome == "done" and $given.recommend == "none" and not $may_need_nothing {
       return (do $reject role-line)
     }
 
@@ -1735,18 +1738,26 @@ def "main record" [
 def "main next" [
   --item: int
   --answered
+  --build  # The owner's words on a consult's ask say to build the answer. With --seen.
+  --seen: int  # The `seen` that this command printed with those words.
   --stalled
   --identity: path = "~/.local/bin/agent-identity"  # The script that prints the agent's identity.
   --orca: path = "orca", --gh: path = "gh", --state: path, --policy: path, --dry-run
 ] {
   require-flags {item: $item}
+  if $build != ($seen != null) { misuse "--build and --seen go together." }
   run-command {||
     let context = open-context {orca: $orca, gh: $gh, state: $state, policy: $policy, dry_run: $dry_run}
     let found = read-own-job $context $item
 
-    # `Build it` on a consult's answer turns the consult into a change.
-    let consult_ask = $found.asks | where code == consult | last
-    let is_to_build = $consult_ask.answer?.text? == "Build it" and not $found.kind_changed
+    # `Build it` on a consult's answer turns the consult into a change, and so do words that say it.
+    if $build and $found.closed { stop 6 {refused: closed} $"Item ($item) is closed, so nothing is built." }
+    let said = read-words $found $seen
+    let is_worded = $said != [] and (is-build-offered $found)
+    if $build and not ($is_worded or $found.kind_changed) {
+      stop 6 {refused: "no answer to build"} "The newest ask offers no answer to build, or something came after its answer."
+    }
+    let is_to_build = ($is_worded or (is-build-chosen $found)) and not $found.kind_changed and not $found.closed
     let job = if $is_to_build {
       let kind = if ($found.reports | last | get -o role) == "investigate" { "bug" } else { "change" }
       record-fact $context $item kind {kind: $kind}
@@ -1839,6 +1850,20 @@ def read-notes [notes: list<any>]: nothing -> list<string> {
   $texts
 }
 
+# The task of a worker that answers a consult in the place of one that was lost over a message.
+# The brief adds the question, the last answer's path and the owner's words.
+def consult-task [state: record]: nothing -> string {
+  [
+    "Answer your owner's question"
+    "Goal: answer the owner's request, with all that your owner added since. Change nothing; answer in your report."
+    $"Done means: ($state.done_means)"
+    $"Source: ($state.source)"
+    "Pointers: none"
+    "Allowed protected paths: none"
+    "Limits: none"
+  ] | str join "\n"
+}
+
 # Starts a worker for a job, or with --retry-of gives a stopped or failed worker's Task to
 # another one.
 def "main start" [
@@ -1867,10 +1892,15 @@ def "main start" [
     let place = read-open-repo $context $job
     if $place.clone == null { error make {msg: $"Orca has no clone of ($job.repo)."} }
 
-    # A follow-up has a Task of its own, which no comment on the item names.
+    let refusal = if $retry_of != null { retry-refusal $job $role $retry_of }
+    if $refusal != null { misuse $refusal }
+
+    # A follow-up has a Task of its own, which no comment on the item names. A consult's holds
+    # neither the question nor the last answer, so its next worker gets a brief instead.
+    let is_anew = $retry_of != null and $job.kind == "consult" and $job.newest.followup? != null
+    let row = if $is_anew { $job.newest.row } else { $row }
+    let retry_of = if not $is_anew { $retry_of }
     let retried_task = if $retry_of != null {
-      let refusal = retry-refusal $job $role $retry_of
-      if $refusal != null { misuse $refusal }
       orca-json $orca [orchestration worker-show "--dispatch" $retry_of] | require-fields "a worker" [taskId] | get taskId
     }
     let flags = {role: $role, row: $row, escalate: $escalate, retry_of: $retry_of, fallback: $fallback}
@@ -1882,7 +1912,7 @@ def "main start" [
       home: ("~" | path expand | slashed)
       briefs: $"($context.state)/briefs"
       pr: (read-live-pr $context $job $place.policy)
-      task: (if $task_file != null { open --raw $task_file | into string })
+      task: (if $is_anew { consult-task $job } else if $task_file != null { open --raw $task_file | into string })
       request: $job.description
       notes: (if $retry_of == null {
         read-notes ($job.notes | where {|note|
@@ -1903,6 +1933,9 @@ def "main start" [
 
     let stopped = if $retry_of == null { stop-workers $context $job } else { [] }
     if $plan.brief != null { save-text $context $plan.brief_file $plan.brief }
+    if $done_means_file != null {
+      change-item $context [set $"($item)" "--done-means-file" $done_means_file] | ignore
+    }
     let start = change-orca $context $plan.argv
     if $dry_run { return (show $context ($plan | select k model effort)) }
 
@@ -2016,6 +2049,7 @@ def "main followup" [
 def "main note" [
   --item: int
   --text-file: path
+  --comment  # The words are a comment of the owner's on the item that answered no ask.
   --orca: path = "orca", --gh: path = "gh", --state: path, --policy: path, --dry-run
 ] {
   require-flags {item: $item, text-file: $text_file}
@@ -2026,13 +2060,20 @@ def "main note" [
     let words = open --raw $text_file | into string
     if ($words | str trim) == "" { misuse "The text file is empty." }
 
-    # The same words a second time, while no worker has the first, are one note.
-    let saved = $job.undelivered_notes | where {|note|
-      (try { open --raw $note.path | into string | str trim }) == ($words | str trim)
+    # The same words a second time, while no worker has the first, are one note. So is a comment
+    # that a note saved after it holds already, as the note of an answer and the words after it does.
+    # Any other words may have been said again since that note, by a way that the item does not show.
+    let given = $words | str trim
+    let said = if $comment { $job.other_words | where ($it.text | str trim) == $given | last }
+    let place = if $said != null { {said: $said.order} } else { {} }
+    let saved = $job.notes | where {|note|
+      let text = try { open --raw $note.path | into string | str trim }
+      let is_held = $said != null and $note.order > $said.order and $"\n\n($text)\n\n" has $"\n\n($given)\n\n"
+      $is_held or ($text == $given and $note in $job.undelivered_notes)
     } | get -o 0
     if $saved != null { return (show $context ($saved | select n path)) }
 
-    show $context (save-note $context $job $words {})
+    show $context (save-note $context $job $words $place)
   }
 }
 
@@ -2193,6 +2234,14 @@ def ask-form [state: record, code: string, details: record]: nothing -> record {
       question: $"Nothing needs changing for issue #((issue-place $state.source).number). Close it?"
       options: ["Close the issue" "Keep it open"]
     }
+    "consult" => {
+      let answered = $"The (role-word ($state.reports | last).role | lowercase) has answered."
+      if (is-buildable-answer $state) {
+        {question: $"($answered) What next?", options: [Done "Build it"]}
+      } else {
+        {question: $"($answered) What next?", options: [Done]}
+      }
+    }
     "malformed" => {question: $"A worker's report on item ($item) cannot be read.", options: ["I will look" Stop]}
     "start-failed" => {question: $"A worker did not start on item ($item). Retry?", options: [Retry Stop]}
     "lost-contact" => {question: $"A worker on item ($item) lost contact. Retry?", options: [Retry "I will look" Stop]}
@@ -2300,6 +2349,23 @@ def request-changes-text [state: record]: nothing -> any {
   | each {|report| request-changes (report-text (report-file $state $report)) } | compact | get -o 0
   if ($differences | default []) != [] {
     $"Differs from the request:\n($differences | short-list ($differences | length) more)"
+  }
+}
+
+# The parts of a consult's ask: the answer, which stands before the job's own lines, and after
+# them what happened, who worked on it and what the owner can do.
+def consult-text [state: record]: nothing -> record {
+  let answer = answer-text (report-text (report-file $state ($state.reports | last))) $ANSWER_LENGTH
+  let build = if (is-buildable-answer $state) {
+    " `Build it` makes this an ordinary job, with a pull request for you to approve."
+  }
+  {
+    before: (if $answer == "" { "The report with the answer cannot be read any more. Ask again in your own words." } else { $answer })
+    after: ([
+      (told-history $state)
+      (crew-block $state | str join "\n")
+      $"To ask more or to change something, answer in your own words: a new answer comes back here.($build) `Done` ends the job, and nothing is changed."
+    ] | compact | str join "\n\n")
   }
 }
 
@@ -2422,6 +2488,9 @@ def "main ask" [
       misuse "The ask no-change needs an issue that its planner found nothing to change for."
     }
 
+    let is_answer = $job.kind == "consult" and $report.role? in [plan investigate] and $report.outcome? == "done"
+    if $code == "consult" and not $is_answer { misuse "The ask consult needs a consult whose worker has answered." }
+
     # Only one question needs the live pull request. Every other ask goes out without it when
     # GitHub cannot be read.
     let live = try {
@@ -2448,14 +2517,16 @@ def "main ask" [
     }
     let details = {bot: (load-policy $context.policy).factory.bot, cap: $cap, next: $next, sha: $pr.head?, lines: $missed}
     let doubts = if $code == "script-error" { doubted-records $job } else { [] }
+    let added = if $comment_file != null { open --raw $comment_file | into string | str trim }
+    let parts = if $code == "consult" { consult-text $job } else { {before: $finding, after: null} }
     raise-ask $context $job (ask-form $job $code $details | merge {
       code: $code
       fields: $fields
       pr: $pr
       before: (if ($doubts | is-not-empty) {
         $"These records on the item do not count, since they contradict each other or what Orca holds: ($doubts | str join '; ')."
-      } else { $finding })
-      after: (if $comment_file != null { open --raw $comment_file | into string | str trim })
+      } else { $parts.before })
+      after: ([$parts.after $added] | compact --empty | str join "\n\n")
       report: ($job.reports | last)
     })
     if $job.pr != null { refresh-history $context $item $live.policy? $identity }
@@ -2684,31 +2755,44 @@ def read-worktrees [state: record]: nothing -> record {
   {kept: ($worktrees.kept? | compact), uncommitted: ($worktrees.uncommitted? | compact)}
 }
 
-# The words that the owner typed on the newest ask, or null once a worker was started or sent
-# anything since, or words were saved for one. An ask whose buttons are not known gives none,
-# since its answer may be a button.
-def last-words [state: record]: nothing -> any {
+# Ends the script when the owner wrote more on the newest ask than was read, up to this place.
+def refuse-newer-words [state: record, read_to: int, --hint: string = ""] {
+  if (newest-words $state | any {|words| $words.order > $read_to }) {
+    stop 6 {refused: "newer words"} $"The owner wrote more since these words were read($hint)."
+  }
+}
+
+# Whether a worker was started or sent anything after this place, or words were saved for one that
+# are more than a comment read with the answer.
+def is-acted-on [state: record, order: int]: nothing -> bool {
+  $state.dispatches ++ $state.followups ++ (other-notes $state) | any {|entry| $entry.order > $order }
+}
+
+# What the owner said on the newest ask, as the lead has read it: up to the mark `seen`, which
+# `next` printed with it. None without a mark, on an answer that stands by itself, or once those
+# words were acted on. Words that the lead has not read end the script.
+def read-words [state: record, seen: any]: nothing -> list<any> {
   let ask = $state.asks | last
-  let buttons = if $ask.answer? == null { [] } else { buttons-of $ask }
-  if ($buttons | is-empty) or $ask.answer.text in $buttons { return null }
-  let is_acted_on = $state.dispatches ++ $state.followups ++ $state.notes | any {|entry| $entry.order > $ask.answer.order }
-  if not $is_acted_on { $ask.answer.text }
+  if $seen == null or $ask.answer? == null or (is-standing-answer $ask) { return [] }
+  refuse-newer-words $state $seen
+  if (is-acted-on $state $seen) { [] } else { newest-words $state }
 }
 
-# Whether typed words are a button of their ask that does not refuse, apart from their case and
-# the spaces around them.
-def is-typed-option [ask: record, words: string]: nothing -> bool {
-  let options = buttons-of $ask | where $it not-in $REFUSALS | each { lowercase }
-  ($words | str trim | lowercase) in $options
+# What a refusal to close a job adds when the newest ask holds words of the owner's, still to be
+# acted on, that came without their mark.
+def missing-mark [state: record, seen: any]: nothing -> string {
+  let said = newest-words $state
+  if $seen != null or $said == [] or (is-acted-on $state ($said | last).order) { return "" }
+  let is_button_alone = ($said | length) == 1 and not (is-own-words ($state.asks | last))
+  if $is_button_alone { "" } else { "; the owner's words need --seen <n>" }
 }
 
-# Why a job may be closed as abandoned, or null. Whether the owner's own words ask for the end
-# of the job is for the lead to read.
-def abandon-ground [context: record, state: record]: nothing -> any {
+# Why a job may be closed as abandoned, or null. `said` is what the lead has read of the owner's
+# words on the newest ask: whether they ask for the end of the job is for the lead to say.
+def abandon-ground [context: record, state: record, --said: list<any>]: nothing -> any {
   let refusal = $state.refusals | last
   if $refusal != null { return $"My owner answered: ($refusal.text)" }
-  let words = last-words $state
-  if $words != null and not (is-typed-option ($state.asks | last) $words) { return $"My owner answered: ($words | one-line | shortened 200)" }
+  if $said != [] { return $"My owner answered: ($said | get text | str join ' ' | one-line | shortened 200)" }
   if $state.pr != null and (read-pr-state $context $state.pr.url) == "CLOSED" { return "The pull request was closed." }
   let rows = (read-repo $context $state.repo $state.login).policy
   if $rows.excluded { return $"The policy excludes the repo: ($rows.reason)" }
@@ -2821,13 +2905,14 @@ def look-words [context: record, state: record]: nothing -> list<string> {
 # Ends a job: its workers, its reminders, its reviewer's branch, its worktrees unless it was
 # abandoned, and its item, unless an earlier run closed that already. `--issue` is for the ask
 # `no-change` alone, whose options neither approve nor merge anything: there the owner's own words
-# may choose one.
+# may choose one. `--seen` goes with a close that the lead decided on the owner's words.
 def "main close" [
   --item: int
   --merged
   --abandoned
   --answered
   --issue: string  # What the owner's own words say to do with the issue: close or keep. With --answered.
+  --seen: int  # The `seen` that next printed with the owner's words. With --answered or --abandoned.
   --identity: path = "~/.local/bin/agent-identity"  # The script that prints the agent's identity.
   --orca: path = "orca", --gh: path = "gh", --state: path, --dry-run
 ] {
@@ -2835,9 +2920,12 @@ def "main close" [
   let ways = {merged: $merged, abandoned: $abandoned, answered: $answered} | items {|way, is_asked| if $is_asked { $way } } | compact
   if ($ways | length) != 1 { misuse "close takes one of --merged, --abandoned and --answered." }
   if $issue != null and (not $answered or $issue not-in [close keep]) { misuse "--issue takes close or keep, beside --answered." }
+  if $seen != null and $merged { misuse "--seen goes with --answered or --abandoned." }
   run-command {||
     let context = open-context {orca: $orca, gh: $gh, state: $state, dry_run: $dry_run}
     let job = read-own-job $context $item
+    let said = read-words $job $seen
+    let hint = missing-mark $job $seen
     mut issue_end: any = null
     let notes = if $merged {
       if $job.pr == null or (read-pr-state $context $job.pr.url) != "MERGED" {
@@ -2850,11 +2938,30 @@ def "main close" [
       if $job.pr != null {
         stop 6 {refused: "a pull request is recorded"} $"The pull request ($job.pr.url) is recorded, so the job is not over."
       }
-      let is_answered = if $issue == null { is-answered-job $job } else {
-        ($job.asks | last).code? == "no-change" and (last-words $job) != null
+
+      # Without the mark this goes by the option alone, so no more words may belong to it.
+      let ask = $job.asks | last
+      let is_ending = $ask.answer? != null and (is-answered-done $ask)
+      if $is_ending and $seen == null and not (is-acted-on $job $ask.answer.order) {
+        refuse-newer-words $job $ask.answer.order --hint $hint
+      }
+
+      # An option that ends the job does so whatever a worker reports. Words are about the answer
+      # that the owner saw.
+      let is_pressed = $said != [] and $is_ending and $issue == null
+      let is_worded = $said != [] and not $is_pressed
+      let is_consult = $ask.code? == "consult" and $job.kind == "consult"
+      if $is_worded and $is_consult and (is-report-due $job) {
+        stop 6 {refused: "an answer is under way"} "The worker's next answer is still to come."
+      }
+      if $is_worded and ($job.reports | last | get -o order | default (-1)) > ($said | last).order {
+        stop 6 {refused: "a newer answer"} "A report came after the owner's words, and the owner has not seen it."
+      }
+      let is_answered = if $issue != null { $is_worded and $ask.code? == "no-change" } else {
+        (is-answered-job $job) or $is_pressed or ($is_worded and $is_consult)
       }
       if not $is_answered {
-        stop 6 {refused: "nothing says the job is answered"} "Nothing says the job is answered."
+        stop 6 {refused: "nothing says the job is answered"} $"Nothing says the job is answered($hint)."
       }
       let ended = (end-workers $context $job) ++ (clear-reminders $context $job)
 
@@ -2883,9 +2990,9 @@ def "main close" [
       # The ask has shown the owner what the planner found.
       if ($job.asks | last).code? == "no-change" { $notes } else { [...$found $no_change ...$notes] | compact }
     } else {
-      let ground = abandon-ground $context $job
+      let ground = abandon-ground $context $job --said $said
       if $ground == null {
-        stop 6 {refused: "nothing says the job is abandoned"} "Nothing says the job is abandoned."
+        stop 6 {refused: "nothing says the job is abandoned"} $"Nothing says the job is abandoned($hint)."
       }
       abandon-job $context $job $ground
     }

@@ -1484,6 +1484,17 @@ def digest-cases []: nothing -> list<any> {
       let kept = open $"($run.state)/upkeep/digest.json"
       assert equal [$kept.consecutive_errors $kept.weekly_hold $kept.red $kept.digest_at] [0 false [] (time-text $TUESDAY)]
     }}
+    {name: "digest: a consult is in flight or closed like any job, and merges nothing", run: {||
+      let consult = "FACTORY job repo=octo-dev/widgets issue=none login=octo-dev previous=none kind=consult"
+      let closed = {"7": {closed_at: ($MONDAY - 1day), texts: [$consult "FACTORY closed how=answered"]}}
+      let last = {"upkeep/digest.json": {digest_at: (time-text ($MONDAY - 3day))}}
+      let run = run-digest [digest "--dry-run" "--now" (time-text $MONDAY)] {
+        answers: (digest-answers {"9": {texts: [$consult]}} $closed), state_files: $last
+      }
+      assert equal ($run.printed.0.lines | first 2) [
+        "In flight: item 9 (octo-dev/widgets)." "This week: 1 jobs closed, 0 merged, no merge ask, 0 fix rounds, 0 asks raised."
+      ] $run.stderr
+    }}
     {name: "digest: without --now, digest_at is taken after the reads", run: {||
       let run = run-detect [digest] {answers: (digest-answers)}
       assert equal $run.exit_code 0 $run.stderr
@@ -1879,6 +1890,15 @@ def usage-cases []: nothing -> list<any> {
       ]
       assert equal (steps-of $rethought) $expected
       assert equal (steps-of ($rethought | insert notes [{order: 11}])) $expected
+    }}
+    {name: "job-steps, usage-lines: a consult is its planner's work, with no build and no review", run: {||
+      let consult = usage-job 1 {
+        kind: consult, dispatches: [(usage-start 1 ctx_1 {role: plan, row: job})], followups: [(usage-followup 5 1 owner)]
+        reports: [(usage-report 2 ctx_1 1 {role: plan}) (usage-report 6 ctx_1 1 {role: plan})]
+      }
+      assert equal (steps-of $consult) ["1 plan first 2" "1 plan owner 6"]
+      let rows = [(usage-response 1 1.5 300) (usage-response 1 5.5 100)]
+      assert equal (usage-lines [$consult] {rows: $rows, lead_rows: [], snapshot: $snapshot} | first) "Usage by role: plan 100%."
     }}
     {name: "job-steps: an investigation is a part of its own", run: {||
       let job = usage-job 1 {

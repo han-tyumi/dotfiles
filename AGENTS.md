@@ -365,6 +365,16 @@ worktrees, and brings you each finished pull request to approve or to merge your
   To try or confirm something already built is a job too: the planner tries it where that is
   safe and says what it could not try. When nothing needs changing, a typed request ends with
   that answer, and an issue's item asks once whether to close the issue.
+- **Asking a question** — ask for an answer and no change ("ask the planner whether …", "plan X,
+  change nothing") and a planner, or for a "why" the investigator, looks into it and changes
+  nothing. The answer comes on the job's item, with the plan or the evidence below it. Ask
+  further there in your own words and a new answer comes, for `max_consult_rounds` rounds before
+  you are asked for more. `Done` ends the job. `Build it`, which is there when the answer
+  proposes a change, makes it an ordinary job with the answer as its plan. Your own words count
+  like either button when they say no more than that. What you write after either, before the bot
+  has acted, decides: thanks change nothing, "never mind" stops the job, and anything more is a
+  further question. Nothing of the answer is posted on GitHub, and an issue that you ask about
+  stays as it is.
 - **Asking what there is to do** — ask the bot in its Home chat ("what is there to do?") and it
   lists the open issues it could start, five for each repo, bugs first, with a count of what
   else is open. Name a repo to see more of it, also one that has not joined. Answer "start 2

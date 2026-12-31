@@ -34,7 +34,7 @@ Only on the item this chat owns: I never raise an ask on, or set the status of, 
 
 | Orca says | Do |
 |---|---|
-| The dispatch is closed as failed | `nu ~/.config/orca-factory/factory.nu start --item <item> --role <role> --retry-of <dispatch>` (the script picks the row and spends the job's one escalation) |
+| The dispatch is closed as failed | `nu ~/.config/orca-factory/factory.nu start --item <item> --role <role> --retry-of <dispatch>` (the script picks the row, and may spend the job's one escalation) |
 | The dispatch is still open, or a message restarts it. "Worker stopped without reporting" is this case: the worker ended its turn with no `worker_done`, and Orca says so once and never again | `nu ~/.config/orca-factory/factory.nu followup --item <item> --kind nudge --to <role>` |
 | It is gone, may still be running, may not have been submitted, or anything else | `orca orchestration worker-show --dispatch <id> --json`, put its `state` word in a `DECISION:` comment, start nothing, `ask --code lost-contact` |
 

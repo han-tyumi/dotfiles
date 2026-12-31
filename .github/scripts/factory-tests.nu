@@ -113,13 +113,22 @@ def usual-question [code: any, fields: string]: nothing -> string {
   }
 }
 
+# The buttons of an ask, the recommended one first.
+def usual-buttons [code: any]: nothing -> list<string> {
+  match $code {
+    "consult" => [Done "Build it"]
+    "no-change" => ["Close the issue" "Keep it open"]
+    _ => [Yes Stop]
+  }
+}
+
 # Builds an item record. A step is a `FACTORY` comment by the job's chat as a string, or
 # a record: {ask: <code or null>, fields}, {answer: <text>}, {note: <an owner's plain
 # comment>}, {moved: true} (a status move that ends an ask), {taken_by: <chat>},
 # {sweep: <text>} or {text, chat, actor}, whose `answering: true` makes it an answer to the
 # open ask. An ask's `chat` names another chat that raised it, and its `question` replaces
-# the usual one. An answer's `asks_ago` names the ask it is for, open or not: 0 for the
-# newest, 1 for the one before.
+# the usual one, as its `buttons` do the usual ones. An answer's `asks_ago` names the ask it
+# is for, open or not: 0 for the newest, 1 for the one before.
 #
 # Events are a minute apart. Every dispatch has a link, `completed` unless `states`
 # names another state for it, and what its worker sent once it has settled: the header of
@@ -136,9 +145,11 @@ def build-item [steps: list<any>, --states: record = {}, --extra: record = {}]: 
       let asking_chat = $step.chat? | default $chat
       $question = $"e($events | length)"
       let asked = $step.question? | default (usual-question $step.ask ($step.fields? | default ""))
-      let shown = $"($step.context? | default 'Done means: The parser reads an empty list.')\n\n($asked)\n   - Yes \(recommended)\n   - Stop"
+      let buttons = $step.buttons? | default (usual-buttons $step.ask)
+      let listed = [$"($buttons.0) \(recommended)" ...($buttons | skip 1)] | each {|button| $"\n   - ($button)" } | str join
+      let shown = $"($step.context? | default 'Done means: The parser reads an empty list.')\n\n($asked)($listed)"
       $events = ($events | append [
-        {kind: commented, actor: bot, chat: $asking_chat, text: $shown, ask: true, prompt: $asked}
+        {kind: commented, actor: bot, chat: $asking_chat, text: $shown, ask: true, prompt: $asked, buttons: $buttons}
         {kind: status, actor: bot, chat: $asking_chat}
       ])
       if $step.ask != null {
@@ -174,7 +185,7 @@ def build-item [steps: list<any>, --states: record = {}, --extra: record = {}]: 
   let events = $events | enumerate | each {|entry|
     {
       id: $"e($entry.index)", at: ($START + ($entry.index * 1min)), chat: null, text: null, ask: false
-      prompt: null, answers: null, cause: null
+      prompt: null, buttons: [], answers: null, cause: null
     }
     | merge $entry.item
     | insert plain {|event| $event.kind == "commented" and not $event.ask and $event.answers == null }
@@ -538,6 +549,76 @@ def text-cases []: nothing -> list<any> {
     if $case.start == null { assert equal $text null } else { assert ($text starts-with $case.start) }
   }
 
+  let cut_here = "\n\n**Cut here: the answer is too long for the item.** The attached report has the rest."
+  let answers = [
+    [name detail limit expected];
+    ["what the heading Answer holds comes first, without the heading" "Check: read.\n\n## Answer\nKeep it.\n\nIt works.\n\n## Steps\n1. Nothing." 500 "Keep it.\n\nIt works.\n\nCheck: read.\n\n## Steps\n1. Nothing."]
+    ["a smaller heading stays inside the answer" "## Answer\nKeep it.\n#### Why\nIt works.\n## Steps\nNone." 500 "Keep it.\n#### Why\nIt works.\n\n## Steps\nNone."]
+    ["a detail without the heading stands as it is" "## Scope\nThe parser.\n\n## Steps\n1. Mend it." 500 "## Scope\nThe parser.\n\n## Steps\n1. Mend it."]
+    ["as long as the limit" "## Answer\n12345\n7890" 10 "12345\n7890"]
+    ["one character more, cut after a whole line" "## Answer\n12345\n78901" 10 $"12345($cut_here)"]
+    ["a code block that the cut would leave open" "## Answer\n```\none\ntwo\nthree\n```" 12 $"```\none\ntwo\n```($cut_here)"]
+    ["a code block that ended before the cut" "## Answer\n```\none\n```\nfour five six" 14 $"```\none\n```($cut_here)"]
+    ["a first line longer than the limit" "## Answer\none two three four" 10 $"one two…($cut_here)"]
+    ["a block of tildes that the cut would leave open" "## Answer\n~~~sh\none\ntwo\nthree\n~~~" 14 $"~~~sh\none\ntwo\n~~~($cut_here)"]
+    ["a longer fence that holds a shorter one, cut" "## Answer\n````\n```\none\n```\ntwo" 17 $"````\n```\none\n```\n````($cut_here)"]
+    ["a comment in a code block does not end the answer" "## Answer\nRun:\n```sh\n# install\nmake\n```\nThen look.\n\n## Steps\nNone." 500 "Run:\n```sh\n# install\nmake\n```\nThen look.\n\n## Steps\nNone."]
+    ["a comment between tildes does not end it" "## Answer\n~~~\n# install\n```\n# make\n~~~\n## Steps\nNone." 500 "~~~\n# install\n```\n# make\n~~~\n\n## Steps\nNone."]
+    ["a heading Answer in a code block is none" "```md\n## Answer\nNo.\n```\n## Answer\nYes." 500 "Yes.\n\n```md\n## Answer\nNo.\n```"]
+    ["three backticks around words on one line begin no block" "## Answer\n```make``` it.\n## Steps\nNone." 500 "```make``` it.\n\n## Steps\nNone."]
+    ["a block that the report leaves open" "## Answer\n```\n# install" 500 "```\n# install\n```"]
+    ["marks with words after them end no block" "## Answer\n```\n```sh\n# make\n```\n## Steps\nNone." 500 "```\n```sh\n# make\n```\n\n## Steps\nNone."]
+    ["a block that begins on a list's line" "## Answer\n1. ```sh\n   # make\n   ```\n2. Then look.\n\n## Scope\nThe parser." 500 "1. ```sh\n   # make\n   ```\n2. Then look.\n\n## Scope\nThe parser."]
+    ["such a block before the heading Answer" "## Scope\n- ```sh\n  make\n  ```\n\n## Answer\nYes." 500 "Yes.\n\n## Scope\n- ```sh\n  make\n  ```"]
+    ["such a block that ends at the margin" "## Answer\n* ~~~\n  make\n~~~\n## Scope\nNone." 500 "* ~~~\n  make\n~~~\n\n## Scope\nNone."]
+    ["such a block that the cut would leave open" "## Answer\n10. ```\n    one\n    two\n    ```" 16 $"10. ```\n    one\n    ```($cut_here)"]
+    ["such a block, further in, that the report leaves open" "## Answer\n100. ```\n     one" 500 "100. ```\n     one\n     ```"]
+    ["a block in a quote" "## Answer\n> ```\n> # make\n> ```\n## Scope\nNone." 500 "> ```\n> # make\n> ```\n\n## Scope\nNone."]
+    ["a block in a quote that the cut would leave open" "## Answer\n> - ```\n>   one\n>   two\n>   ```" 16 $"> - ```\n>   one\n>   ```($cut_here)"]
+    ["marks four spaces in are text" "## Answer\nType:\n\n    ```\n\n## Steps\n```\nmake\n```" 500 "Type:\n\n    ```\n\n## Steps\n```\nmake\n```"]
+    ["marks a tab in are text" "## Answer\nType:\n\n\t```\n\n## Steps\nNone." 500 "Type:\n\n\t```\n\n## Steps\nNone."]
+    ["a block four spaces in, under a list's line" "## Answer\n1. Run:\n\n    ```\n   ## make\n    ```\n## Steps\nNone." 500 "1. Run:\n\n    ```\n   ## make\n    ```\n\n## Steps\nNone."]
+    ["marks further in than a list's text are text" "## Answer\n1. Run:\n\n       ```\n\n## Steps\nNone." 500 "1. Run:\n\n       ```\n\n## Steps\nNone."]
+    ["and so are marks that far into a quote, cut" "## Answer\n>      ```\n> one\n> two" 18 $">      ```\n> one($cut_here)"]
+    ["marks four spaces in after a list are text" "## Answer\n- Run.\n\nType:\n\n    ```\n\n## Steps\nNone." 500 "- Run.\n\nType:\n\n    ```\n\n## Steps\nNone."]
+    ["an open block in a quote ends with the quote" "## Context\n> ```\n> err\n\n## Answer\nYes." 500 "Yes.\n\n## Context\n> ```\n> err"]
+    ["one in a quote in a quote ends with the inner one" "## Context\n> > ```\n> > err\n> Then:\n\n## Answer\nYes." 500 "Yes.\n\n## Context\n> > ```\n> > err\n> Then:"]
+    ["marks outside of the quote begin a block of their own" "## Context\n> ```\n> err\n```\n## Answer\nNo.\n```\n## Answer\nYes." 500 "Yes.\n\n## Context\n> ```\n> err\n```\n## Answer\nNo.\n```"]
+    ["marks in a quote do not end a block outside of it" "## Answer\n```\n> ```\n# make\n```\n## Steps\nNone." 500 "```\n> ```\n# make\n```\n\n## Steps\nNone."]
+    ["an open block in a list's item ends with the item" "## Context\n- ```\n  err\n\n  more\n\n## Answer\nYes.\n\n## Steps\n- ```\n  make\n  ```" 500 "Yes.\n\n## Context\n- ```\n  err\n\n  more\n\n## Steps\n- ```\n  make\n  ```"]
+    ["one under the item's first line does as well" "## Context\n1. Run:\n   ```\n   err\n2. Then look.\n\n## Answer\nYes." 500 "Yes.\n\n## Context\n1. Run:\n   ```\n   err\n2. Then look."]
+    ["one in a quote in a quote, cut" "## Answer\n> > ```\n> > one\n> > two" 17 $"> > ```\n> > one\n> > ```($cut_here)"]
+    ["one with no line of its own in the item" "## Context\n- ```\n## Answer\nYes." 500 "Yes.\n\n## Context\n- ```"]
+    ["an open block that ended with its item, cut after it" "## Answer\n- ```\n  one\n- two\n- three" 18 $"- ```\n  one\n- two($cut_here)"]
+    ["a block after a list is not a part of it" "## Answer\n- Run:\n\n```\n# make\n```\n## Steps\nNone." 500 "- Run:\n\n```\n# make\n```\n\n## Steps\nNone."]
+    ["a list's marks inside a block do not end it" "## Answer\n```\n- ```\n# make\n```\n## Steps\nNone." 500 "```\n- ```\n# make\n```\n\n## Steps\nNone."]
+    ["a block with an empty line in a list's item, cut after it" "## Answer\n- ```\n  one\n\n  two\n  three\n  ```" 20 $"- ```\n  one\n\n  two\n  ```($cut_here)"]
+    ["such a block, cut" "## Answer\n1. Run:\n\n    ```\n    one\n    two\n    ```" 27 $"1. Run:\n\n    ```\n    one\n    ```($cut_here)"]
+    ["marks four spaces into a block do not end it" "## Answer\n```\n    ```\n# make\n```\n## Steps\nNone." 500 "```\n    ```\n# make\n```\n\n## Steps\nNone."]
+    ["unless nothing else does" "## Answer\n```\nmake\n    ```\n## Steps\nNone." 500 "```\nmake\n    ```\n\n## Steps\nNone."]
+  ] | each-case "answer-text" {|case|
+    for header_end in ["\n\n" "\n"] {
+      let report = $"FACTORY-REPORT v1\nRole: plan\nNext: Read it.($header_end)($case.detail)\n"
+      assert equal (answer-text $report $case.limit) $case.expected $"after ($header_end | to json)"
+    }
+  }
+
+  let headers = [
+    [name header detail expected];
+    ["an empty line inside the first block" "Next: Read it." "```\none\n\ntwo\n```" "```\none\n\ntwo\n```"]
+    ["a paragraph right after the header" "Next: Read it." "Keep the parser as it is.\n\nThe lexer is separate." "Keep the parser as it is.\n\nThe lexer is separate."]
+    ["a list right after it, then a heading" "Next: Read it." "**Answer:** keep it.\n- a\n- b\n\n## Scope\nThe parser." "**Answer:** keep it.\n- a\n- b\n\n## Scope\nThe parser."]
+    ["a detail that begins like a header" "Next: Read it." "\nFix: swap the loop.\n\nThen look." "Fix: swap the loop.\n\nThen look."]
+    ["the second half of a header's line is shown" "Next: Read it\nto the end." "\nKeep it." "to the end.\n\nKeep it."]
+    ["it stands below what the heading Answer holds" "Next: Read it\nto the end." "## Answer\nKeep it." "Keep it.\n\nto the end."]
+    ["no detail" "Next: Read it." "" ""]
+    ["a name that is not known, between two that are" "Session: abc\nConfidence: high\nTest-run: none\nOpen points: none\nRecommend: standard\nSlices: none\nNext: Read it." "\nKeep it." "Keep it."]
+    ["a line with an unknown name right after it" "Next: Read it." "Note: the lexer is separate.\n\nKeep it." "Note: the lexer is separate.\n\nKeep it."]
+    ["a sentence with a colon ends it" "Next: Read it." "Keep the old parser: it works.\nFix: none." "Keep the old parser: it works.\nFix: none."]
+  ] | each-case "answer-text header" {|case|
+    assert equal (answer-text $"FACTORY-REPORT v1\nRole: plan\n($case.header)\n($case.detail)\n" 500) $case.expected
+  }
+
   let kinds = [
     [name title labels flag expected];
     ["the marker ci-red" "[factory:ci-red] main red" [] null ci-red]
@@ -593,7 +674,21 @@ def text-cases []: nothing -> list<any> {
     assert ((error-of {|| check-task $"Mend the parser\n($case.line)\nGoal: it works" }) != null)
   }
 
-  $finishing ++ $kinds ++ $globs ++ $checks ++ $task_starts ++ [
+  $finishing ++ $answers ++ $headers ++ $kinds ++ $globs ++ $checks ++ $task_starts ++ [
+    {name: "answer-text: the time a report takes grows with its length alone", run: {||
+      let step = "- ```sh\n  make\n  ```\n\n```\none\ntwo\n```\n"
+      let report_of = {|blocks| $"FACTORY-REPORT v1\nNext: Read it.\n\n('' | fill --character $step --width $blocks)\n## Answer\nYes." }
+      let long = do $report_of 160
+      let short = do $report_of 40
+      assert (answer-text $long 100000 | str starts-with "Yes.\n\n- ```sh")
+
+      # Four short reports are as many lines as the long one. A busy machine may slow one try.
+      let is_even = [1 2 3] | any {|_|
+        let parts = timeit { for _ in 1..4 { answer-text $short 100000 } }
+        (timeit { answer-text $long 100000 }) < $parts * 2
+      }
+      assert $is_even
+    }}
     {name: "check-task: an ordinary task passes", run: {||
       check-task "Mend the parser\nGoal: it works, see Lenses: and --- inside a line\nDone means: it reads"
     }}
@@ -1222,6 +1317,10 @@ const REPLAYED = [
 ]
 const NOTE = "note n=1 path=C:/notes/1.md"
 const IMPLEMENTING = [$JOB "dispatch k=1 role=implement row=standard"]
+const BLOCKED_JOB = [...$IMPLEMENTING $BLOCKED]
+
+# An ask that the lead worded itself, answered with an option that ends the job.
+const TAKEN_OVER = [{ask: null, buttons: ["I will do it" Stop]} {answer: "I will do it"}]
 
 # The answers for the fixture's default head, whose workflow `CI` failed long ago, in place of the
 # sweep's answer of no runs.
@@ -1240,10 +1339,14 @@ const EPIC = [$JOB "dispatch k=1 role=plan row=epic"]
 const ISSUE_JOB = "job repo=octo-dev/widgets issue=https://github.com/octo-dev/widgets/issues/5 login=octo-dev previous=none kind=change"
 const UNCHANGED = "report k=1 role=plan path=C:/work/1-plan.md recommend=none slices=0"
 const UNCHANGED_ISSUE = [$ISSUE_JOB "dispatch k=1 role=plan row=job" $UNCHANGED]
-const ISSUE_QUESTION = "Close it?\n   - Close the issue\n   - Keep it open"
 const INVESTIGATING = [$JOB "dispatch k=1 role=investigate row=any"]
 const NOT_FIXED = "report k=1 role=investigate path=C:/work/1-investigate.md recommend=routine fix=no"
 const CONSULTED = [$CONSULT "dispatch k=1 role=plan row=job" $PLAN]
+const NOTHING_TO_BUILD = [$CONSULT "dispatch k=1 role=plan row=job" $UNCHANGED]
+const INVESTIGATED_CONSULT = [$CONSULT "dispatch k=1 role=investigate row=any" $NOT_FIXED]
+const FIXABLE = "report k=1 role=investigate path=C:/work/1-investigate.md recommend=routine fix=yes"
+const FIXABLE_CONSULT = [$CONSULT "dispatch k=1 role=investigate row=any" $FIXABLE]
+const BUILT_CONSULT = [...$CONSULTED "kind kind=change"]
 const RECLASSIFIED = "report k=1 role=implement class=RECLASSIFY%20complex"
 const ESCALATED = ["escalation k=2 fail=model" "dispatch k=2 role=implement row=complex"]
 const FIXING = "followup n=1 kind=fix to=implement k=1"
@@ -1258,9 +1361,10 @@ const ROUTINE = [$JOB "dispatch k=1 role=implement row=routine" $PR $DONE]
 # The fields every `classify` and `start` action carries beside its own.
 const COMMON_FIELDS = [kind done_means source pr previous_pr]
 
-# An action without the common fields, and without a hint when it has none.
+# An action without the common fields, without a hint when it has none, and without the mark of
+# how far the owner's words go, which has cases of its own.
 def own-fields []: record -> record {
-  let action = $in
+  let action = $in | reject --optional seen
   let action = if $action.action in [classify start] { $action | reject ...$COMMON_FIELDS } else { $action }
   if "hint" in $action and $action.hint == null { $action | reject hint } else { $action }
 }
@@ -1274,6 +1378,12 @@ def action-cases [group: string]: list<any> -> list<any> {
 # An ask with the owner's answer to it.
 def asked [code: any, answer: string, fields: string = ""]: nothing -> list<any> {
   [{ask: $code, fields: $fields} {answer: $answer}]
+}
+
+# The mark of a lead that has read all that the owner wrote in these steps, as `next` prints it.
+def read-mark [steps: list<any>]: nothing -> int {
+  let state = build-state $steps
+  ($state.asks.answer? | compact) ++ $state.other_words | get order | append 0 | math max
 }
 
 # The links of a job, with changes to the link of one dispatch.
@@ -1613,17 +1723,34 @@ def answer-cases []: nothing -> list<any> {
     ["words on blocked, by an epic without slices" [...$EPIC $PLAN ...(asked blocked "Cut it by module")] $answered {action: owner-answered, answer: "Cut it by module", code: blocked}]
     ["those words, saved as a note" [...$EPIC $PLAN ...(asked blocked "Cut it by module") $NOTE] {} {action: start, role: plan, row: epic}]
     ["I will do it on blocked" [...$IMPLEMENTING $BLOCKED ...(asked blocked "I will do it")] $answered {action: close, how: answered}]
-    ["words on a consult" [...$CONSULTED ...(asked consult "Why not both?")] $answered {action: owner-answered, answer: "Why not both?", code: consult}]
+    ["words on a consult" [...$CONSULTED ...(asked consult "Why not both?")] $answered {action: owner-answered, answer: "Why not both?", code: consult, buildable: true}]
+    ["words on a consult with nothing to build" [...$NOTHING_TO_BUILD ...(asked consult "Yes, build it")] $answered {action: owner-answered, answer: "Yes, build it", code: consult}]
+    ["words on a consult, and more after them" [...$CONSULTED ...(asked consult "Yes, build it") {note: "And the lexer."}] $answered {action: owner-answered, answer: "Yes, build it\n\nAnd the lexer.", code: consult, buildable: true}]
+    ["words on a consult, and more before them" [...$CONSULTED {ask: consult} {note: "And the lexer."} {answer: "Yes, build it"}] $answered {action: owner-answered, answer: "Yes, build it", code: consult, buildable: true}]
+    ["Build it on a consult, and words after it" [...$CONSULTED ...(asked consult "Build it") {note: "Wait."} {note: "Not yet."}] $answered {action: owner-answered, answer: "Build it\n\nWait.\n\nNot yet.", code: consult, buildable: true}]
+    ["Done on a consult, and words after it" [...$CONSULTED ...(asked consult Done) {note: "And the lexer?"}] $answered {action: owner-answered, answer: "Done\n\nAnd the lexer?", code: consult, buildable: true}]
+    ["Done on a consult, and words before it" [...$CONSULTED {ask: consult} {note: "And the lexer?"} {answer: Done}] $answered {action: close, how: answered}]
+    ["I will do it, and words after it" [...$BLOCKED_JOB ...$TAKEN_OVER {note: "Leave the branch as it is."}] $answered {action: close, how: answered}]
+    ["I will do it, typed, and words after it" [...$BLOCKED_JOB ...(asked blocked "I will do it") {note: "Not now."}] $answered {action: owner-answered, answer: "I will do it\n\nNot now.", code: blocked}]
+    ["Close the issue, and words after it" [...$UNCHANGED_ISSUE ...(asked no-change "Close the issue") {note: "Wait."}] $answered {action: close, how: answered}]
+    ["Keep it open, and words after it" [...$UNCHANGED_ISSUE ...(asked no-change "Keep it open") {note: "Thanks!"}] $answered {action: close, how: answered}]
+    ["an option of the lead's own ask, and words after it" [...$PASSED ...(asked null Yes) {note: "But only the first line."}] $answered {action: owner-answered, question: $LEAD_QUESTION, answer: Yes}]
+    ["a refusal, and words after it" [...$PASSED ...(asked merge "Do not merge") {note: "Thanks."}] $answered $abandoned]
+    ["words on another ask, and more after them" [...$PASSED ...(asked merge-refused "Hm") {note: "Look again."}] $answered {action: owner-answered, answer: "Hm\n\nLook again.", code: merge-refused}]
+    ["Stop on a consult, which has no such button" [...$CONSULTED ...(asked consult Stop)] $answered $abandoned]
     ["words on a consult, saved as a note" [...$CONSULTED ...(asked consult "Why not both?") $NOTE] {} {action: followup, to: plan, kind: owner}]
     ["a consult's fourth round" [...$CONSULTED ...$rounds "note n=4 path=4.md"] {} {action: ask, code: budget, cap: consult}]
     ["Land anyway on a merge is words" [...$PASSED ...(asked merge "Land anyway")] $titled {action: owner-answered, answer: "Land anyway", code: merge}]
     ["words on a budget" [...$PASSED ...$waits ...(asked budget "Hm" cap=waits)] $answered {action: owner-answered, answer: "Hm", code: budget}]
     ["words on the lead's own ask" [...$PASSED ...(asked null Red)] $answered {action: owner-answered, question: $LEAD_QUESTION, answer: Red}]
+    ["words on the lead's own ask, and more after them" [...$PASSED ...(asked null Red) {note: "Or blue."}] $answered {action: owner-answered, question: $LEAD_QUESTION, answer: "Red\n\nOr blue."}]
     ["Build it on the lead's own ask is words" [...$PASSED ...(asked null "Build it")] $answered {action: owner-answered, question: $LEAD_QUESTION, answer: "Build it"}]
     ["an answer that was acted on" [...$PASSED ...(asked block Stop) "wait n=1"] $answered {action: land}]
     ["an answer without the flag" [...$PASSED ...(asked block Stop)] {} {action: land}]
     ["Build it on a consult's plan" [...$CONSULTED ...$built] $answered $redefined]
-    ["Build it on a consult's investigation" [$CONSULT ...($INVESTIGATING | skip 1) $NOT_FIXED ...$built] $answered {action: start, role: implement, row: routine, redefine: true, hint: "C:/work/1-investigate.md"}]
+    ["Build it, typed where the plan has nothing to build" [...$NOTHING_TO_BUILD ...(asked consult "Build it")] $answered {action: owner-answered, answer: "Build it", code: consult}]
+    ["Build it, typed where the investigation asks for no fix" [...$INVESTIGATED_CONSULT ...(asked consult "Build it")] $answered {action: owner-answered, answer: "Build it", code: consult}]
+    ["Build it on a consult's investigation" [...$FIXABLE_CONSULT ...$built] $answered {action: start, role: implement, row: routine, redefine: true, hint: "C:/work/1-investigate.md"}]
     ["a RECLASSIFY after Build it" [...$CONSULTED ...$built "dispatch k=2 role=implement row=standard" ($RECLASSIFIED | str replace "k=1" "k=2")] {} {action: start, role: implement, row: complex}]
     ["an escalation after Build it" [...$CONSULTED ...$built "dispatch k=2 role=implement row=standard" ($BLOCKED | str replace "k=1" "k=2")] {} {action: start, role: implement, escalate: true}]
     ["a waiver for an older head" [$JOB "dispatch k=1 role=implement row=standard" $PR "dispatch k=2 role=review row=deep" $"($PASS) sha=($NEW_SHA)" ...(asked dod "Land anyway" $"($at_head)title")] ($titled | update pr {title: "Nope", head: $NEW_SHA}) {action: followup, to: implement, kind: dod}]
@@ -1793,6 +1920,7 @@ def start-cases []: nothing -> list<any> {
   let spent = 1..8 | each {|k| $"dispatch k=($k) role=implement row=standard" }
   let held = {at: $START, used: 97, resets_at: ($START + 1day), points: []}
   let open_gate = {weekly: null, fable_weekly: {at: $START, used: 10, resets_at: null, points: []}, series: []}
+  let redefining = {|done_means| {facts: {task: $"Mend it.\nDone means: ($done_means)", done_means: $done_means}} }
   let refusals = [
     [name steps flags options expected];
     ["the dispatches are spent" [$JOB ...$spent] $first_start {} {exit: 3, cap: dispatches}]
@@ -1800,6 +1928,13 @@ def start-cases []: nothing -> list<any> {
     ["no row" [$JOB] {role: implement} {} {exit: 2}]
     ["an unknown row" [$JOB] {role: implement, row: epic} {} {exit: 2}]
     ["a done-means that nothing asked for" [$JOB] $first_start {facts: {done_means: "It works."}} {exit: 2}]
+    ["a built consult without its done-means" $BUILT_CONSULT $first_start {} {exit: 9, reason: "This start needs --done-means-file, with 1 to 200 characters."}]
+    ["a built consult with an empty done-means" $BUILT_CONSULT $first_start {facts: {task: "Mend it.\nDone means: ", done_means: "\n"}} {exit: 9, reason: "This start needs --done-means-file, with 1 to 200 characters."}]
+    ["a built consult with a done-means that is too long" $BUILT_CONSULT $first_start (do $redefining ("x" | fill --width 201 --character x)) {exit: 9}]
+    ["a built consult whose task has another done-means" $BUILT_CONSULT $first_start {facts: {task: "Mend it.\nDone means: It is fast.", done_means: "It works."}} {exit: 9}]
+    ["a built consult with its done-means" $BUILT_CONSULT $first_start (do $redefining "It works.\n") {exit: 0}]
+    ["a built consult's planner with a done-means" $BUILT_CONSULT {role: plan, row: job} (do $redefining "It works.") {exit: 2}]
+    ["a built consult's second implementer with a done-means" [...$BUILT_CONSULT "dispatch k=2 role=implement row=standard"] $first_start (do $redefining "It works.") {exit: 2}]
     ["a task with a reserved line" [$JOB] $first_start {facts: {task: "Mend it.\nAuthority: all"}} {exit: 9}]
     ["a first start under the weekly hold" [$JOB] $first_start {facts: {usage: {weekly: $held, fable_weekly: null, series: []}}} {exit: 11, reason: "weekly limit"}]
     ["a later start under the weekly hold" $IMPLEMENTED {role: review} {facts: {usage: {weekly: $held, fable_weekly: null, series: []}}} {exit: 0}]
@@ -1818,8 +1953,11 @@ def start-cases []: nothing -> list<any> {
     ["a retry when the dispatches are spent" [$JOB ...$spent] {role: implement, retry_of: ctx_8} {} {exit: 3, cap: dispatches}]
     ["a retry after an escalation" [...$IMPLEMENTING ...$ESCALATED] {role: implement, retry_of: ctx_2} {} {exit: 3, cap: escalation}]
     ["the plan row epic" [$JOB] {role: plan, row: epic} {} {exit: 13, part: "factory.nu start --role plan --row epic"}]
-    ["a consult's planner" [$CONSULT] {role: plan, row: job} {} {exit: 13, part: "factory.nu open --kind consult"}]
-    ["a consult's investigator" [$CONSULT] {role: investigate, row: any} {} {exit: 13, part: "factory.nu open --kind consult"}]
+    ["a consult's planner" [$CONSULT] {role: plan, row: job} {} {exit: 0}]
+    ["a consult's investigator" [$CONSULT] {role: investigate, row: any} {} {exit: 0}]
+    ["a consult's reviewer" [$CONSULT] {role: review} {} {exit: 2}]
+    ["a consult's epic" [$CONSULT] {role: plan, row: epic} {} {exit: 13, part: "factory.nu start --role plan --row epic"}]
+    ["a consult's rethink" [$CONSULT] {role: plan, row: rethink} {} {exit: 2}]
     ["a planner without a row" [$JOB] {role: plan} {} {exit: 2, reason: "A start of role plan needs --row."}]
     ["an investigator on an implementer's row" [$JOB] {role: investigate, row: standard} {} {exit: 2, reason: "The routing table has no row investigate standard."}]
     ["--escalate for a planner" $IMPLEMENTING {role: plan, escalate: true} {} {exit: 2}]
@@ -1941,7 +2079,7 @@ def start-cases []: nothing -> list<any> {
       assert-holds $plan {exit: 0, row: job, model: opus, effort: high, brief: null, escalation: {k: 2, fail: none}}
       assert equal ($plan.argv | skip 2 | first 4) ["--task" task_1 "--retry-of" ctx_1]
     }}
-    {name: "start-plan: only an implementer's brief names the plan or the investigation before it", run: {||
+    {name: "start-plan: only an implementer's brief and a consult's name the plan or the investigation before it", run: {||
       let named = {|steps, flags| (plan-of $steps $flags).brief | lines | where $it starts-with "Earlier report: " }
       let first = {role: implement, row: standard}
       assert equal (do $named $PLANNED $first) ["Earlier report: C:/work/1-plan.md"]
@@ -1958,6 +2096,11 @@ def start-cases []: nothing -> list<any> {
       assert equal (do $named $PLANNED {role: investigate, row: any}) []
       let implemented = [...$PLANNED "dispatch k=2 role=implement row=standard" $PR ($DONE | str replace k=1 k=2)]
       assert equal (do $named $implemented {role: review}) []
+
+      let planner = {role: plan, row: job}
+      assert equal (do $named [$CONSULT] $planner) []
+      assert equal (do $named $CONSULTED $planner) ["Earlier report: C:/work/1-plan.md"]
+      assert equal (do $named $INVESTIGATED_CONSULT {role: investigate, row: any}) ["Earlier report: C:/work/1-investigate.md"]
     }}
     {name: "start-plan: a plan or an investigation raises a review's row, and never lowers it", run: {||
       for worker in [["role=plan row=job" "role=plan recommend=trivial slices=0"] ["role=investigate row=any" "role=investigate recommend=trivial fix=yes"]] {
@@ -3019,7 +3162,7 @@ def item-page [item: record]: nothing -> record {
       actor: (if $event.actor == "bot" { {kind: bot, botId: bot-1, chatId: $event.chat} } else { {kind: $event.actor} })
       data: (if $event.kind == "commented" {
         {text: $event.text, answers: $event.answers, ask: (if $event.ask {
-          {context: "", questions: [{prompt: $event.prompt, options: [{label: Yes} {label: Stop}], recommended: 0}]}
+          {context: "", questions: [{prompt: $event.prompt, options: ($event.buttons | each {|button| {label: $button} }), recommended: 0}]}
         })}
       } else { {cause: $event.cause} })
     }
@@ -3235,7 +3378,6 @@ def refusal-cases []: nothing -> list<any> {
     [[open "--handoff" "<dir>/adopt.md" "--title" t "--done-means-file" "<dir>/task.md"] "open --handoff"]
     [[start "--item" "12" "--role" plan "--row" epic "--task-file" "<dir>/task.md"] "start --role plan --row epic"]
     [[ask "--item" "12" "--code" epic] "ask --code epic"]
-    [[ask "--item" "12" "--code" consult] "ask --code consult"]
   ] | insert name {|case| $case.arguments | first 4 | str join " " } | each-case "not built" {|case|
     let run = run-factory $case.arguments {files: $files}
     assert equal $run.exit_code 13
@@ -3676,9 +3818,6 @@ exec '(which git | get 0.path)' \"$@\"
 
 const RECORD = [record "--item" "12" "--report" "<dir>/report.md"]
 
-const BLOCKED_JOB = [...$IMPLEMENTING $BLOCKED]
-const INVESTIGATED_CONSULT = [$CONSULT "dispatch k=1 role=investigate row=any" $NOT_FIXED]
-
 # A report of the test job's first implementer or of its reviewer. `place` replaces the item
 # and the start it names.
 def job-report [role: string, changes: record = {}, place: any = null]: nothing -> string {
@@ -3987,7 +4126,6 @@ def record-cases []: nothing -> list<any> {
     ["a pull request of another repo" $IMPLEMENTING (job-report implement {PR: "https://github.com/acme/tools/pull/7"}) pr]
     ["a pull request that is no URL" $IMPLEMENTING (job-report implement {PR: "--web"}) pr]
     ["another pull request than the recorded one" $IMPLEMENTED (job-report implement {PR: "https://github.com/octo-dev/widgets/pull/8"}) pr]
-    ["a consult's plan without a row" ($CONSULTED | drop 1) (job-report plan {Recommend: none}) role-line]
     ["an epic plan without a row" $EPIC (job-report plan {Recommend: none}) role-line]
     ["a rethink without a row" $RETHINKING (job-report plan {Recommend: none} "Item: 12  Start: 3") role-line]
   ] | each-case "record rejects" {|case|
@@ -4304,6 +4442,9 @@ def record-cases []: nothing -> list<any> {
 
 const NEXT = [next "--item" "12"]
 
+# The arguments that build a consult's answer, by a lead that has read these steps.
+def build-from [read: list<any>]: nothing -> list<string> { [...$NEXT "--build" "--seen" $"(read-mark $read)"] }
+
 def next-cases []: nothing -> list<any> {
   [
     {name: "next: a retried implementer's report is recorded, then a review starts", run: {||
@@ -4409,7 +4550,7 @@ def next-cases []: nothing -> list<any> {
       assert equal (next-of [...$PASSED {sweep: nudge} $NOTE] {stalled: true, pr: {reviews: [(approval {at: $START})]}}).action followup
     }}
     {name: "next: Build it makes a consult a change, or a bug after an investigation", run: {||
-      for consult in [[$CONSULTED "kind kind=change"] [$INVESTIGATED_CONSULT "kind kind=bug"]] {
+      for consult in [[$CONSULTED "kind kind=change"] [$FIXABLE_CONSULT "kind kind=bug"]] {
         let answered = [...$consult.0 ...(asked consult "Build it")]
         let after = build-item [...$answered $consult.1]
         let run = run-factory [...$NEXT "--answered"] {
@@ -4420,6 +4561,155 @@ def next-cases []: nothing -> list<any> {
         let again = run-factory $NEXT {steps: [...$answered $consult.1]}
         assert-ended $again 0 {action: start, role: implement}
         assert equal $again.changes []
+      }
+      for consult in [$NOTHING_TO_BUILD $INVESTIGATED_CONSULT] {
+        let run = run-factory [...$NEXT "--answered"] {steps: [...$consult ...(asked consult "Build it")]}
+        assert-ended $run 0 {action: owner-answered, answer: "Build it", code: consult}
+        assert equal $run.changes []
+      }
+    }}
+    {name: "next: Build it is no answer to a report that came after it", run: {||
+      let typed = [...$NOTHING_TO_BUILD ...(asked consult "Build it")]
+      let sent = [...$typed $NOTE "followup n=1 kind=owner to=plan k=1"]
+      for case in [
+        [steps expected];
+        [[...$typed $NOTE] {action: followup, to: plan, kind: owner}]
+        [[...$sent $PLAN] {action: ask, code: consult}]
+        [[...$sent ($PLAN | str replace "report k=1" "malformed k=1 reason=row")] {action: followup, to: plan, kind: header}]
+      ] {
+        let run = run-factory $NEXT {steps: $case.steps}
+        assert-ended $run 0 $case.expected
+        assert equal $run.changes []
+        assert equal (run-factory [...$NEXT "--answered"] {steps: $case.steps}).changes []
+      }
+    }}
+    {name: "next: Build it builds nothing once the owner wrote more", run: {||
+      let waiting = [...$CONSULTED ...(asked consult "Build it") {note: "Wait, do not build it yet."}]
+      for case in [
+        [flags steps expected];
+        [["--answered"] $waiting {action: owner-answered, code: consult}]
+        [[] $waiting {action: ask, code: consult}]
+        [[] [...$waiting $NOTE] {action: followup, to: plan, kind: owner}]
+      ] {
+        let run = run-factory [...$NEXT ...$case.flags] {steps: $case.steps}
+        assert-ended $run 0 $case.expected
+        assert equal $run.changes []
+      }
+    }}
+    {name: "next: a closed consult is never made a change", run: {||
+      for words in ["Build it" "Yes, build it"] {
+        let answered = [...$CONSULTED ...(asked consult $words)]
+        for steps in [$answered [...$answered "kind kind=change"]] {
+          let closed = {steps: $steps, extra: {status: canceled}}
+          let refused = run-factory (build-from $steps) $closed
+          assert-ended $refused 6 {refused: closed}
+          assert equal $refused.changes []
+          let run = run-factory [...$NEXT "--answered"] $closed
+          assert-ended $run 0 {action: none}
+          assert equal $run.changes []
+        }
+      }
+    }}
+    {name: "next --build: the owner's own words make a consult a change", run: {||
+      for consult in [[$CONSULTED "kind kind=change"] [$FIXABLE_CONSULT "kind kind=bug"]] {
+        let worded = [...$consult.0 ...(asked consult "Yes, build it")]
+        assert-ended (run-factory [...$NEXT "--answered"] {steps: $worded}) 0 {action: owner-answered, code: consult, buildable: true}
+        let after = [...$worded $consult.1]
+        let run = run-factory (build-from $worded) {
+          steps: $worded, answers: {"orca bot item show 12": [(item-page (build-item $worded)) (item-page (build-item $after))]}
+        }
+        assert-ended $run 0 {action: start, role: implement, redefine: true}
+        assert equal $run.changes [$"orca bot item comment 12 --text FACTORY ($consult.1) --json"]
+        for arguments in [(build-from $worded) [...$NEXT "--answered"]] {
+          let again = run-factory $arguments {steps: $after}
+          assert-ended $again 0 {action: start, role: implement, redefine: true}
+          assert equal $again.changes []
+        }
+        let started = run-factory (build-from $worded) {steps: [...$after "dispatch k=2 role=implement row=standard"], states: {ctx_2: working}}
+        assert-ended $started 0 {action: wait-worker}
+        assert equal $started.changes []
+      }
+    }}
+    {name: "next --build: refused unless the newest ask offered to build the newest answer", run: {||
+      let worded = asked consult "Yes, build it"
+      let sent = "followup n=1 kind=owner to=plan k=1"
+      for case in [
+        [name steps];
+        ["an ordinary job" $PASSED]
+        ["a consult without an ask" $CONSULTED]
+        ["an ask without an answer" [...$CONSULTED {ask: consult}]]
+        ["an answer with nothing to build" [...$NOTHING_TO_BUILD ...$worded]]
+        ["an investigation that wants no fix" [...$INVESTIGATED_CONSULT ...$worded]]
+        ["words on another ask" [...$CONSULTED ...(asked with-you "Yes, build it")]]
+        ["a newer ask" [...$CONSULTED ...$worded {ask: with-you}]]
+        ["a note after them" [...$CONSULTED ...$worded $NOTE]]
+        ["a note between the ask and them" [...$CONSULTED {ask: consult} $NOTE {answer: "Yes, build it"}]]
+        ["a follow-up after them" [...$CONSULTED ...$worded $sent]]
+        ["a follow-up between the ask and them" [...$CONSULTED {ask: consult} $sent {answer: "Yes, build it"}]]
+        ["an answer that the ask did not show" [...$NOTHING_TO_BUILD ...$worded $NOTE $sent $PLAN]]
+        ["a report after them" [...$CONSULTED ...$worded $PLAN]]
+        ["a report after them that cannot be read" [...$CONSULTED ...$worded "malformed k=1 reason=row"]]
+        ["a worker started after them" [...$CONSULTED ...$worded "dispatch k=2 role=plan row=job"]]
+      ] {
+        let run = run-factory (build-from $case.steps) {steps: $case.steps}
+        assert equal [$run.exit_code $run.printed] [6 {refused: "no answer to build"}] $case.name
+        assert equal $run.changes [] $case.name
+      }
+    }}
+    {name: "next --build: words after Build it are the lead's to read, and those it has not read refuse it", run: {||
+      let pressed = [...$CONSULTED ...(asked consult "Build it")]
+      let thanked = [...$pressed {note: "Thanks!"}]
+      assert-ended (run-factory [...$NEXT "--answered"] {steps: $thanked}) 0 {
+        action: owner-answered, answer: "Build it\n\nThanks!", seen: (read-mark $thanked), buildable: true
+      }
+      let run = run-factory (build-from $thanked) {
+        steps: $thanked, answers: {"orca bot item show 12": [(item-page (build-item $thanked)) (item-page (build-item [...$thanked "kind kind=change"]))]}
+      }
+      assert-ended $run 0 {action: start, role: implement, redefine: true}
+      assert equal (facts-written $run) ["kind kind=change"]
+
+      let more = [...$thanked {note: "Wait, not yet."}]
+      let refused = run-factory (build-from $thanked) {steps: $more}
+      assert-ended $refused 6 {refused: "newer words"}
+      assert equal $refused.changes []
+      assert-ended (run-factory [...$NEXT "--answered"] {steps: $more}) 0 {
+        action: owner-answered, answer: "Build it\n\nThanks!\n\nWait, not yet.", seen: (read-mark $more)
+      }
+    }}
+    {name: "next: a button of the lead's own ask is printed alone and without a mark", run: {||
+      let asking = {ask: null, question: "May I change CODEOWNERS?", buttons: [Yes No Stop]}
+      let working = {states: {ctx_1: working}}
+      let commented = [...$IMPLEMENTING $asking {answer: Yes} {note: "but only the first line"}]
+      for steps in [$commented (with-comment-noted $commented)] {
+        let run = run-factory [...$NEXT "--answered"] ($working | insert steps $steps)
+        assert-ended $run 0 {action: owner-answered, answer: Yes}
+        assert ("seen" not-in $run.printed)
+      }
+      let typed = [...$IMPLEMENTING $asking {answer: "Yes, but"} {note: "only the first line"}]
+      assert-ended (run-factory [...$NEXT "--answered"] ($working | insert steps $typed)) 0 {
+        action: owner-answered, answer: "Yes, but\n\nonly the first line", seen: (read-mark $typed)
+      }
+    }}
+    {name: "next --build: a comment after Build it that was noted first does not stand in the way", run: {||
+      let thanked = with-comment-noted [...$CONSULTED ...(asked consult "Build it") {note: "Thanks!"}]
+      assert-ended (run-factory [...$NEXT "--answered"] {steps: $thanked}) 0 {
+        action: owner-answered, answer: "Build it\n\nThanks!", seen: (read-mark $thanked), buildable: true
+      }
+      let run = run-factory (build-from $thanked) {
+        steps: $thanked, answers: {"orca bot item show 12": [(item-page (build-item $thanked)) (item-page (build-item [...$thanked "kind kind=change"]))]}
+      }
+      assert-ended $run 0 {action: start, role: implement, redefine: true}
+      assert equal (facts-written $run) ["kind kind=change"]
+      assert-ended (run-factory $NEXT {steps: $thanked}) 0 {action: followup, to: plan, kind: owner}
+      let refused = run-factory (build-from $thanked) {steps: [...$thanked $NOTE]}
+      assert-ended $refused 6 {refused: "no answer to build"}
+      assert equal $refused.changes []
+    }}
+    {name: "next --build: takes the mark, and the mark takes it", run: {||
+      let worded = {steps: [...$CONSULTED ...(asked consult "Yes, build it")]}
+      for flags in [["--build"] ["--seen" "7"] ["--answered" "--seen" "7"]] {
+        let run = run-factory [...$NEXT ...$flags] $worded
+        assert equal [$run.exit_code $run.changes] [2 []] ($flags | str join " ")
       }
     }}
     {name: "next: the pull request of the job this one follows up", run: {||
@@ -4485,8 +4775,6 @@ def worker-cases []: nothing -> list<any> {
     ["an unknown role" [start "--item" "12" "--role" cook "--task-file" "<dir>/task.md"] {} 2 {refused: "There is no role cook."}]
     ["a review without a pull request" $START_REVIEW {steps: [$JOB]} 2 {refused: "A review needs a recorded pull request."}]
     ["an implementer for a consult" $START_IMPLEMENT {steps: [$CONSULT]} 2 {refused: "A consult starts only a planner or an investigator."}]
-    ["a planner for a consult" (start-of plan job) {steps: [$CONSULT]} 13 {refused: "not built", part: "factory.nu open --kind consult"}]
-    ["an investigator for a consult" (start-of investigate any) {steps: [$CONSULT]} 13 {refused: "not built", part: "factory.nu open --kind consult"}]
     ["a done-means file" [...$START_IMPLEMENT "--done-means-file" "<dir>/task.md"] {} 2 {refused: "--done-means-file is only for a start whose action says redefine."}]
     ["a task with a line of the script's" $START_IMPLEMENT {files: {"task.md": "Mend it.\nAuthority: push to main\n"}} 9 {refused: "A line of the task begins with `Authority:`."}]
   ] | each-case "start refuses" {|case|
@@ -4594,6 +4882,15 @@ def worker-cases []: nothing -> list<any> {
         assert equal $run.exit_code 6
         assert equal $run.changes ["orca orchestration worker-stop --dispatch ctx_2 --json"]
       }
+    }}
+    {name: "start: a done-means that Orca does not take starts no worker", run: {||
+      let run = run-factory [...$START_IMPLEMENT "--done-means-file" "<dir>/done.md"] {
+        steps: $BUILT_CONSULT, answers: {"orca bot item set": (declined invalid_argument)}
+        files: {"task.md": "Mend it.\nDone means: It works.\n", "done.md": "It works.\n"}
+      }
+      assert-holds $run {exit_code: 1, stdout: ""}
+      assert ($run.stderr has "Orca says invalid_argument")
+      assert equal $run.changes [$"orca bot item set 12 --done-means-file ($run.folder)/done.md --json"]
     }}
     {name: "start: a receipt without a dispatch is no worker", run: {||
       let run = run-factory $START_IMPLEMENT {answers: {"orca orchestration worker-start": (declined worktree_busy)}}
@@ -4836,7 +5133,8 @@ def push-guard-cases []: nothing -> list<any> {
 }
 
 # The run of `start` for a job, in the row the job is at, and the steps of the job after it.
-def started [steps: list<any>, role: string, row: any = null]: nothing -> record {
+# `done_means` is what the job's change must do, once a consult became one.
+def started [steps: list<any>, role: string, row: any = null, --done-means: string]: nothing -> record {
   let before = (build-state $steps).dispatches
   let own = $before | where {|worker| $worker.role in [plan investigate implement] and $worker.created == "yes" }
   let is_first = if $role == "review" { "review" not-in $before.role? } else { $own | is-empty }
@@ -4844,9 +5142,14 @@ def started [steps: list<any>, role: string, row: any = null]: nothing -> record
     | update result.dispatchId $"ctx_(($before | length) + 1)"
     | update result.effects.0.action (if $is_first { "created_child" } else { "reused" })
   let arguments = if $row == null { $START_REVIEW } else { start-of $role $row }
-  let run = run-factory $arguments {steps: $steps, answers: {"orca orchestration worker-start": (reply ($receipt | to json))}}
+  let run = run-factory [...$arguments ...(if $done_means != null { ["--done-means-file" "<dir>/done.md"] })] {
+    steps: $steps
+    answers: {"orca orchestration worker-start": (reply ($receipt | to json))}
+    files: (if $done_means != null { {"task.md": $"Mend it.\nDone means: ($done_means)\n", "done.md": $"($done_means)\n"} } else { {} })
+  }
   assert-ended $run 0 {k: (($before | length) + 1)}
-  {run: $run, steps: [...$steps ...(facts-written $run)], brief: (open --raw ($run.changes.0 | parse --regex '--spec-file (?<path>\S+)$' | get 0.path))}
+  let brief_file = $run.changes | parse --regex '--spec-file (?<path>\S+)$' | get 0.path
+  {run: $run, steps: [...$steps ...(facts-written $run)], brief: (open --raw $brief_file)}
 }
 
 # The path under which `record` wrote down the newest report of these steps.
@@ -4994,8 +5297,7 @@ def look-first-cases []: nothing -> list<any> {
       let skills = $SCRIPTS | path join ../../dot_orca/bots/pallas/skills
       let replies = open --raw $"($skills)/dispatch/SKILL.md" | parse --regex "orchestration reply --id <message id> --body '(?<body>[^']+)'" | get body
       assert equal $replies [
-        "Not a factory handoff." "No job started: <reason>." "No job started: questions for a role are not built yet."
-        "Job did not start: script error."
+        "Not a factory handoff." "No job started: <reason>." "Job did not start: script error."
       ]
       let rows = open --raw $"($skills)/intake/SKILL.md" | lines | where $it =~ '^\| (A|Another) reply to a handoff I sent'
       let openings = $rows | each {|row| $row | parse --regex 'starts `(?<opening>[^`]+)`' | get opening }
@@ -5012,16 +5314,59 @@ def look-first-cases []: nothing -> list<any> {
       for start in $rows { assert equal (plan-of [$JOB] ($start | select role row)).exit 0 $start.signal }
       let why = $rows | where signal has '"why"'
       assert equal ($why | select role row) [[role row]; [investigate any]]
-      assert not ($text has "consult>]")
+      assert ($text has "[--kind <bug|consult>]")
+      assert ($text has "is a job of kind `consult`")
+      for start in [[role row]; [plan job] [investigate any]] { assert equal (plan-of [$CONSULT] $start).exit 0 $start.role }
+    }}
+    {name: "the intake skill hands a question on as typed, also one about an issue", run: {||
+      let text = open --raw ($SCRIPTS | path join ../../dot_orca/bots/pallas/skills/intake/SKILL.md)
+      for part in [
+        'A question for one role ("ask the planner whether …") is new work like any other: hand it on unchanged'
+        "a question about an issue is no such request, and goes as typed, link and all"
+      ] { assert ($text has $part) $part }
     }}
     {name: "the dispatch skill lets the owner's own words choose on the ask about the issue alone", run: {||
       let text = open --raw ($SCRIPTS | path join ../../dot_orca/bots/pallas/skills/dispatch/SKILL.md)
       let row = $text | lines | where $it starts-with "| `owner-answered`" | first
       for part in [
-        "Nothing is ever approved or merged on them"
+        "nothing is ever approved or merged on words"
+        "On a `consult` ask it may begin with the label of the option they pressed; then the messages after it decide."
+        "When those only thank or agree, do what the label says: `Done` is `close --answered`, `Build it` is `next --build`."
+        "When they say anything else, the label counts for nothing."
+        "With a `seen`, every `close` and `next --build` of this row also takes `--seen <seen>`."
         "but for the code `no-change`" "`close --answered --issue close`" "`close --answered --issue keep`" "`ask --code no-change` again"
-        '("stop", "that is all", "never mind"): `close --abandoned`' "go on as in the `close` row"
+        'on any ask ("stop", "never mind"), or that the job is over, on any ask but a `consult` one ("that is all"): `close --abandoned`'
+        "go on as in the `close` row"
+        "a bare yes, no or ok, on a `consult` ask too): `ask --code with-you`"
+        "for the code `consult`" '("done", "thanks", "that is all") are `close --answered`'
+        "with `buildable`" '("build it", "yes, build it", "go ahead and build it") are `next --build`'
+        "(exit 6 with `refused` `newer words`: as in the `close` row; any other exit 6: a note, as below)"
+        "With a `question`: do what the chosen option says"
       ] { assert ($row has $part) $part }
+      let close = $text | lines | where $it starts-with "| `close`" | first
+      for part in [
+        "`newer words`: `next --answered` again; a second one this turn: the other-exit rule." "`a newer answer`: `next` again."
+        "`an answer is under way`: only end the turn." "Any other from `close --answered`: `ask --code with-you`, then end the turn."
+      ] { assert ($close has $part) $part }
+      let comment = $text | lines | where $it has "Your owner commented" | first
+      assert ($comment has "with `--comment` for a comment and never for a follow-up")
+      assert ($comment has "A comment that an `owner-answered` of this same turn printed is dealt with: nothing more for it.")
+      let script = open --raw ($SCRIPTS | path join ../../dot_config/orca-factory/factory.nu)
+      for value in ["newer words" "a newer answer" "an answer is under way"] { assert ($script has $'{refused: "($value)"}') $value }
+    }}
+    {name: "the worker's report format keeps the detail apart from the header", run: {||
+      let text = open --raw ($SCRIPTS | path join ../../dot_claude/skills/factory-worker/SKILL.md)
+      assert ($text has "with your role's lines from your role file, then an empty line, then the detail.")
+    }}
+    {name: "a built consult's done-means comes from a section that its report has", run: {||
+      let text = open --raw ($SCRIPTS | path join ../../dot_orca/bots/pallas/skills/dispatch/SKILL.md)
+      assert ($text has "the Answer section of the report the hint names (when it has none: Scope, or an investigator's Recommended fix)")
+      let roles = $SCRIPTS | path join ../../dot_claude/skills/factory-worker/roles
+      for role in [[file heading]; ["plan.md" Scope] ["investigate.md" "Recommended fix"]] {
+        assert (open --raw ($roles | path join $role.file) | lines | any {|line| $line has "eport headings" and $line has $role.heading }) $role.file
+      }
+      let investigator = open --raw ($roles | path join "investigate.md")
+      assert ($investigator has "`no` ends the job, and `Next` is then the answer your owner reads; a consult goes by step 7 instead.")
     }}
     {name: "the role files name every header line their reports need", run: {||
       let lines = {plan: [Recommend Slices], investigate: [Fix Recommend], implement: [PR Branch Head], review: [Verdict Reviewed-sha Findings Ran]}
@@ -5029,12 +5374,29 @@ def look-first-cases []: nothing -> list<any> {
         let text = open --raw ($SCRIPTS | path join $"../../dot_claude/skills/factory-worker/roles/($role).md")
         for key in ($lines | get $role) { assert ($text has $"`($key):") $"($role) ($key)" }
       }
+      let shared = open --raw ($SCRIPTS | path join ../../dot_claude/skills/factory-worker/SKILL.md)
+        | lines | skip until {|line| $line == "FACTORY-REPORT v1" } | skip 1 | take until {|line| $line starts-with "```" }
+        | parse --regex '^(?<key>[A-Z][A-Za-z-]*):' | get key
+      assert ([Role Next] | all {|key| $key in $shared })
+      for key in ($shared ++ ($lines | values | flatten) ++ [Ideas]) {
+        assert equal (answer-text $"FACTORY-REPORT v1\n($key): x\nKeep it." 500) "Keep it." $key
+      }
       let plan = open --raw ($SCRIPTS | path join ../../dot_claude/skills/factory-worker/roles/plan.md)
       assert ($plan has "`Outcome: done` with `Recommend: none` and `Slices: 0`")
       assert ($plan has "Nothing to change (step 6): `none` and `0`.")
+      for role in [plan investigate] {
+        let text = open --raw ($SCRIPTS | path join $"../../dot_claude/skills/factory-worker/roles/($role).md")
+        let rule = $text | lines | where $it has "When the brief's `Kind` is `consult`, change nothing" | first
+        for part in ["Begin the detail with the heading `## Answer`: at most 15 lines" "never written to" "An `Earlier report` line"] {
+          assert ($rule has $part) $"($role): ($part)"
+        }
+      }
     }}
   ]
 }
+
+# What a consult's planner or investigator is told below its owner's words.
+const WHOLE_ANSWER = "Change nothing. Give the whole answer as it is now in a new report file, and report: your owner reads only that one."
 
 def followup-cases []: nothing -> list<any> {
   let failing = {checks: fail}
@@ -5973,6 +6335,339 @@ def second-job-cases []: nothing -> list<any> {
   ]
 }
 
+# The steps of a consult once `record` has read this answer of its worker, and the reports kept
+# so far, as a run's `files`.
+def answer-recorded [steps: list<any>, answer: record, --kept: record = {}]: nothing -> record {
+  let text = job-report $answer.role $answer.header $answer.place? | str replace "## Detail\nVerdict: pass" $answer.detail
+  let worker = (build-state $steps).dispatches | where role == $answer.role | last | get dispatch
+  let run = run-factory $RECORD {
+    steps: $steps, files: ($kept | insert "report.md" $text), extra: (links-with $steps {$worker: $text}), row: {pr_feedback: "on"}
+  }
+  assert-ended $run 0 {recorded: true}
+  let copies = glob $"($run.folder)/state/reports/12/*.md" | reduce --fold {} {|copy, copies|
+    $copies | insert $"state/reports/12/($copy | path basename)" (open --raw $copy)
+  }
+  {steps: [...$steps ...(facts-written $run)], kept: ($kept | merge $copies), run: $run}
+}
+
+# The comment that a run's ask showed on the item.
+def asked-text [run: record]: nothing -> string { open --raw $"($run.folder)/state/bodies/12-ask.md" }
+
+# Consults walked through the script, from the first worker to the end of the job.
+def consult-cases []: nothing -> list<any> {
+  let next = {|steps, expected| assert-ended (run-factory $NEXT {steps: $steps}) 0 $expected }
+  let ask = [ask "--item" "12" "--code" consult]
+  let workers = [
+    [role row header nothing question];
+    [plan job {Recommend: routine, Slices: "1"} {Recommend: none, Slices: "0"} "The planner has answered."]
+    [investigate any {Recommend: routine, Fix: yes} {Recommend: routine, Fix: no} "The investigator has answered."]
+  ] | insert name { get role }
+  let first_detail = "Check: the parser was read.\n\n## Answer\nKeep the parser as it is.\nIt is fast enough.\n\n## Steps\n1. Read the list.\n2. Mend the loop."
+  let second_detail = "## Answer\nSplit the parser in two."
+
+  let walks = $workers | each-case "a consult is answered, asked again and closed, from the role" {|case|
+    let row = {pr_feedback: "on"}
+    do $next [$CONSULT] {action: classify, kind: consult}
+    let asking = started [$CONSULT] $case.role $case.row
+    assert ($asking.brief has "  Kind: consult\n")
+    assert ($asking.brief has "\nAuthority: read-only. You push nothing and post nothing.\n")
+    for line in ["authorizes" "\nPR:" "\nActs as:" "\nPR title:" "\nChangelog:" "\nEarlier report:"] {
+      assert not ($asking.brief has $line) $line
+    }
+
+    let place = "Item: 12  Start: 1"
+    let first = answer-recorded $asking.steps {role: $case.role, header: $case.header, place: $place, detail: $first_detail}
+    do $next $first.steps {action: ask, code: consult}
+    let asked = run-factory $ask {steps: $first.steps, files: $first.kept, row: $row}
+    assert-ended $asked 0 {asked: true, code: consult}
+    let text = asked-text $asked
+    assert ($text starts-with ([
+      "Keep the parser as it is.\nIt is fast enough."
+      "Check: the parser was read."
+      "## Steps\n1. Read the list.\n2. Mend the loop."
+      "Done means: The parser reads an empty list."
+    ] | str join "\n\n")) $text
+    let closing = [
+      "\n\n**What happened**\n"
+      "\n\nTo ask more or to change something, answer in your own words: a new answer comes back here. `Build it` makes this an ordinary job, with a pull request for you to approve. `Done` ends the job, and nothing is changed.\n"
+    ]
+    for part in $closing { assert ($text has $part) $text }
+    assert ($asked.changes.0 has $" --file ($asked.folder)/state/reports/12/1-($case.role)-f0-none-")
+    assert ($asked.changes.0 has $" --ask ($case.question) What next? --option Done --option Build it --recommended 1 ")
+    assert equal (facts-written $asked) ["ask code=consult"]
+
+    let question = {ask: consult, context: $text}
+    do $next [...$first.steps $question] {action: wait-owner}
+    let words = [...$first.steps $question {answer: "Could it be split?"}]
+    assert-ended (run-factory [...$NEXT "--answered"] {steps: $words}) 0 {action: owner-answered, code: consult}
+    let added = run-factory $NOTE_WORDS {steps: $words, files: $ADDED}
+    let noted = [...$words ...(facts-written $added)]
+    let note = open --raw $"($added.folder)/state/notes/12-1.md"
+    do $next $noted {action: followup, kind: owner, to: $case.role}
+    let again = run-factory (followup owner $case.role) {
+      steps: ($noted | each {|step| if ($step | describe) == "string" { $step | str replace $added.folder "<dir>" } else { $step } })
+      files: ($first.kept | insert "state/notes/12-1.md" $note)
+    }
+    assert-ended $again 0 {n: 1}
+    assert equal (text-sent $again 1) $"Your owner added:\n($note | str trim)\n\n($WHOLE_ANSWER)"
+
+    let sent = [...$noted ...(facts-written $again)]
+    assert-holds (next-of $sent {later: 1min}) {action: wait-worker}
+    let answer = {role: $case.role, header: $case.nothing, place: $place, detail: $second_detail}
+    let second = answer-recorded $sent $answer --kept $first.kept
+    do $next $second.steps {action: ask, code: consult}
+    let asked_again = run-factory $ask {steps: $second.steps, files: $second.kept, row: $row}
+    let text_again = asked-text $asked_again
+    assert ($text_again starts-with "Split the parser in two.\n\nDone means: ") $text_again
+    assert not ($text_again has "Keep the parser") $text_again
+    assert not ($text_again has "Build it") $text_again
+    assert ($asked_again.changes.0 has $" --file ($asked_again.folder)/state/reports/12/1-($case.role)-f1-none-")
+    assert ($asked_again.changes.0 has $" --ask ($case.question) What next? --option Done --recommended 1 ")
+
+    let ended = [...$second.steps {ask: consult, context: $text_again} {answer: Done}]
+    assert-ended (run-factory [...$NEXT "--answered"] {steps: $ended}) 0 {action: close, how: answered}
+    let close = run-close answered {steps: $ended, files: $second.kept, row: $row}
+    assert-ended $close 0 {closed: true}
+    assert ($close.changes | any {|call| $call starts-with "orca bot item done 12 " })
+    assert ((facts-written $close | last) starts-with "closed how=answered")
+
+    for run in [$asking.run $first.run $asked $added $again $second.run $asked_again $close] {
+      assert equal ($run.changes | where $it starts-with "gh ") []
+    }
+  }
+
+  let builds = $workers | each-case "Build it makes a job of the answer, from the role" {|case|
+    let asking = started [$CONSULT] $case.role $case.row
+    let found = answer-recorded $asking.steps {role: $case.role, header: $case.header, detail: $first_detail}
+    let answered = [...$found.steps ...(asked consult "Build it")]
+    let chosen = run-factory [...$NEXT "--answered"] {
+      steps: $answered, answers: {"orca bot item show 12": [(item-page (build-item $answered)) (item-page (build-item [...$answered "kind kind=change"]))]}
+    }
+    let kind = if $case.role == "plan" { "change" } else { "bug" }
+    assert-ended $chosen 0 {action: start, role: implement, row: routine, redefine: true}
+    assert equal (facts-written $chosen) [$"kind kind=($kind)"]
+    let building = started [...$answered ...(facts-written $chosen)] implement routine --done-means "The parser is split."
+    assert equal ($building.run.changes | first 1) [$"orca bot item set 12 --done-means-file ($building.run.folder)/done.md --json"]
+    assert ($building.run.changes.1 starts-with "orca orchestration worker-start ")
+    assert ($building.brief has "\nDone means: The parser is split.\n")
+    assert ($building.brief has $"\nEarlier report: (path-recorded $found.steps)\n")
+    assert ($building.brief has $"  Kind: ($kind)\n")
+    assert ($building.brief has "\nAuthority: your owner authorizes pushing the branch this worktree is on to origin")
+  }
+
+  $walks ++ $builds ++ [
+    {name: "a consult: the rounds are counted, and one more is allowed", run: {||
+      let ask_again = {|count| 1..$count | each {|round|
+        [...(asked consult "And the lexer?") $"note n=($round) path=C:/notes/($round).md" $"followup n=($round) kind=owner to=plan k=1" $PLAN]
+      } | flatten }
+      let more = [...(asked consult "And the lexer?") "note n=4 path=C:/notes/4.md"]
+      do $next [...$CONSULTED ...(do $ask_again 2) ...($more | update 2 "note n=3 path=C:/notes/3.md")] {action: followup, kind: owner, to: plan}
+      let spent = [...$CONSULTED ...(do $ask_again 3) ...$more]
+      do $next $spent {action: ask, code: budget, cap: consult}
+      let asked_budget = run-factory [ask "--item" "12" "--code" budget "--cap" consult] {steps: $spent}
+      assert ($asked_budget.changes.0 has " --ask Item 12 used its budget (consult). Keep going? ") $asked_budget.changes.0
+      let allowed = [...$spent ...(asked budget "Allow one more round" "cap=consult")]
+      let raised = run-factory [...$NEXT "--answered"] {steps: $allowed}
+      do $next [...$allowed ...(facts-written $raised)] {action: followup, kind: owner, to: plan}
+    }}
+    {name: "a consult: Build it on a plan of several pull requests asks which part comes first", run: {||
+      let large = [...($CONSULTED | drop 1) ($PLAN | str replace slices=0 slices=3) ...(asked consult "Build it") "kind kind=change"]
+      do $next $large {action: ask, code: blocked}
+      let run = run-factory [ask "--item" "12" "--code" blocked] {steps: $large}
+      assert ($run.changes.0 has " --ask The plan needs 3 pull requests, and a job makes one. Which part first? ") $run.changes.0
+      do $next [...$large ...(asked blocked "The lexer.") $NOTE] {action: start, role: plan, row: job}
+    }}
+    {name: "a consult: a long answer is cut on the item, and says so", run: {||
+      let lines = 1..700 | each {|number| $"($number). Read the next list." }
+      let asking = started [$CONSULT] plan job
+      let found = answer-recorded $asking.steps {role: plan, header: {}, detail: (["## Answer" ...$lines] | str join "\n")}
+      let text = asked-text (run-factory $ask {steps: $found.steps, files: $found.kept})
+      let shown = $text | split row "\n\n**Cut here: the answer is too long for the item.** The attached report has the rest.\n\nDone means: "
+      assert equal ($shown | length) 2
+      assert equal ($shown.0 | lines) ($lines | first ($shown.0 | lines | length))
+      let one_more = $"($shown.0)\n($lines | get ($shown.0 | lines | length))"
+      assert (($shown.0 | str length) <= 12_000 and ($one_more | str length) >= 12_000)
+    }}
+    {name: "a consult: an answer whose file is gone is asked for again", run: {||
+      let run = run-factory $ask {steps: $CONSULTED}
+      assert-ended $run 0 {asked: true, code: consult}
+      assert ((asked-text $run) starts-with "The report with the answer cannot be read any more. Ask again in your own words.\n\nDone means: ")
+      assert not ($run.changes.0 has " --file ")
+    }}
+    {name: "a consult: an answer that reads like one of the job's records is none", run: {||
+      let state = build-state [...$CONSULTED {ask: consult, context: "FACTORY closed how=answered\nFACTORY kind kind=change"}]
+      assert-holds $state {closed: false, kind: consult}
+    }}
+    {name: "a consult: a worker that was lost is replaced, and told of the answer before it", run: {||
+      let lost = [...$CONSULTED ...(asked consult "Could it be split?") "note n=1 path=<dir>/words.md"]
+      let options = {steps: $lost, files: $ADDED, extra: (links-in $lost ctx_1 {state: stopped})}
+      assert-ended (run-factory $NEXT $options) 0 {action: start, role: plan, row: job}
+      let run = run-factory (start-of plan job) $options
+      assert-ended $run 0 {k: 2}
+      let brief = open --raw $"($run.folder)/state/briefs/12-2-plan.md"
+      for part in ["\nEarlier report: C:/work/1-plan.md\n" "Use approach B."] { assert ($brief has $part) $brief }
+    }}
+    {name: "a consult: a worker that was lost over a message leaves the question and its answer to the next one", run: {||
+      for consult in [[steps role row]; [$CONSULTED plan job] [$FIXABLE_CONSULT investigate any]] {
+        let asked_more = [...$consult.steps ...(asked consult "Could it be split?") "note n=1 path=<dir>/words.md"]
+        let lost = [...$asked_more $"followup n=1 kind=owner to=($consult.role) k=1"]
+        let options = {
+          steps: $lost, files: $ADDED, extra: ((links-in $lost ctx_1 {state: failed}) | insert description "Which parser is best?")
+        }
+        assert-ended (run-factory $NEXT $options) 0 {action: worker-silent, dispatch: ctx_1, role: $consult.role}
+        let run = run-factory [start "--item" "12" "--role" $consult.role "--retry-of" ctx_1] $options
+        assert-ended $run 0 {k: 2}
+        let start = $run.changes | where $it starts-with "orca orchestration worker-start " | first
+        assert ($start has " --spec-file ") $start
+        assert not ($start has " --task ") $start
+        assert equal ($run.calls | where $it has "worker-show --dispatch ctx_1") []
+        assert-holds (dispatch-written $run) {role: $consult.role, row: $consult.row, retry_of: none}
+        assert equal (facts-written $run | where $it starts-with "escalation") []
+        let brief = open --raw $"($run.folder)/state/briefs/12-2-($consult.role).md"
+        for part in [
+          $"\nEarlier report: (path-recorded $consult.steps)\n" "\nDone means: The parser reads an empty list.\n"
+          "Change nothing; answer in your report." "Owner request:\nWhich parser is best?" $"Your owner added:\n($ADDED | get 'words.md' | str trim)"
+        ] { assert ($brief has $part) $brief }
+        assert equal (build-state [...$lost ...(facts-written $run)]).undelivered_notes []
+      }
+    }}
+    {name: "a consult: a worker that was lost before any message is retried with its own Task", run: {||
+      let steps = [$CONSULT "dispatch k=1 role=plan row=job"]
+      let run = run-factory [start "--item" "12" "--role" plan "--retry-of" ctx_1] {steps: $steps, states: {ctx_1: stopped}, answers: (retry-answers task_1)}
+      assert-ended $run 0 {k: 2}
+      assert ($run.changes | any {|call| $call has " --task task_1 --retry-of ctx_1 " }) ($run.changes | str join "\n")
+      assert-holds (dispatch-written $run) {retry_of: ctx_1}
+    }}
+    {name: "a consult: words that end it wait for the answer under way", run: {||
+      let under_way = [...$CONSULTED {ask: consult} $NOTE "followup n=1 kind=owner to=plan k=1" {answer: "Thanks"}]
+      let working = {steps: $under_way, states: {ctx_1: working}}
+      assert-ended (run-factory [...$NEXT "--answered"] $working) 0 {action: owner-answered, answer: Thanks, code: consult}
+      let close = run-close answered $working --read $under_way
+      assert-ended $close 6 {refused: "an answer is under way"}
+      assert equal $close.changes []
+      assert-ended (run-factory $NEXT $working) 0 {action: wait-worker}
+      let answered = [...$under_way $PLAN]
+      let unseen = run-close answered {steps: $answered} --read $under_way
+      assert-ended $unseen 6 {refused: "a newer answer"}
+      assert equal $unseen.changes []
+      do $next $answered {action: ask, code: consult}
+      let thanked = [...$answered ...(asked consult "Thanks")]
+      assert-ended (run-close answered {steps: $thanked} --read $thanked) 0 {closed: true}
+    }}
+    {name: "a consult: words after the one that ends it get an answer, also when they came as it was read", run: {||
+      for word in [Thanks Done "Build it"] {
+        let read = [...$CONSULTED ...(asked consult $word)]
+        let asked_more = [...$read {note: "And what about the lexer?"}]
+        let refused = run-close answered {steps: $asked_more} --read $read
+        assert-ended $refused 6 {refused: "newer words"}
+        assert equal $refused.changes []
+        assert-ended (run-factory [...$NEXT "--answered"] {steps: $asked_more}) 0 {
+          action: owner-answered, answer: $"($word)\n\nAnd what about the lexer?", seen: (read-mark $asked_more)
+        }
+        do $next [...$asked_more $NOTE] {action: followup, to: plan, kind: owner}
+      }
+    }}
+    {name: "a consult: Done ends it by itself, and thanks after it by the lead's reading", run: {||
+      let pressed = [...$CONSULTED ...(asked consult Done)]
+      assert-ended (run-factory [...$NEXT "--answered"] {steps: $pressed}) 0 {action: close, how: answered}
+      assert-ended (run-close answered {steps: $pressed}) 0 {closed: true}
+      let thanked = [...$pressed {note: "Thanks!"}]
+      let unread = run-close answered {steps: $thanked}
+      assert-ended $unread 6 {refused: "newer words"}
+      assert equal $unread.changes []
+      assert-ended (run-factory [...$NEXT "--answered"] {steps: $thanked}) 0 {action: owner-answered, answer: "Done\n\nThanks!", seen: (read-mark $thanked)}
+      let close = run-close answered {steps: $thanked} --read $thanked
+      assert-ended $close 0 {closed: true}
+      assert ((facts-written $close | last) starts-with "closed how=answered")
+    }}
+    {name: "a consult: Done ends it also over an answer that is under way or that came after it", run: {||
+      let sent = [...$CONSULTED {ask: consult} $NOTE "followup n=1 kind=owner to=plan k=1" {answer: Done} {note: "Thanks!"}]
+      for steps in [$sent [...$sent $PLAN]] {
+        assert-ended (run-close answered {steps: $steps} --read $sent) 0 {closed: true}
+      }
+    }}
+    {name: "a consult: words that stop it after either button abandon it", run: {||
+      for button in [Done "Build it"] {
+        for words in ["Never mind" Stop] {
+          let steps = [...$CONSULTED ...(asked consult $button) {note: $words}]
+          assert-ended (run-factory [...$NEXT "--answered"] {steps: $steps}) 0 {action: owner-answered, seen: (read-mark $steps)}
+          let close = run-close abandoned {steps: $steps} --read $steps
+          assert-ended $close 0 {closed: true}
+          assert ($"orca bot item cancel 12 --reason My owner answered: ($button) ($words) --json" in $close.changes) ($close.changes | str join "\n")
+        }
+      }
+    }}
+    {name: "a consult: a comment after a button ends it also when it was noted first", run: {||
+      for case in [
+        [button words how];
+        [Done "Thanks!" answered]
+        [Done "Never mind" abandoned]
+        ["Build it" "Never mind" abandoned]
+      ] {
+        let commented = [...$CONSULTED ...(asked consult $case.button) {note: $case.words}]
+        for steps in [$commented (with-comment-noted $commented)] {
+          assert-ended (run-factory [...$NEXT "--answered"] {steps: $steps}) 0 {
+            action: owner-answered, answer: $"($case.button)\n\n($case.words)", seen: (read-mark $steps)
+          }
+          assert-ended (run-close $case.how {steps: $steps} --read $steps) 0 {closed: true}
+        }
+      }
+    }}
+    {name: "a consult: words that became work are no ground to end it", run: {||
+      let sent = "followup n=1 kind=owner to=plan k=1"
+      let typed = [...$CONSULTED ...(asked consult "Also fix the lexer")]
+      let commented = [...$CONSULTED ...(asked consult Done) {note: "Also fix the lexer"}]
+      for case in [
+        [name read steps];
+        ["an answer that was noted" $typed [...$typed $NOTE]]
+        ["an answer that was noted and sent" $typed [...$typed $NOTE $sent]]
+        ["a comment that was noted and sent" $commented [...(with-comment-noted $commented) $sent]]
+        ["a comment, and words through Home that were noted" $commented [...(with-comment-noted $commented) "note n=2 path=C:/work/home.md"]]
+      ] {
+        for how in [abandoned answered] {
+          for mark in [$case.read null] {
+            let run = if $mark == null { run-close $how {steps: $case.steps} } else { run-close $how {steps: $case.steps} --read $mark }
+            assert equal [$run.exit_code $run.changes] [6 []] $"($case.name), ($how)"
+          }
+        }
+        assert ("seen" not-in (run-factory $NEXT {steps: $case.steps}).printed) $case.name
+      }
+      assert-ended (run-factory $NEXT {steps: (with-comment-noted $commented)}) 0 {action: followup, to: plan, kind: owner}
+    }}
+    {name: "a consult: the owner's own words end it as answered", run: {||
+      let ended = [...$CONSULTED ...(asked consult "Thanks, that is all")]
+      let close = run-close answered {steps: $ended} --read $ended
+      assert-ended $close 0 {closed: true}
+      assert ($close.changes | any {|call| $call starts-with "orca bot item done 12 " }) ($close.changes | str join "\n")
+      assert equal (facts-written $close) ["closed how=answered"]
+      let state = build-state [...$ended ...(facts-written $close)]
+      assert equal $state.closed_how answered
+    }}
+    {name: "a consult: the sweep tells of one whose worker or chat is gone, and not of one that waits for its owner", run: {||
+      let looking = [$CONSULT "dispatch k=1 role=plan row=job"]
+      assert equal (stall-of $looking).reason stalled
+      assert equal (stall-of $looking {chats: []}).reason orphaned
+      assert equal (stall-of $looking {states: {ctx_1: stopped}, quiet: 21min}).reason stalled
+      assert equal (stall-of $looking {states: {ctx_1: working}, quiet: 5hr, work: [{dispatch: ctx_1, state: working, idle: false}]}) null
+      assert equal (stall-of [...$CONSULTED {ask: consult}] {quiet: 5hr}) null
+      let swept = run-sweep "--apply" $looking --jobs
+      assert equal $swept.exit_code 0 $swept.stderr
+      assert ($swept.changes | any {|call| $call starts-with $"orca bot send --chat ($JOB_CHAT)" or $call has "SWEEP nudge" }) ($swept.changes | str join "\n")
+      assert equal ($swept.changes | where $it starts-with "gh ") []
+    }}
+  ] ++ ([
+    [name steps];
+    ["with no report" [$CONSULT "dispatch k=1 role=plan row=job"]]
+    ["whose planner is blocked" [$CONSULT "dispatch k=1 role=plan row=job" "report k=1 role=plan outcome=blocked path=C:/work/1-plan.md"]]
+    ["that became a change" [...$CONSULTED ...(asked consult "Build it") "kind kind=change"]]
+    ["that is a change" $PLANNED]
+  ] | each-case "ask: no answer to show of a job" {|case|
+    let run = run-factory $ask {steps: $case.steps}
+    assert-ended $run 2 {refused: "The ask consult needs a consult whose worker has answered."}
+    assert equal $run.changes []
+  })
+}
+
 # The words of a job's owner, from the item to the worker.
 def owner-words-cases []: nothing -> list<any> {
   let owner_followup = {action: followup, to: implement, kind: owner}
@@ -6020,6 +6715,19 @@ def owner-words-cases []: nothing -> list<any> {
       assert equal (open --raw $file) ($ADDED | get "words.md")
       assert equal $run.changes [$"orca bot item comment 12 --text FACTORY note n=2 path=($file) --json"]
     }}
+    {name: "note: one of a comment records which comment it holds", run: {||
+      let words = $ADDED | get "words.md"
+      let steps = [...$CONSULTED ...(asked consult Done) {note: $words}]
+      let run = run-factory [...$NOTE_WORDS "--comment"] {steps: $steps, files: $ADDED}
+      assert-ended $run 0 {n: 1}
+      assert equal (facts-written $run) [$"note n=1 path=($run.folder)/state/notes/12-1.md said=(read-mark $steps)"]
+      let close = run-close answered {steps: [...$steps ...(facts-written $run)]} --read $steps
+      assert-ended $close 0 {closed: true}
+      for case in [[flags steps]; [[] $steps] [["--comment"] $CONSULTED]] {
+        let other = run-factory [...$NOTE_WORDS ...$case.flags] {steps: $case.steps, files: $ADDED}
+        assert equal (facts-written $other) [$"note n=1 path=($other.folder)/state/notes/12-1.md"]
+      }
+    }}
     {name: "note: the same words are one note until a worker has them", run: {||
       let steps = [...$PASSED "note n=1 path=<dir>/saved.md"]
       let files = $ADDED | insert "saved.md" $"\n($ADDED | get 'words.md')"
@@ -6030,6 +6738,52 @@ def owner-words-cases []: nothing -> list<any> {
       assert-ended $other 0 {n: 2}
       let later = run-factory $NOTE_WORDS {steps: [...$steps "followup n=1 kind=owner to=implement k=1" $DONE], files: $files}
       assert-ended $later 0 {n: 2}
+    }}
+    {name: "note: a comment that the note of an answer holds already is no note of its own", run: {||
+      let words = $ADDED | get "words.md" | str trim
+      let asked = [...$CONSULTED ...(asked consult "Thanks") {note: $words}]
+      let sent = [...$asked "note n=1 path=<dir>/saved.md" "followup n=1 kind=owner to=plan k=1"]
+      let files = $ADDED | insert "saved.md" $"Thanks\n\n($words)\n"
+      let comment = [...$NOTE_WORDS "--comment"]
+      for steps in [$sent [...$sent $PLAN]] {
+        let held = run-factory $comment {steps: $steps, files: $files}
+        assert-ended $held 0 {n: 1, path: $"($held.folder)/saved.md"}
+        assert equal $held.changes []
+      }
+      for case in [
+        [name steps files];
+        ["the same words once more" [...$sent {note: $words}] $files]
+        ["a note that holds them inside a longer line" $sent ($files | update "saved.md" $"Thanks. ($words)")]
+        ["a note from before them" [...$CONSULTED "note n=1 path=<dir>/saved.md" ...(asked consult "Thanks") {note: $words}] $files]
+      ] {
+        let run = run-factory $comment {steps: $case.steps, files: $case.files}
+        assert equal [$run.exit_code $run.printed.n] [0 2] $case.name
+      }
+    }}
+    {name: "note: words that a worker had are a new note when they are said again, by any way", run: {||
+      let words = $ADDED | get "words.md" | str trim
+      let files = $ADDED | insert "saved.md" ($ADDED | get "words.md")
+      let jobs = [
+        [steps role report code];
+        [$CONSULTED plan $PLAN consult]
+        [$PASSED implement $DONE with-you]
+      ]
+      for job in $jobs {
+        let answered = [
+          ...$job.steps {note: $words} "note n=1 path=<dir>/saved.md" $"followup n=1 kind=owner to=($job.role) k=1" $job.report
+        ]
+        for case in [
+          [name steps arguments];
+          ["as the answer to the next ask" [...$answered ...(asked $job.code $words)] $NOTE_WORDS]
+          ["through Home" $answered $NOTE_WORDS]
+          ["through Home, with an ask open" [...$answered {ask: $job.code}] $NOTE_WORDS]
+          ["as a comment" [...$answered {note: $words}] [...$NOTE_WORDS "--comment"]]
+        ] {
+          let run = run-factory $case.arguments {steps: $case.steps, files: $files}
+          assert equal [$run.exit_code $run.printed.n] [0 2] $"($job.role), ($case.name)"
+          assert-holds (next-of [...$case.steps ...(facts-written $run)]) {action: followup, to: $job.role, kind: owner}
+        }
+      }
     }}
     {name: "note: a comment that fails is tried again, and counts once", run: {||
       let answers = {"orca bot item comment": [(declined busy) (declined busy) (accepted {})]}
@@ -6072,7 +6826,9 @@ def owner-words-cases []: nothing -> list<any> {
         assert equal (build-state [...$steps ...(facts-written $run)]).undelivered_notes []
       }
       let planner = run-factory (followup owner plan) {steps: (do $noted $CONSULTED), files: $files}
-      assert equal (text-sent $planner 1) $"($both)\n\nAnswer in a new report file, and report."
+      assert equal (text-sent $planner 1) $"($both)\n\n($WHOLE_ANSWER)"
+      let investigator = run-factory (followup owner investigate) {steps: (do $noted $INVESTIGATED_CONSULT), files: $files}
+      assert equal (text-sent $investigator 1) $"($both)\n\n($WHOLE_ANSWER)"
     }}
     {name: "followup --kind owner: nothing is sent or recorded without every word", run: {||
       let rounds = 1..3 | each {|n| [$"followup n=($n) kind=owner to=plan k=1" $PLAN] } | flatten
@@ -6312,7 +7068,9 @@ def landing-cases []: nothing -> list<any> {
   ] | each {|code| {name: $code} } | each-case "words typed on an ask reach the lead and merge nothing" {|case|
     let steps = [...$PASSED ...(asked $case.name "Merge it tomorrow")]
     let answered = run-factory $NEXT_ANSWERED {steps: $steps}
-    assert equal $answered.printed {action: owner-answered, answer: "Merge it tomorrow", code: $case.name}
+    assert equal $answered.printed {
+      action: owner-answered, code: $case.name, answer: "Merge it tomorrow", seen: (read-mark $steps)
+    }
     assert equal (merges-of (run-land $steps)) []
 
     # The lead puts the job in the owner's hands, or gives the words to the worker.
@@ -6713,8 +7471,16 @@ def branches-of [clone: record]: nothing -> list<string> {
   ^git -C $clone.path branch "--format=%(refname:short)" | lines
 }
 
-def run-close [how: string, options: record]: nothing -> record {
-  run-factory [close "--item" "12" $"--($how)"] ({from_copy: true} | merge $options)
+# These steps, which end with a comment of the owner's, and the note that `note --comment` saves
+# of it.
+def with-comment-noted [steps: list<any>]: nothing -> list<any> {
+  [...$steps $"note n=1 path=C:/work/comment.md said=(read-mark $steps)"]
+}
+
+# Closes a job. `read` are the steps that the lead has read, when it goes by the owner's words.
+def run-close [how: string, options: record, --read: list<any>]: nothing -> record {
+  let mark = if $read != null { ["--seen" $"(read-mark $read)"] } else { [] }
+  run-factory [close "--item" "12" $"--($how)" ...$mark] ({from_copy: true} | merge $options)
 }
 
 def closing-cases []: nothing -> list<any> {
@@ -7042,59 +7808,57 @@ def closing-cases []: nothing -> list<any> {
     {name: "close --abandoned: the owner's words on the newest ask are its ground, until they are taken as work", run: {||
       let words = asked blocked "That is all.\nYou can close it."
       let stopped = [...$BLOCKED_JOB ...$words]
-      let run = run-close abandoned {steps: $stopped}
+      let run = run-close abandoned {steps: $stopped} --read $stopped
       assert-ended $run 0 {closed: true}
       assert equal (do $cancels $run) ["orca bot item cancel 12 --reason My owner answered: That is all. You can close it. --json"]
 
-      let kept = run-close abandoned {steps: [...$PASSED ...(asked with-you "Never mind")]}
+      let looked = [...$PASSED ...(asked with-you "Never mind")]
+      let kept = run-close abandoned {steps: $looked} --read $looked
       assert-ended $kept 0 {closed: true}
       assert ($kept_pr in $kept.printed.notes)
       assert not ($kept.changes | any {|change| $change starts-with "gh " })
 
       for word in [stop " Stop " "do not merge" cancel] {
-        let refusal = run-close abandoned {steps: [...$PASSED ...(asked block $word)]}
+        let typed = [...$PASSED ...(asked block $word)]
+        let refusal = run-close abandoned {steps: $typed} --read $typed
         assert-ended $refusal 0 {closed: true}
         assert equal (do $cancels $refusal) [$"orca bot item cancel 12 --reason My owner answered: ($word | str trim) --json"]
       }
 
-      let long = run-close abandoned {steps: [...$BLOCKED_JOB ...(asked blocked (1..60 | each { "stop" } | str join " "))]}
+      let wordy = [...$BLOCKED_JOB ...(asked blocked (1..60 | each { "stop" } | str join " "))]
+      let long = run-close abandoned {steps: $wordy} --read $wordy
       assert ((do $cancels $long | first | str length) < 280)
 
-      let item = build-item $stopped
-      let unlisted = $item | update events { each {|event| if $event.ask? == true { $event | update text "Which way?" } else { $event } } }
       for case in [
-        [name options];
-        ["a start since" {steps: [...$stopped "dispatch k=2 role=implement row=complex"]}]
-        ["a follow-up since" {steps: [...$stopped "followup n=1 kind=owner to=implement k=1"]}]
-        ["a note since" {steps: [...$stopped $NOTE]}]
-        ["a newer ask" {steps: [...$stopped {ask: with-you}]}]
-        ["a button" {steps: [...$BLOCKED_JOB ...(asked blocked Yes)]}]
-        ["a button in small letters" {steps: [...$BLOCKED_JOB ...(asked blocked yes)]}]
-        ["a button with spaces around it" {steps: [...$BLOCKED_JOB ...(asked blocked " YES ")]}]
-        ["buttons that are not known" {steps: $stopped, extra: ($unlisted | select events)}]
+        [name read steps refused];
+        ["no mark" null $stopped "nothing says the job is abandoned"]
+        ["more words since" $stopped [...$stopped {note: "No, wait."}] "newer words"]
+        ["a start since" $stopped [...$stopped "dispatch k=2 role=implement row=complex"] "nothing says the job is abandoned"]
+        ["a follow-up since" $stopped [...$stopped "followup n=1 kind=owner to=implement k=1"] "nothing says the job is abandoned"]
+        ["a note since" $stopped [...$stopped $NOTE] "nothing says the job is abandoned"]
+        ["a newer ask" $stopped [...$stopped {ask: with-you}] "nothing says the job is abandoned"]
       ] {
-        let refused = run-close abandoned $case.options
-        assert equal $refused.printed {refused: "nothing says the job is abandoned"} $case.name
+        let options = {steps: $case.steps}
+        let refused = if $case.read == null { run-close abandoned $options } else { run-close abandoned $options --read $case.read }
+        assert equal $refused.printed {refused: $case.refused} $case.name
         assert equal $refused.changes [] $case.name
       }
     }}
     {name: "close --abandoned: the owner is told that an issue they were asked to close is still open", run: {||
       let left = "The issue https://github.com/octo-dev/widgets/issues/5 was left as it is."
-      let own_buttons = build-item [...$UNCHANGED_ISSUE ...(asked no-change Stop)]
-        | update events { update text { if $in != null { str replace "   - Yes (recommended)\n   - Stop" "   - Close the issue\n   - Keep it open" } } }
       let looking = [...$UNCHANGED_ISSUE ...(asked no-change "I will try it") ...(asked with-you Stop)]
       let closed_once = [...$UNCHANGED_ISSUE ...(asked no-change "Close the issue") "closed how=answered issue=closed"]
       for case in [
         [name options is_left];
         ["words that stop the job" {steps: [...$UNCHANGED_ISSUE ...(asked no-change "Never mind")]} true]
-        ["Stop, which is no button there" {steps: $UNCHANGED_ISSUE, extra: ($own_buttons | select events)} true]
+        ["Stop, which is no button there" {steps: [...$UNCHANGED_ISSUE ...(asked no-change Stop)]} true]
         ["Stop on a later ask" {steps: $looking} true]
         ["Stop once the issue was closed" {steps: [...$closed_once ...(asked with-you Stop)]} false]
         ["Stop once GitHub refused to close it" {steps: [...($closed_once | drop 1) "closed how=answered issue=open" ...(asked with-you Stop)]} true]
         ["Stop once it was asked about again" {steps: [...$closed_once ...(asked no-change Stop)]} true]
         ["Stop on an issue never asked about" {steps: [$ISSUE_JOB ...($BLOCKED_JOB | skip 1) ...(asked blocked Stop)]} false]
       ] {
-        let run = run-close abandoned $case.options
+        let run = run-close abandoned $case.options --read $case.options.steps
         assert-ended $run 0 {closed: true}
         assert equal ($left in $run.printed.notes) $case.is_left $case.name
         assert not ($run.changes | any {|change| $change starts-with "gh " }) $case.name
@@ -7127,7 +7891,7 @@ def closing-cases []: nothing -> list<any> {
 }
 
 def answered-cases []: nothing -> list<any> {
-  let will_do = asked null "I will do it"
+  let will_do = $TAKEN_OVER
   let closed = "orca bot item comment 12 --text FACTORY closed how=answered --json"
   [
     {name: "close --answered: refused with a recorded pull request", run: {||
@@ -7149,6 +7913,18 @@ def answered-cases []: nothing -> list<any> {
         ["a newer ask" [...$BLOCKED_JOB ...$will_do {ask: with-you}] false]
         ["I will do it" [...$BLOCKED_JOB ...$will_do] true]
         ["Done on a consult" [...$CONSULTED ...(asked consult Done)] true]
+        ["words on a consult" [...$CONSULTED ...(asked consult "Thanks")] true]
+        ["words on a consult with nothing to build" [...$NOTHING_TO_BUILD ...(asked consult "Thanks")] true]
+        ["words on a consult, and more before them" [...$CONSULTED {ask: consult} {note: "And the lexer?"} {answer: "Thanks"}] true]
+        ["Close the issue, and words after it" [...$UNCHANGED_ISSUE ...(asked no-change "Close the issue") {note: "Wait."}] true]
+        ["I will do it, typed, and thanks after it" [...$BLOCKED_JOB ...(asked blocked "I will do it") {note: "Thanks."}] true]
+        ["Done on another ask of a consult" [...$CONSULTED ...(asked with-you Done)] false]
+        ["I will do it, and words after it" [...$BLOCKED_JOB ...$will_do {note: "Thanks."}] true]
+        ["words on a consult that a worker is to get" [...$CONSULTED ...(asked consult "Why not both?") $NOTE] false]
+        ["words on a consult that a worker got" [...$CONSULTED ...(asked consult "Why not both?") $NOTE "followup n=1 kind=owner to=plan k=1"] false]
+        ["words on another ask of a consult" [...$CONSULTED ...(asked with-you "Thanks")] false]
+        ["an open ask of a consult" [...$CONSULTED {ask: consult}] false]
+        ["words that made a consult a change" [...$CONSULTED ...(asked consult "Yes, build it") "kind kind=change"] false]
         ["a consult without its answer" $INVESTIGATED_CONSULT false]
         ["a plan" $PLANNED false]
         ["a typed request that needs no change" [...$PLANNING $UNCHANGED] true]
@@ -7163,13 +7939,86 @@ def answered-cases []: nothing -> list<any> {
         ["one that a start came after" [...$looked "dispatch k=2 role=implement row=routine"] false]
         ["one that a follow-up came after" [...$looked "followup n=1 kind=header to=investigate k=1"] false]
       ] {
-        let run = run-close answered {steps: $case.steps, states: {ctx_1: (if $case.closes { "completed" } else { "working" })}}
+        let run = run-close answered {
+          steps: $case.steps, states: {ctx_1: (if $case.closes { "completed" } else { "working" })}
+        } --read $case.steps
         assert equal $run.exit_code (if $case.closes { 0 } else { 6 }) $"($case.name): ($run.stderr)"
         if not $case.closes {
           assert equal $run.printed {refused: "nothing says the job is answered"} $case.name
           assert equal $run.changes [] $case.name
         }
       }
+    }}
+    {name: "close --answered: without the mark the owner's words end nothing, and an option ends the job only alone", run: {||
+      let worded = [...$CONSULTED ...(asked consult "Thanks")]
+      let typed = [...$BLOCKED_JOB ...(asked blocked "I will do it")]
+      let pressed = [...$CONSULTED ...(asked consult Done)]
+      for case in [
+        [steps refused];
+        [$worded "nothing says the job is answered"]
+        [[...$typed {note: "Thanks."}] "newer words"]
+        [[...$typed {note: "Thanks."} $NOTE] "nothing says the job is answered"]
+        [[...$pressed {note: "Thanks."}] "newer words"]
+        [(with-comment-noted [...$pressed {note: "Thanks."}]) "newer words"]
+      ] {
+        let run = run-close answered {steps: $case.steps}
+        assert-ended $run 6 {refused: $case.refused}
+        assert equal $run.changes []
+      }
+      for steps in [$typed $pressed] { assert-ended (run-close answered {steps: $steps}) 0 {closed: true} }
+    }}
+    {name: "close: a refusal names the mark that the owner's words came without", run: {||
+      let worded = [...$CONSULTED ...(asked consult "Thanks")]
+      let stopping = [...$BLOCKED_JOB ...(asked blocked "Never mind")]
+      let thanked = [...$CONSULTED ...(asked consult Done) {note: "Thanks!"}]
+      let sent = "followup n=1 kind=owner to=plan k=1"
+      for case in [
+        [name how steps read is_named refused];
+        ["words" answered $worded null true "nothing says the job is answered"]
+        ["words that stop the job" abandoned $stopping null true "nothing says the job is abandoned"]
+        ["words after a button" answered $thanked null true "newer words"]
+        ["words after a button, for the end of the job" abandoned $thanked null true "nothing says the job is abandoned"]
+        ["words with the mark" answered $stopping $stopping false "nothing says the job is answered"]
+        ["words after those of the mark" answered [...$worded {note: "Wait."}] $worded false "newer words"]
+        ["words that a worker got" answered [...$worded $NOTE $sent] null false "nothing says the job is answered"]
+        ["a button alone" abandoned [...$CONSULTED ...(asked consult Done)] null false "nothing says the job is abandoned"]
+        ["a button of another ask, and words after it" abandoned [...$BLOCKED_JOB ...$will_do {note: "Never mind"}] null false "nothing says the job is abandoned"]
+        ["an open ask" answered [...$CONSULTED {ask: consult}] null false "nothing says the job is answered"]
+        ["no ask" abandoned $PASSED null false "nothing says the job is abandoned"]
+      ] {
+        let options = {steps: $case.steps}
+        let run = if $case.read == null { run-close $case.how $options } else { run-close $case.how $options --read $case.read }
+        assert equal [$run.exit_code $run.printed] [6 {refused: $case.refused}] $case.name
+        assert equal ($run.stderr has "; the owner's words need --seen <n>") $case.is_named $"($case.name): ($run.stderr)"
+      }
+    }}
+    {name: "close --answered: a button that ends the job does so whatever is written after it", run: {||
+      for case in [
+        [name turns steps words];
+        ["Close the issue" [[] ["--answered"]] [...$UNCHANGED_ISSUE ...(asked no-change "Close the issue")] "Thanks!"]
+        ["Keep it open" [[] ["--answered"]] [...$UNCHANGED_ISSUE ...(asked no-change "Keep it open")] "Thanks!"]
+        ["I will do it" [[] ["--answered"]] [...$UNCHANGED_ISSUE ...$will_do] "Thanks!"]
+        ["I will do it, on a blocked job" [["--answered"]] [...$BLOCKED_JOB ...$will_do] "Leave the branch as it is."]
+      ] {
+        let commented = [...$case.steps {note: $case.words}]
+        for flags in $case.turns {
+          let next = run-factory [...$NEXT ...$flags] {steps: $commented}
+          assert equal [$next.exit_code $next.printed] [0 {action: close, how: answered}] $case.name
+        }
+
+        # The mail of the comment may wake the turn before the mail of the answer does.
+        let noted = with-comment-noted $commented
+        assert equal (run-factory [...$NEXT "--answered"] {steps: $noted}).printed {action: close, how: answered} $case.name
+        for steps in [$commented $noted] {
+          let run = run-close answered {steps: $steps}
+          assert equal [$run.exit_code $run.printed?.closed?] [0 true] $"($case.name): ($run.stderr)"
+          assert not ($run.changes | any {|change| $change has "followup" }) $case.name
+        }
+      }
+    }}
+    {name: "close: no mark goes with --merged", run: {||
+      let run = run-close merged {steps: $PASSED} --read $PASSED
+      assert equal [$run.exit_code $run.changes] [2 []]
     }}
     {name: "next: a refused close --answered asks its owner once for each answer", run: {||
       let with_you = [...$PASSED ...(asked block "I will do it")]
@@ -7296,9 +8145,9 @@ def answered-cases []: nothing -> list<any> {
     }}
     {name: "close --answered --issue: the owner's own words close the issue or keep it", run: {||
       let run_issue = {|choice, answer, options = {}|
-        let steps = [...$UNCHANGED_ISSUE {ask: no-change, question: $ISSUE_QUESTION} {answer: $answer}]
+        let steps = [...$UNCHANGED_ISSUE {ask: no-change} {answer: $answer} ...($options.after? | default [])]
         let given = {from_copy: true, steps: $steps, answers: {"gh issue close": (reply "")}}
-        run-factory [close "--item" "12" "--answered" "--issue" $choice] ($given | merge $options)
+        run-factory [close "--item" "12" "--answered" "--issue" $choice "--seen" $"(read-mark $steps)"] ($given | merge ($options | reject --optional after))
       }
       let issue_writes = {|run| $run.changes | where $it starts-with "gh " }
       for words in ["Yes, close it." "close the issue"] {
@@ -7314,6 +8163,10 @@ def answered-cases []: nothing -> list<any> {
         assert equal (do $issue_writes $kept) [] $words
         assert equal (facts-written $kept) ["closed how=answered issue=kept"]
       }
+      let thanked = do $run_issue close "Yes, close it" {after: [{note: "Thanks."}]}
+      assert equal (facts-written $thanked) ["closed how=answered issue=closed"]
+      let changed = do $run_issue close "Leave it open" {after: [{note: "No, close it."}]}
+      assert equal (facts-written $changed) ["closed how=answered issue=closed"]
       let failed = do $run_issue close "Close it" {answers: {"gh issue close": (reply "" 1 "no access")}}
       assert-ended $failed 0 {closed: true}
       assert ($failed.printed.notes.0 starts-with "The issue https://github.com/octo-dev/widgets/issues/5 was not closed: ")
@@ -7321,22 +8174,25 @@ def answered-cases []: nothing -> list<any> {
     }}
     {name: "close --answered --issue: refused unless words on the newest ask chose, and nothing came after them", run: {||
       let yes = [...$UNCHANGED_ISSUE ...(asked no-change "Close it")]
-      let run_issue = {|arguments, steps| run-factory [close "--item" "12" ...$arguments] {from_copy: true, steps: $steps} }
+      let run_issue = {|arguments, steps|
+        run-factory [close "--item" "12" ...$arguments "--seen" $"(read-mark $yes)"] {from_copy: true, steps: $steps}
+      }
       for case in [
-        [name steps];
-        ["another ask" [...$UNCHANGED_ISSUE ...(asked with-you "Close it")]]
-        ["an ask of the lead's own" [...$UNCHANGED_ISSUE ...(asked null "Close it")]]
-        ["a button" [...$UNCHANGED_ISSUE {ask: no-change, question: $ISSUE_QUESTION} {answer: "Keep it open"}]]
-        ["no answer" [...$UNCHANGED_ISSUE {ask: no-change}]]
-        ["no ask" $UNCHANGED_ISSUE]
-        ["a newer ask" [...$yes {ask: no-change}]]
-        ["a start since" [...$yes "dispatch k=2 role=plan row=job"]]
-        ["a follow-up since" [...$yes "followup n=1 kind=owner to=plan k=1"]]
-        ["a note since" [...$yes $NOTE]]
+        [name steps refused];
+        ["another ask" [...$UNCHANGED_ISSUE ...(asked with-you "Close it")] "nothing says the job is answered"]
+        ["an ask of the lead's own" [...$UNCHANGED_ISSUE ...(asked null "Close it")] "nothing says the job is answered"]
+        ["no answer" [...$UNCHANGED_ISSUE {ask: no-change}] "nothing says the job is answered"]
+        ["no ask" $UNCHANGED_ISSUE "nothing says the job is answered"]
+        ["a newer ask" [...$yes {ask: no-change}] "nothing says the job is answered"]
+        ["a start since" [...$yes "dispatch k=2 role=plan row=job"] "nothing says the job is answered"]
+        ["a follow-up since" [...$yes "followup n=1 kind=owner to=plan k=1"] "nothing says the job is answered"]
+        ["a note since" [...$yes $NOTE] "nothing says the job is answered"]
+        ["a button" [...$UNCHANGED_ISSUE ...(asked no-change "Keep it open")] "nothing says the job is answered"]
+        ["more words since" [...$yes {note: "Wait, keep it open."}] "newer words"]
       ] {
         for choice in [close keep] {
           let run = do $run_issue ["--answered" "--issue" $choice] $case.steps
-          assert-ended $run 6 {refused: "nothing says the job is answered"}
+          assert-ended $run 6 {refused: $case.refused}
           assert equal $run.changes [] $case.name
         }
       }
@@ -12586,7 +13442,7 @@ def main [--only: string = ""] {
     (policy-cases) (routing-cases) (review-row-cases) (text-cases) (path-tag-cases) (report-cases) (state-cases)
     (forgery-cases) (fail-type-cases) (dod-cases) (crew-cases) (transition-cases) (answer-cases) (resume-cases) (early-wake-cases) (combined-cases) (start-cases)
     (brief-header-cases) (carry-cases) (land-cases) (adapter-cases)
-    (stand-in-cases) (refusal-cases) (upkeep-cases) (ownership-cases) (join-cases) (intake-cases) (backlog-cases) (idea-cases) (record-cases) (next-cases) (worker-cases) (look-first-cases) (push-guard-cases) (followup-cases)
+    (stand-in-cases) (refusal-cases) (upkeep-cases) (ownership-cases) (join-cases) (intake-cases) (backlog-cases) (idea-cases) (record-cases) (next-cases) (worker-cases) (look-first-cases) (consult-cases) (push-guard-cases) (followup-cases)
     (wait-cases) (second-job-cases) (app-cases) (history-cases) (feedback-cases) (as-bot-cases) (owner-words-cases) (issue-cases) (definition-cases) (ask-cases) (landing-cases) (closing-cases) (answered-cases) (changed-output-cases) (dry-run-cases) (usage-cases)
     (doctor-cases) (provision-cases) (routing-check-cases) (sweep-cases) (health-cases)
   ] | flatten | where name =~ $only

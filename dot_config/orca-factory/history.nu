@@ -30,12 +30,13 @@ const PUBLIC_ASKS = {
   conflict: "Asked the owner what to do: the branch kept conflicting"
   dod: "Asked the owner what to do: the definition of done was not met"
   no-change: "Asked the owner whether to close the issue: nothing needs changing"
+  consult: "Gave the owner the answer"
 }
 
 # The answers that anyone may read: the buttons of the factory's own asks. Every other answer is
 # told as an answer only.
 const PUBLIC_ANSWERS = [
-  "Allow one more round" Approve Cancel "Close the issue" "Do not merge" "I will look" "I will merge it" "Keep it open" "Land anyway" Resume Retry Stop "Try again"
+  "Allow one more round" Approve "Build it" Cancel "Close the issue" "Do not merge" Done "I will look" "I will merge it" "Keep it open" "Land anyway" Resume Retry Stop "Try again"
 ]
 
 # A brief's title once it is done, while it is under way and, where the first would claim too
@@ -44,6 +45,7 @@ const PUBLIC_ANSWERS = [
 const TITLES = {
   plan: ["Checked the request" "Checking the request"]
   look: ["Looked for ideas" "Looking for ideas"]
+  consult: ["Answered the question" "Answering the question" "Worked on the question"]
   rethink: ["Stepped back to look for a cause" "Stepping back to look for a cause"]
   investigate: ["Looked for the cause" "Looking for the cause"]
   build: ["Built it" "Building it" "Started building it"]
@@ -139,6 +141,11 @@ def outcome-words [report: record]: nothing -> any {
   }
 }
 
+# Whether a brief only asked a question: it came while the job was a consult.
+def is-question [state: record, brief: record]: nothing -> bool {
+  $state.asked_kind? == "consult" and ($state.kind_order? == null or $brief.order < $state.kind_order)
+}
+
 # The steps of the workers. `reports` are the state's reports, each with its `text`, which is
 # empty when the file is gone.
 def work-steps [state: record, reports: list<any>]: nothing -> list<any> {
@@ -154,6 +161,7 @@ def work-steps [state: record, reports: list<any>]: nothing -> list<any> {
     # while after its worker sent it, so only a worker that nothing can reach has ended.
     let is_running = $report == null and $is_newest and not $state.closed and not (is-out-of-reach $worker)
     let is_done = $report.outcome? == "done" and (other-kind $report) == null
+    let is_question = is-question $state $brief
 
     let kind = if $worker.role == "implement" {
       work-kind $brief {
@@ -161,7 +169,7 @@ def work-steps [state: record, reports: list<any>]: nothing -> list<any> {
         notes: ($state.notes | where order < $brief.order)
         has_builder: ($state.dispatches | any {|other| $other.role == "implement" and $other.order < $brief.order })
       }
-    } else if $worker.role == "review" or $brief.kind != "start" { $brief.kind } else if $worker.row? == "rethink" { "rethink" } else if $state.kind? == $SCOUT { "look" } else { $worker.role }
+    } else if $worker.role == "review" or $brief.kind != "start" { $brief.kind } else if $worker.row? == "rethink" { "rethink" } else if $is_question { "consult" } else if $state.kind? == $SCOUT { "look" } else { $worker.role }
 
     let names = if $worker.role == "review" {
       # A reviewer that ended without a report made no review, so the next one has its number.
@@ -177,7 +185,8 @@ def work-steps [state: record, reports: list<any>]: nothing -> list<any> {
     } else { $TITLES | get -o $kind | default $TITLES.again }
     let title = if $is_running { $names.1 } else if $is_done { $names.0 } else { $names.2? | default $names.0 }
 
-    let outcome = if $report != null { outcome-words $report } else if $is_running { "under way" } else { "no result" }
+    # A done answer tells the owner nothing to go ahead with yet, so its title says enough.
+    let outcome = if $is_question and $is_done { null } else if $report != null { outcome-words $report } else if $is_running { "under way" } else { "no result" }
     let is_review = $report.role? == "review"
     $steps = $steps | append {
       order: $brief.order
@@ -195,18 +204,8 @@ def work-steps [state: record, reports: list<any>]: nothing -> list<any> {
   $steps
 }
 
-# The buttons under an ask. Orca lists them after its question, as the last lines of the text,
-# whose own lists, such as a review's findings, come before the question.
-export def buttons-of [ask: record]: nothing -> list<string> {
-  $ask.question | default "" | str trim --right | lines | reverse | take while {|line| $line =~ '^   - ' }
-  | parse --regex '^   - (?<label>.+?)( \(recommended\))?\s*$' | get label
-}
-
 # A text on one line, and no longer than an ask shows it.
 def short-line []: any -> string { default "" | str trim | str replace --all --regex '\s+' ' ' | shortened $WORDS_LENGTH }
-
-# Whether an answer is in the owner's own words, and not one of the buttons.
-export def is-own-words [ask: record]: nothing -> bool { ($ask.answer.text? | default "" | str trim) not-in (buttons-of $ask) }
 
 # What the owner was asked and what they answered.
 def ask-steps [state: record]: nothing -> list<any> {
