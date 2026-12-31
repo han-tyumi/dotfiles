@@ -384,11 +384,13 @@ worktrees, and brings you each finished pull request to approve or to merge your
   up an earlier one: reopen it, or type the request.
 - **Looking for ideas** — ask "look for things to do in <repo>", with a focus if you like, and a
   planner reads that repo for work that no issue or pull request covers. It changes nothing and
-  brings at most eight ideas, on its item and in the list above: three for each repo, all of
-  them when you name one. "Start 4" makes an idea an ordinary job, whose planner checks it first,
-  and opens no issue; "drop 4" takes it off the list. A later look is told of both for 90 days,
-  so that it brings neither back. An idea leaves the list 30 days after it was found. One look runs
-  at a time in each repo. The ideas are in `~/.local/state/orca-factory/ideas/`.
+  brings at most eight ideas, which the bot posts in its Home chat when the look ends. They are also
+  on its item and in the list above: three for each repo, all of them when you name one. "Start 4"
+  makes an idea an ordinary job, whose planner checks it first, and opens no issue; "drop 4" takes
+  it off the list. When you wrote nothing since the bot's last list, the new one is numbered on from
+  it, so each number means one thing. A later look is told of both for 90 days, so that it brings
+  neither back. An idea leaves the list 30 days after it was found. One look runs at a time in each
+  repo. The ideas are in `~/.local/state/orca-factory/ideas/`.
 - **Stopping a job** — answer its ask with the button that refuses (`Stop`, `Cancel` or
   `Do not merge`, whichever it has), or on any ask in your own words ("that is all"). A pull
   request it opened, and its issue, stay as they are. On the ask to close an issue, your typed

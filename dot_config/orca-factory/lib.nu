@@ -2423,6 +2423,19 @@ export def health-mail [pending: int]: nothing -> string {
   $"FACTORY-HEALTH v1: not a job. Something waits for my owner.\nPending: ($pending)\n"
 }
 
+# The body of the mail that tells Home a look for ideas is over. `look` is {repo, item, added,
+# ground}: how many ideas it added, or null when they cannot be read, and why it ended early, or null.
+# It holds no words of a worker's or of the owner's.
+export def ideas-mail [look: record]: nothing -> string {
+  [
+    "FACTORY-IDEAS v1: not a job. A look for ideas is over."
+    $"Repo: ($look.repo)"
+    $"Item: ($look.item)"
+    $"Added: ($look.added | default unknown)"
+    (if $look.ground != null { $"Ended early: ($look.ground)" })
+  ] | compact | each { $"($in)\n" } | str join
+}
+
 # The question and options of an ask that `health` raises on the `Factory health` item.
 # `item` is the job item the ask is about, or null.
 export def health-ask-form [code: string, item: any]: nothing -> record {
@@ -2934,7 +2947,6 @@ export def look-notes [repo: string, ideas: list<any>]: nothing -> list<string> 
   [
     $"(if ($ideas | length) == 1 { '1 idea' } else { $'($ideas | length) ideas' }) for ($repo)"
     ...($ideas | each {|idea| $"($idea.title) \(($idea.kind), ($idea.size)\)" })
-    "Ask me in Home what there is to do."
   ]
 }
 

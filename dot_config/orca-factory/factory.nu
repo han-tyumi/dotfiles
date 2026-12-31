@@ -991,6 +991,24 @@ def "main idea" [
   }
 }
 
+# The line `backlog` prints for an idea.
+def idea-row [repo: string, idea: record]: nothing -> record {
+  {
+    repo: $repo, idea: $idea.id, title: $idea.title, kind: $idea.kind, size: $idea.size, why: $idea.why
+    found: ($idea.found | str substring 0..9)
+  }
+}
+
+# Prints the listed ideas of a repo, each with the `item` of the look that found it, and then how
+# many there are. The ideas of the look whose item is `--look` come first.
+def show-ideas [context: record, repo: string, --look: any] {
+  let facts = idea-facts (list-open-states $context.orca (load-policy $context.policy).factory.bot)
+  let ideas = listed-ideas (read-ideas (ideas-file $context.state $repo)) $facts
+  let ordered = ($ideas | where item == $look) ++ ($ideas | where item != $look)
+  for idea in $ordered { show $context (idea-row $repo $idea | insert item $idea.item) }
+  show $context {repo: $repo, ideas: ($ideas | length)}
+}
+
 # Lists the work a job could start from. The open issues of a repo come first, a line for each,
 # then the ideas that a look through it found, a line for each, then one line of counts: how
 # many issues are `startable`, how many `more` there are than were shown, how many `ideas` are
@@ -998,7 +1016,9 @@ def "main idea" [
 # open than was read. Without --repo it shows the first few of each repo that jobs may run in,
 # and with it more issues and every idea of that one, which need not have joined; --all shows
 # every issue of it. A repo with nothing to count has no line, and when that is every one of
-# them, one line says so.
+# them, one line says so. --ideas shows every idea of the repo and nothing else, with --look those
+# of the look with that item first. It asks GitHub nothing, and does not check that jobs may run in
+# the repo: one that no look went through has 0 ideas.
 #
 # A repo that cannot be read, or of which gh leaves out a field, is a line on stderr and leaves
 # the other repos be. So are a repo's ideas that cannot be read, which leave its issues be. The
@@ -1006,11 +1026,21 @@ def "main idea" [
 def "main backlog" [
   --repo: string
   --all
+  --ideas
+  --look: int  # The item of a look for ideas. With --ideas.
   --orca: path = "orca", --gh: path = "gh", --state: path, --policy: path, --dry-run
 ] {
   if $all and $repo == null { misuse "--all goes with --repo." }
+  if $ideas and ($repo == null or $all) { misuse "--ideas goes with --repo and without --all." }
+  if $look != null and not $ideas { misuse "--look goes with --ideas." }
+  if $look != null and $look < 1 { misuse "--look takes the number of a look's item, from 1 on." }
+  if $ideas and $repo !~ $REPO_NAME { misuse $"($repo) is not a repo's name." }
   run-command {||
     let context = open-context {orca: $orca, gh: $gh, state: $state, policy: $policy, dry_run: $dry_run}
+    if $ideas {
+      show-ideas $context ($repo | lowercase) --look $look
+      return
+    }
     let login = github-login $context
     let places = if $repo == null { list-allowed-repos $context $login } else {
       let standing = read-standing $context $repo $login
@@ -1047,12 +1077,7 @@ def "main backlog" [
       let shown = if $all { $work.issues } else { $work.issues | first $limit }
       for issue in $shown { show $context $issue }
       let shown_ideas = if $repo == null { $work.ideas | first $IDEAS_OF_EACH } else { $work.ideas }
-      for idea in $shown_ideas {
-        show $context {
-          repo: $work.repo, idea: $idea.id, title: $idea.title, kind: $idea.kind, size: $idea.size, why: $idea.why
-          found: ($idea.found | str substring 0..9)
-        }
-      }
+      for idea in $shown_ideas { show $context (idea-row $work.repo $idea) }
       let counts = {repo: $work.repo} | merge $work.counts | merge {
         more: (($work.issues | length) - ($shown | length)), ideas: ($work.ideas | length)
       }
@@ -2893,19 +2918,44 @@ def abandon-job [context: record, job: record, ground: string]: nothing -> list<
   $unended ++ $uncommitted ++ $worktrees.kept ++ ([$kept_branch $kept_pr $kept_issue] | compact)
 }
 
+# The ideas that a look added to its repo's.
+def added-ideas [context: record, state: record]: nothing -> list<any> {
+  (read-ideas (ideas-file $context.state $state.repo)).ideas | where item == $state.item
+}
+
 # What a look for ideas found, a line each, for the owner. The job ends also when the repo's ideas
 # cannot be read.
 def look-words [context: record, state: record]: nothing -> list<string> {
-  try {
-    let store = read-ideas (ideas-file $context.state $state.repo)
-    look-notes $state.repo ($store.ideas | where item == $state.item)
-  } catch {|problem| [$"The look through ($state.repo) is over. ($problem.msg)"] }
+  try { look-notes $state.repo (added-ideas $context $state) } catch {|problem|
+    [$"The look through ($state.repo) is over. ($problem.msg)"]
+  }
+}
+
+# Mails Home that a look for ideas is over, so that the owner reads there what it found. `ground`
+# is why one ended early, in the script's own words, or null. Returns what to tell the owner in the
+# job's chat, or null. A mail that does not go out is no error: the job is over.
+def tell-look [context: record, state: record, ground: any]: nothing -> any {
+  let added = try { added-ideas $context $state | length } catch { null }
+  let problem = try {
+    let bot = (load-policy $context.policy).factory.bot
+    let body_file = $"($context.state)/handoffs/ideas-($state.item)-(date now | format date '%Y%m%d-%H%M%S').md"
+    save-text $context $body_file (ideas-mail {repo: $state.repo, item: $state.item, added: $added, ground: $ground})
+    let mail = change-orca $context [
+      orchestration send "--to" $"bot:($bot)" "--type" handoff "--subject" $"Ideas for ($state.repo)" "--body-file" $body_file "--json"
+    ]
+    if not $mail.ok { orca-words $mail }
+  } catch {|failure| $failure.msg }
+  if $problem != null {
+    return $"Home may not have heard that this look is over: ($problem | one-line). Ask me there what there is to do."
+  }
+  if ($added | default 0) > 0 { "I post the ideas in Home." }
 }
 
 # Ends a job: its workers, its reminders, its reviewer's branch, its worktrees unless it was
 # abandoned, and its item, unless an earlier run closed that already. `--issue` is for the ask
 # `no-change` alone, whose options neither approve nor merge anything: there the owner's own words
-# may choose one. `--seen` goes with a close that the lead decided on the owner's words.
+# may choose one. `--seen` goes with a close that the lead decided on the owner's words. The first
+# run that ends a look for ideas tells Home.
 def "main close" [
   --item: int
   --merged
@@ -2927,6 +2977,7 @@ def "main close" [
     let said = read-words $job $seen
     let hint = missing-mark $job $seen
     mut issue_end: any = null
+    mut look_ground = "My owner ended it."
     let notes = if $merged {
       if $job.pr == null or (read-pr-state $context $job.pr.url) != "MERGED" {
         stop 6 {refused: "the pull request is not merged"} "The pull request is not merged."
@@ -2994,11 +3045,17 @@ def "main close" [
       if $ground == null {
         stop 6 {refused: "nothing says the job is abandoned"} $"Nothing says the job is abandoned($hint)."
       }
+
+      # A ground that quotes the owner stays on the item.
+      if $said == [] and ($job.refusals | is-empty) { $look_ground = $ground }
       abandon-job $context $job $ground
     }
     record-fact $context $item closed ({how: $ways.0} | merge (if $issue_end != null { {issue: $issue_end} } else { {} }))
     if $job.pr != null { refresh-history $context $item null $identity }
-    show $context {closed: true, notes: ($notes ++ (undelivered-words $job))}
+    let told = if $job.kind == $SCOUT and $job.closed_how == null {
+      tell-look $context $job (if not (is-look-done $job ($job.reports | last)) { $look_ground })
+    }
+    show $context {closed: true, notes: ($notes ++ (undelivered-words $job) ++ ([$told] | compact))}
   }
 }
 
