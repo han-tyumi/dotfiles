@@ -2259,6 +2259,10 @@ def ask-form [state: record, code: string, details: record]: nothing -> record {
       question: $"Nothing needs changing for issue #((issue-place $state.source).number). Close it?"
       options: ["Close the issue" "Keep it open"]
     }
+    "unchanged" => {
+      question: $"The (role-word ($state.reports | last).role | lowercase) found nothing to change: ($details.next)"
+      options: [Done]
+    }
     "consult" => {
       let answered = $"The (role-word ($state.reports | last).role | lowercase) has answered."
       if (is-buildable-answer $state) {
@@ -2377,19 +2381,27 @@ def request-changes-text [state: record]: nothing -> any {
   }
 }
 
-# The parts of a consult's ask: the answer, which stands before the job's own lines, and after
-# them what happened, who worked on it and what the owner can do.
-def consult-text [state: record]: nothing -> record {
-  let answer = answer-text (report-text (report-file $state ($state.reports | last))) $ANSWER_LENGTH
-  let build = if (is-buildable-answer $state) {
+# The parts of an ask that only shows what a worker found: its report, which stands before the
+# job's own lines, and after them what happened, who worked on it and what the owner can do. A
+# report that is no answer to a consult is led by its `Next`.
+def answer-parts [state: record, code: string]: nothing -> record {
+  let file = report-file $state ($state.reports | last)
+  let answer = answer-text (report-text $file) $ANSWER_LENGTH
+  let shown = if $answer == "" { "The report with the answer cannot be read any more. Ask again in your own words." } else { $answer }
+  let build = if $code == "consult" and (is-buildable-answer $state) {
     " `Build it` makes this an ordinary job, with a pull request for you to approve."
   }
+  let more = if $code == "consult" {
+    $"To ask more or to change something, answer in your own words: a new answer comes back here.($build)"
+  } else {
+    "To ask more, or to have something changed all the same, answer in your own words: a worker looks again."
+  }
   {
-    before: (if $answer == "" { "The report with the answer cannot be read any more. Ask again in your own words." } else { $answer })
+    before: ([(if $code != "consult" { next-line $file }) $shown] | compact | str join "\n\n")
     after: ([
       (told-history $state)
       (crew-block $state | str join "\n")
-      $"To ask more or to change something, answer in your own words: a new answer comes back here.($build) `Done` ends the job, and nothing is changed."
+      $"($more) `Done` ends the job, and nothing is changed."
     ] | compact | str join "\n\n")
   }
 }
@@ -2515,6 +2527,9 @@ def "main ask" [
 
     let is_answer = $job.kind == "consult" and $report.role? in [plan investigate] and $report.outcome? == "done"
     if $code == "consult" and not $is_answer { misuse "The ask consult needs a consult whose worker has answered." }
+    if $code == "unchanged" and (unchanged-ask $job $report) != "unchanged" {
+      misuse "The ask unchanged needs a worker that found nothing to change. For an issue's planner it is no-change."
+    }
 
     # Only one question needs the live pull request. Every other ask goes out without it when
     # GitHub cannot be read.
@@ -2532,7 +2547,7 @@ def "main ask" [
       let words = $"No missed line is left to ask about: ($job.pr.url) is closed, moved after its review or meets its definition of done."
       stop 6 {refused: $words} $words
     }
-    let finding = if $code in [blocked no-change] { next-line (report-file $job $report) }
+    let finding = if $code in [blocked no-change unchanged] { next-line (report-file $job $report) }
     let next = $finding | default "see its report." | shortened 80
     let fields = match $code {
       "budget" => {cap: $cap}
@@ -2543,7 +2558,7 @@ def "main ask" [
     let details = {bot: (load-policy $context.policy).factory.bot, cap: $cap, next: $next, sha: $pr.head?, lines: $missed}
     let doubts = if $code == "script-error" { doubted-records $job } else { [] }
     let added = if $comment_file != null { open --raw $comment_file | into string | str trim }
-    let parts = if $code == "consult" { consult-text $job } else { {before: $finding, after: null} }
+    let parts = if $code in [consult unchanged] { answer-parts $job $code } else { {before: $finding, after: null} }
     raise-ask $context $job (ask-form $job $code $details | merge {
       code: $code
       fields: $fields
@@ -3001,15 +3016,15 @@ def "main close" [
       # that the owner saw.
       let is_pressed = $said != [] and $is_ending and $issue == null
       let is_worded = $said != [] and not $is_pressed
-      let is_consult = $ask.code? == "consult" and $job.kind == "consult"
-      if $is_worded and $is_consult and (is-report-due $job) {
+      let takes_words = $ask.code? == "unchanged" or ($ask.code? == "consult" and $job.kind == "consult")
+      if $is_worded and $takes_words and (is-report-due $job) {
         stop 6 {refused: "an answer is under way"} "The worker's next answer is still to come."
       }
       if $is_worded and ($job.reports | last | get -o order | default (-1)) > ($said | last).order {
         stop 6 {refused: "a newer answer"} "A report came after the owner's words, and the owner has not seen it."
       }
       let is_answered = if $issue != null { $is_worded and $ask.code? == "no-change" } else {
-        (is-answered-job $job) or $is_pressed or ($is_worded and $is_consult)
+        (is-answered-job $job) or $is_pressed or ($is_worded and $takes_words)
       }
       if not $is_answered {
         stop 6 {refused: "nothing says the job is answered"} $"Nothing says the job is answered($hint)."
@@ -3038,8 +3053,8 @@ def "main close" [
       $issue_end = $settled.issue?
       let notes = [$settled.note? ...$unfinished] | compact
 
-      # The ask has shown the owner what the planner found.
-      if ($job.asks | last).code? == "no-change" { $notes } else { [...$found $no_change ...$notes] | compact }
+      # The ask has shown the owner what the worker found.
+      if ($job.asks | last).code? in [no-change unchanged] { $notes } else { [...$found $no_change ...$notes] | compact }
     } else {
       let ground = abandon-ground $context $job --said $said
       if $ground == null {

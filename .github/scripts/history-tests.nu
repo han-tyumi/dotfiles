@@ -276,17 +276,19 @@ def cases []: nothing -> list<any> {
       assert equal (steps-of ($ready | insert merged null)) (steps-of $ready)
     }}
     {name: "history-steps: the owner's own words stay out of the public title", run: {||
-      let asks = [(ask 1 merge Approve) (ask 3 merge "Use the blue one.") (ask 5 budget Stop) (ask 7 null "Blue.") (ask 9 merge-refused) (ask 10 no-change "Close the issue")]
+      let asks = [(ask 1 merge Approve) (ask 3 merge "Use the blue one.") (ask 5 budget Stop) (ask 7 null "Blue.") (ask 9 merge-refused) (ask 10 no-change "Close the issue") (ask 12 unchanged "Build it anyway.")]
       let steps = steps-of ($STATE | update asks $asks) | skip 1
       assert equal ($steps.title) [
         "Ready for you" "You approved it" "Ready for you" "You answered: Use the blue one." "Asked you: Which way?" "You answered: Stop"
         "Asked you: Which way?" "You answered: Blue." "GitHub refused the merge"
         "Asked you: Which way?" "You answered: Close the issue"
+        "Asked you: Which way?" "You answered: Build it anyway."
       ]
       assert equal ($steps.public_title) [
         "Ready for the owner" "The owner approved it" "Ready for the owner" "The owner answered" "Asked the owner for one more round"
         "The owner answered: Stop" "Asked the owner a question" "The owner answered" null
         "Asked the owner whether to close the issue: nothing needs changing" "The owner answered: Close the issue"
+        "Told the owner that nothing needs changing" "The owner answered"
       ]
     }}
     {name: "history-steps: a line of the ask's own text that is pasted as the answer is no button", run: {||

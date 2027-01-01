@@ -45,6 +45,10 @@ const REPO_ONLY_KEYS = [check_command changelog title_pattern lens_extra]
 # The owner's answers that refuse a merge the owner agreed to before.
 const REFUSALS = ["Do not merge" "Leave it open" "Stop" "Cancel"]
 
+# The asks that show what a worker found. None of them has a button that lets the job go on as it
+# stands, so the label of such a button is words there.
+const FINDING_ASKS = [consult unchanged no-change]
+
 # Caps that no policy key sets. Each merge of another job in the same repo can cost a job a
 # conflict round.
 const FIXED_CAPS = {fix: 3, polish: 2, checks: 2, reruns: 4, conflict: 4, escalation: 1, dod: 2, header: 1, nudge: 1}
@@ -861,8 +865,10 @@ def buttons-of [ask: record]: nothing -> list<string> {
 export def is-own-words [ask: record]: nothing -> bool { ($ask.answer.text? | default "" | str trim) not-in (buttons-of $ask) }
 
 # Whether the answer to an ask stands by itself, whatever the owner writes after it: a button of
-# any ask but a consult's.
-export def is-standing-answer [ask: record]: nothing -> bool { $ask.code != "consult" and $ask.answer.text? in (buttons-of $ask) }
+# any ask but one that only shows what a worker found.
+export def is-standing-answer [ask: record]: nothing -> bool {
+  $ask.code not-in [consult unchanged] and $ask.answer.text? in (buttons-of $ask)
+}
 
 # What the owner said on the newest ask, each {order, at, text}: the answer, and then all that
 # they wrote after one that does not stand by itself.
@@ -1529,14 +1535,14 @@ def task-title [role: string, item: int]: nothing -> string {
   $"(role-word $role) · item ($item) ($role)"
 }
 
-# Who worked on a job and what the review found, as at most six lines for a merge or
-# consult ask. A consult's ask holds the first line only.
+# Who worked on a job and what the review found, as at most six lines for an ask. One that only
+# shows what a worker found holds the first line only.
 export def crew-block [state: record]: nothing -> list<string> {
   let workers = $state.dispatches | get role | uniq | each {|role|
     let dispatch = $state.dispatches | where role == $role | last
     $"(role-word $role) \(($dispatch.row), ($dispatch.model)/($dispatch.effort)\)"
   } | str join ", "
-  if $state.kind == "consult" {
+  if $state.kind == "consult" or (unchanged-ask $state ($state.reports | last)) == "unchanged" {
     return [$"($workers), in the sidebar as '(task-title $state.newest.role $state.item)'"]
   }
 
@@ -1869,7 +1875,7 @@ def ask-action [code: string, cap: any = null]: nothing -> record {
 # Whether the owner's answer to an ask ends the job as answered.
 export def is-answered-done [ask: record]: nothing -> bool {
   let ending = match $ask.code {
-    "consult" => [Done]
+    "consult" | "unchanged" => [Done]
     "no-change" => ["Close the issue" "Keep it open"]
     _ => []
   }
@@ -1877,8 +1883,17 @@ export def is-answered-done [ask: record]: nothing -> bool {
 }
 
 # Whether an investigator's report is all that its job was for.
-def is-investigation-enough [state: record, report: record]: nothing -> bool {
-  $report.role == "investigate" and $state.kind != "consult" and $report.fix != "yes" and not $state.kind_changed
+def is-investigation-enough [state: record, report: any]: nothing -> bool {
+  if $report.role? != "investigate" or $report.outcome? != "done" or $report.fix? == "yes" { return false }
+  $state.kind != "consult" and not $state.kind_changed
+}
+
+# The code of the ask that shows the owner a report which found nothing to change, or null when the
+# report is no such one. An issue whose planner found nothing is the owner's to close or to keep.
+export def unchanged-ask [state: record, report: any]: nothing -> any {
+  let is_plan = needs-no-change $state $report
+  if $is_plan and (issue-place $state.source) != null { return "no-change" }
+  if $is_plan or (is-investigation-enough $state $report) { "unchanged" }
 }
 
 # Whether the owner's answer to the newest ask ends the job, with no more words that belong to it.
@@ -1888,20 +1903,16 @@ def is-ended-by-owner [state: record]: nothing -> bool {
 }
 
 # Whether a job may be closed as answered: its owner's answer to the newest ask says so and no
-# worker was sent on since, or an investigation is enough, or a look for ideas is done, or a typed
-# request needs no change, and nothing was asked for since. An issue that needs none is the
-# owner's to close or to keep.
+# worker was sent on since, or a look for ideas is done and nothing was asked for since. No other
+# job ends as answered on a worker's report alone.
 export def is-answered-job [state: record]: nothing -> bool {
   let ask = $state.asks | last
   if (is-ended-by-owner $state) {
     return ($state.dispatches ++ $state.followups | all {|comment| $comment.order < $ask.answer.order })
   }
   let report = $state.reports | last
-  if $report == null or ($state.undelivered_notes | is-not-empty) { return false }
-  let is_enough = (is-investigation-enough $state $report) or (is-look-done $state $report) or (
-    (needs-no-change $state $report) and (issue-place $state.source) == null
-  )
-  $report.order > $state.newest.brief_order and $is_enough
+  if not (is-look-done $state $report) or ($state.undelivered_notes | is-not-empty) { return false }
+  $report.order > $state.newest.brief_order
 }
 
 # What the owner's answer to the newest ask calls for, or null when the job goes on from
@@ -1926,7 +1937,7 @@ def answer-action [state: record, pr: any]: nothing -> any {
     _ if $ask.code == "consult" and $state.kind_changed => null
     "Land anyway" if $ask.code == "dod" => null
     _ if (is-ended-by-owner $state) => {action: close, how: answered}
-    "Approve" | "Allow one more round" | "Resume" | "Try again" => null
+    "Approve" | "Allow one more round" | "Resume" | "Try again" if $ask.code not-in $FINDING_ASKS => null
     _ if $label in $REFUSALS => {action: close, how: abandoned}
     "Create the issues" if $ask.code == "epic" => {action: epic-create}
     "I will look" | "I will merge it" => (ask-action with-you)
@@ -1939,6 +1950,19 @@ def answer-action [state: record, pr: any]: nothing -> any {
     }
     _ => $answered
   }
+}
+
+# The ask that shows the owner what a worker found, or what their answer to that same ask calls
+# for while nothing has acted on it: words that no turn has read yet are not asked over. A report
+# that came after the ask is a finding they have not seen, which is asked.
+def finding-action [state: record, pr: any, code: string]: nothing -> record {
+  let ask = $state.asks | last
+  let is_shown = $ask.code? == $code and ($state.reports | last).order < $ask.order
+  if $is_shown and $ask.answer? != null and not $ask.answer.handled {
+    let action = answer-action $state $pr
+    if $action != null { return $action }
+  }
+  ask-action $code
 }
 
 # Whether a reminder is still to wake the chat for the checks of this head.
@@ -2039,6 +2063,12 @@ def decide [state: record, pr: any, answered: bool, now: datetime]: nothing -> r
     if $report.role == "implement" and $can_escalate { return (start-action $state implement --escalate) }
     return (ask-action blocked)
   }
+  let unchanged_code = unchanged-ask $state $report
+  if $unchanged_code != null {
+    if $has_note { return (start-action $state $newest.role --row $newest.row) }
+    if (is-answered-job $state) { return {action: close, how: answered} }
+    return (finding-action $state $pr $unchanged_code)
+  }
   if $report.role == "plan" {
     let plan_row = $state.dispatches | where role == "plan" | last | get row
     if $plan_row == "epic" {
@@ -2046,26 +2076,17 @@ def decide [state: record, pr: any, answered: bool, now: datetime]: nothing -> r
       if $report.slices == 0 { return (ask-action blocked) }
       return {action: epic}
     }
-    if $state.kind == "consult" { return (ask-action consult) }
+    if $state.kind == "consult" { return (finding-action $state $pr consult) }
     if (is-look-done $state $report) {
       if $has_note { return (start-action $state plan --row job) }
       return {action: close, how: answered}
-    }
-    if (needs-no-change $state $report) {
-      if $has_note { return (start-action $state $newest.role --row $newest.row) }
-      if (is-answered-job $state) { return {action: close, how: answered} }
-      return (ask-action no-change)
     }
     let row = if $plan_row == "rethink" { higher-row $report.recommend $state.implement_row } else { $report.recommend }
     return (start-action $state implement --row $row --hint $report.path)
   }
   if $report.role == "investigate" {
-    if $state.kind == "consult" { return (ask-action consult) }
-    if not (is-investigation-enough $state $report) {
-      return (start-action $state implement --row $report.recommend --hint $report.path)
-    }
-    if $has_note { return (start-action $state $newest.role --row $newest.row) }
-    return {action: close, how: answered}
+    if $state.kind == "consult" { return (finding-action $state $pr consult) }
+    return (start-action $state implement --row $report.recommend --hint $report.path)
   }
   if $report.role == "implement" and $report.class =~ '^RECLASSIFY' {
     if ($state.reports | where role == "implement" and class =~ '^RECLASSIFY' | length) > 1 {
@@ -4404,8 +4425,9 @@ export def cut-comments [bodies: list<string>, limit: int]: nothing -> record {
 # source, report_file, lenses}, where a null `default_branch` leaves its field out, with
 # `ideas_file` for a scout, `pr_url` and `branch` for a reviewer and a rethink, `repro` (a
 # report's path) when its review runs a reproduction again, and `earlier_report` (the path of the
-# plan or the investigation before it, marked once its rethink was judged) for an implementer and
-# for a consult, whose new worker goes on from the last answer.
+# plan or the investigation before it, marked once its rethink was judged) for an implementer, for
+# a consult, whose new worker goes on from the last answer, and for a worker that looks again after
+# one that found nothing to change (`looks_again`).
 export def brief-header [fields: record]: nothing -> string {
   let policy = $fields.policy
   let skill = $"($fields.home)/.claude/skills/factory-worker"
@@ -4449,7 +4471,7 @@ export def brief-header [fields: record]: nothing -> string {
     $"Lenses: (if ($fields.lenses | is-empty) { 'none' } else { $fields.lenses | str join ', ' })"
     $"Check command: ($policy.check_command? | default 'none')"
     ...$review_lines
-    (if $fields.earlier_report? != null and ($fields.role == "implement" or $fields.kind == "consult") {
+    (if $fields.earlier_report? != null and ($fields.role == "implement" or $fields.kind == "consult" or $fields.looks_again? == true) {
       $"Earlier report: ($fields.earlier_report)"
     })
     ...$implement_lines
@@ -4805,6 +4827,7 @@ export def start-plan [state: record, policy: record, flags: record, facts: reco
     pr_url: $facts.pr?.url?
     branch: $facts.pr?.branch?
     earlier_report: (earlier-report $state)
+    looks_again: ((unchanged-ask $state (newest-look $state)) != null)
   }
   let finishing = finishing-text $pair.model $pair.effort
   let brief = [
@@ -4833,10 +4856,15 @@ export def start-plan [state: record, policy: record, flags: record, facts: reco
   }
 }
 
+# The newest plan or investigation that its worker finished, or null.
+def newest-look [state: record]: nothing -> any {
+  $state.reports | where role in [plan investigate] and outcome == done | last
+}
+
 # The path of the newest plan or investigation, or null. A rethink's is marked once a review
 # has judged the work it called for: what it decided is done then.
 def earlier-report [state: record]: nothing -> any {
-  let report = $state.reports | where role in [plan investigate] and outcome == done | last
+  let report = newest-look $state
   if $report == null { return null }
   let is_carried_out = $report.dispatch == $state.rethink.dispatch? and (rethink-verdict $state) != null
   $"($report.path)(if $is_carried_out { ' (carried out)' })"

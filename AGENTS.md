@@ -388,8 +388,11 @@ worktrees, and brings you each finished pull request to approve or to merge your
   names its cause and what the simplest correct fix is. A bug with no known cause starts with
   the investigator. When the request would solve the wrong problem you are asked first.
   To try or confirm something already built is a job too: the planner tries it where that is
-  safe and says what it could not try. When nothing needs changing, a typed request ends with
-  that answer, and an issue's item asks once whether to close the issue.
+  safe and says what it could not try. When nothing needs changing, the job's item shows you why
+  and waits: `Done`, or words that only thank or say it is enough ("ok", "thanks"), ends the job.
+  Anything else sends a worker to look again with your words: a question, "build it anyway", also a
+  bare yes or no. For an issue that a planner checked, the item asks whether to close the issue
+  instead; an issue that was only investigated stays as it is.
 - **Asking a question** — ask for an answer and no change ("ask the planner whether …", "plan X,
   change nothing") and a planner, or for a "why" the investigator, looks into it and changes
   nothing. The answer comes on the job's item, with the plan or the evidence below it. Ask
@@ -417,7 +420,7 @@ worktrees, and brings you each finished pull request to approve or to merge your
   neither back. An idea leaves the list 30 days after it was found. One look runs at a time in each
   repo. The ideas are in `~/.local/state/orca-factory/ideas/`.
 - **Stopping a job** — answer its ask with the button that refuses (`Stop`, `Cancel` or
-  `Do not merge`, whichever it has), or on any ask in your own words ("that is all"). A pull
+  `Do not merge`, whichever it has), or on any ask in your own words ("never mind"). A pull
   request it opened, and its issue, stay as they are. On the ask to close an issue, your typed
   yes or no counts like its buttons; on every other ask, words of your own approve and merge
   nothing.

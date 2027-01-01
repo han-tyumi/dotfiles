@@ -118,6 +118,7 @@ def usual-buttons [code: any]: nothing -> list<string> {
   match $code {
     "consult" => [Done "Build it"]
     "no-change" => ["Close the issue" "Keep it open"]
+    "unchanged" => [Done]
     _ => [Yes Stop]
   }
 }
@@ -1348,6 +1349,7 @@ const UNCHANGED = "report k=1 role=plan path=C:/work/1-plan.md recommend=none sl
 const UNCHANGED_ISSUE = [$ISSUE_JOB "dispatch k=1 role=plan row=job" $UNCHANGED]
 const INVESTIGATING = [$JOB "dispatch k=1 role=investigate row=any"]
 const NOT_FIXED = "report k=1 role=investigate path=C:/work/1-investigate.md recommend=routine fix=no"
+const ISSUE_NOT_FIXED = [$ISSUE_JOB "dispatch k=1 role=investigate row=any" $NOT_FIXED]
 const CONSULTED = [$CONSULT "dispatch k=1 role=plan row=job" $PLAN]
 const NOTHING_TO_BUILD = [$CONSULT "dispatch k=1 role=plan row=job" $UNCHANGED]
 const INVESTIGATED_CONSULT = [$CONSULT "dispatch k=1 role=investigate row=any" $NOT_FIXED]
@@ -1526,19 +1528,26 @@ def transition-cases []: nothing -> list<any> {
     ["the same, resumed" [...$oversized ...(asked with-you Resume)] {} {action: start, role: plan, row: job, hint: "blocked C:/work/1-plan.md"}]
     ["the same for a consult" [...($CONSULTED | drop 1) ($PLAN | str replace slices=0 slices=2)] {} {action: ask, code: consult}]
     ["a consult's plan" $CONSULTED {} {action: ask, code: consult}]
-    ["a typed request that needs no change" [...$PLANNING $UNCHANGED] {} {action: close, how: answered}]
+    ["a typed request that needs no change" [...$PLANNING $UNCHANGED] {} {action: ask, code: unchanged}]
+    ["the same, once its owner has the ask" [...$PLANNING $UNCHANGED {ask: unchanged}] {} {action: wait-owner}]
+    ["the same, looked at again with nothing found" [...$PLANNING $UNCHANGED ...(asked unchanged "Build it anyway") $NOTE "dispatch k=2 role=plan row=job" ($UNCHANGED | str replace k=1 k=2)] {} {action: ask, code: unchanged}]
+    ["the same, looked at again with a change to build" [...$PLANNING $UNCHANGED ...(asked unchanged "Build it anyway") $NOTE "dispatch k=2 role=plan row=job" ($PLAN | str replace k=1 k=2)] {} {action: start, role: implement, row: standard, hint: "C:/work/1-plan.md"}]
     ["the same, with an older note" [...$PLANNING $NOTE $UNCHANGED] {} {action: start, role: plan, row: job}]
     ["the same, with a newer note" [...$PLANNING $UNCHANGED $NOTE] {} {action: start, role: plan, row: job}]
     ["an issue that needs no change" $UNCHANGED_ISSUE {} {action: ask, code: no-change}]
     ["the same, for a bug" [($ISSUE_JOB | str replace kind=change kind=bug) ...($UNCHANGED_ISSUE | skip 1)] {} {action: ask, code: no-change}]
-    ["the same, for a bug that was typed" [($JOB | str replace kind=change kind=bug) ...($PLANNING | skip 1) $UNCHANGED] {} {action: close, how: answered}]
+    ["the same, for a bug that was typed" [($JOB | str replace kind=change kind=bug) ...($PLANNING | skip 1) $UNCHANGED] {} {action: ask, code: unchanged}]
     ["the same, with a note" [...$UNCHANGED_ISSUE $NOTE] {} {action: start, role: plan, row: job}]
     ["the same, once its owner is asked" [...$UNCHANGED_ISSUE {ask: no-change}] {} {action: wait-owner}]
     ["a consult that needs no change" [...($CONSULTED | drop 1) $UNCHANGED] {} {action: ask, code: consult}]
     ["an epic plan" [...$EPIC "report k=1 role=plan recommend=standard slices=3"] {} {action: epic}]
     ["an epic plan without slices" [...$EPIC "report k=1 role=plan recommend=standard slices=0"] {} {action: ask, code: blocked}]
     ["an epic plan with a note" [...$EPIC $NOTE "report k=1 role=plan recommend=standard slices=3"] {} {action: start, role: plan, row: epic}]
-    ["an investigation that fixes nothing" [...$INVESTIGATING $NOT_FIXED] {} {action: close, how: answered}]
+    ["an investigation that fixes nothing" [...$INVESTIGATING $NOT_FIXED] {} {action: ask, code: unchanged}]
+    ["the same, for an issue" $ISSUE_NOT_FIXED {} {action: ask, code: unchanged}]
+    ["the same, once its owner has the ask" [...$ISSUE_NOT_FIXED {ask: unchanged}] {} {action: wait-owner}]
+    ["the same, with a newer note" [...$ISSUE_NOT_FIXED $NOTE] {} {action: start, role: investigate, row: any}]
+    ["the same, looked at again with nothing found" [...$ISSUE_NOT_FIXED ...(asked unchanged "Why?") $NOTE "dispatch k=2 role=investigate row=any" ($NOT_FIXED | str replace k=1 k=2)] {} {action: ask, code: unchanged}]
     ["an investigation that fixes nothing, with a note" [...$INVESTIGATING $NOTE $NOT_FIXED] {} {action: start, role: investigate, row: any}]
     ["an investigation that asks for a fix" [...$INVESTIGATING ($NOT_FIXED | str replace fix=no fix=yes)] {} {action: start, role: implement, row: routine, hint: "C:/work/1-investigate.md"}]
     ["a consult's investigation" [$CONSULT ...($INVESTIGATING | skip 1) $NOT_FIXED] {} {action: ask, code: consult}]
@@ -1702,6 +1711,25 @@ def answer-cases []: nothing -> list<any> {
     ["Cancel" [...$PASSED ...(asked stalled Cancel)] $answered $abandoned]
     ["I will do it" [...$PASSED ...(asked null "I will do it")] $answered {action: close, how: answered}]
     ["Done on a consult" [...$CONSULTED ...(asked consult Done)] $answered {action: close, how: answered}]
+    ["Done on a plan with nothing to change" [...$PLANNING $UNCHANGED ...(asked unchanged Done)] $answered {action: close, how: answered}]
+    ["the same, without the flag" [...$PLANNING $UNCHANGED ...(asked unchanged Done)] {} {action: close, how: answered}]
+    ["Done on an investigation with nothing to fix" [...$INVESTIGATING $NOT_FIXED ...(asked unchanged Done)] $answered {action: close, how: answered}]
+    ["the same, for an issue" [...$ISSUE_NOT_FIXED ...(asked unchanged Done)] $answered {action: close, how: answered}]
+    ["Done on unchanged, and words after it" [...$PLANNING $UNCHANGED ...(asked unchanged Done) {note: "And the lexer?"}] $answered {action: owner-answered, answer: "Done\n\nAnd the lexer?", code: unchanged}]
+    ["thanks on unchanged" [...$PLANNING $UNCHANGED ...(asked unchanged "Ok, thanks")] $answered {action: owner-answered, answer: "Ok, thanks", code: unchanged}]
+    ["Build it on unchanged is words" [...$PLANNING $UNCHANGED ...(asked unchanged "Build it")] $answered {action: owner-answered, answer: "Build it", code: unchanged}]
+    ["Approve on unchanged, which has no such button, is words" [...$PLANNING $UNCHANGED ...(asked unchanged Approve)] $answered {action: owner-answered, answer: Approve, code: unchanged}]
+    ["Try again on unchanged is words" [...$PLANNING $UNCHANGED ...(asked unchanged "Try again")] $answered {action: owner-answered, answer: "Try again", code: unchanged}]
+    ["Resume on an investigation with nothing to fix is words" [...$INVESTIGATING $NOT_FIXED ...(asked unchanged Resume)] $answered {action: owner-answered, answer: Resume, code: unchanged}]
+    ["Try again on a consult is words" [...$CONSULTED ...(asked consult "Try again")] $answered {action: owner-answered, answer: "Try again", code: consult, buildable: true}]
+    ["Approve on no-change is words" [...$UNCHANGED_ISSUE ...(asked no-change Approve)] $answered {action: owner-answered, answer: Approve, code: no-change}]
+    ["words on unchanged that no turn has read are not asked over" [...$PLANNING $UNCHANGED ...(asked unchanged "Look at the lexer")] {} {action: owner-answered, answer: "Look at the lexer", code: unchanged}]
+    ["the same on no-change" [...$UNCHANGED_ISSUE ...(asked no-change "Try it with a long list")] {} {action: owner-answered, answer: "Try it with a long list", code: no-change}]
+    ["the same on a consult" [...$CONSULTED ...(asked consult "Why not both?")] {} {action: owner-answered, answer: "Why not both?", code: consult, buildable: true}]
+    ["unchanged is asked again once those words were acted on" [...$PLANNING $UNCHANGED ...(asked unchanged "Later") ...(asked with-you Resume)] $answered {action: ask, code: unchanged}]
+    ["Stop on unchanged, which has no such button" [...$PLANNING $UNCHANGED ...(asked unchanged Stop)] $answered $abandoned]
+    ["words on unchanged, saved as a note for a new planner" [...$PLANNING $UNCHANGED ...(asked unchanged "Build it anyway") $NOTE] {} {action: start, role: plan, row: job}]
+    ["words on unchanged, saved as a note for a new investigator" [...$INVESTIGATING $NOT_FIXED ...(asked unchanged "Why?") $NOTE] {} {action: start, role: investigate, row: any}]
     ["Close the issue" [...$UNCHANGED_ISSUE ...(asked no-change "Close the issue")] $answered {action: close, how: answered}]
     ["Keep it open" [...$UNCHANGED_ISSUE ...(asked no-change "Keep it open")] $answered {action: close, how: answered}]
     ["words on no-change" [...$UNCHANGED_ISSUE ...(asked no-change "Try it with a long list")] $answered {action: owner-answered, answer: "Try it with a long list", code: no-change}]
@@ -1877,7 +1905,8 @@ def combined-cases []: nothing -> list<any> {
     ["a closed item" [...$PASSED $nudge] {stalled: true, extra: {status: done}} {action: none}]
     ["a merged pull request" [...$PASSED $nudge] {stalled: true, pr: {state: MERGED}} {action: close, how: merged}]
     ["a closed pull request" [...$PASSED $nudge] {stalled: true, pr: {state: CLOSED}} {action: close, how: abandoned}]
-    ["an answer found by investigating" [...$INVESTIGATING $NOT_FIXED $nudge] $stalled $stalled_ask]
+    ["an answer found by investigating" [...$INVESTIGATING $NOT_FIXED $nudge] $stalled {action: ask, code: unchanged}]
+    ["that answer, once its owner is done with it" [...$INVESTIGATING $NOT_FIXED ...(asked unchanged Done) $nudge] $stalled $stalled_ask]
     ["an open ask" [...$PASSED {ask: merge} $nudge] $stalled {action: wait-owner}]
     ["an ask" [...$REVIEWED "report k=2 role=review verdict=block must=1" $nudge] $stalled {action: ask, code: block}]
     ["a job that moved after the nudge" [...$REVIEWED $nudge $CHANGES] $stalled {action: followup, to: implement, kind: fix}]
@@ -2086,7 +2115,7 @@ def start-cases []: nothing -> list<any> {
       assert-holds $plan {exit: 0, row: job, model: opus, effort: high, brief: null, escalation: {k: 2, fail: none}}
       assert equal ($plan.argv | skip 2 | first 4) ["--task" task_1 "--retry-of" ctx_1]
     }}
-    {name: "start-plan: only an implementer's brief and a consult's name the plan or the investigation before it", run: {||
+    {name: "start-plan: only an implementer's brief and a worker's that goes on from a finding name the plan or the investigation before it", run: {||
       let named = {|steps, flags| (plan-of $steps $flags).brief | lines | where $it starts-with "Earlier report: " }
       let first = {role: implement, row: standard}
       assert equal (do $named $PLANNED $first) ["Earlier report: C:/work/1-plan.md"]
@@ -2101,6 +2130,8 @@ def start-cases []: nothing -> list<any> {
       assert equal (do $named [$JOB] $first) []
       assert equal (do $named $PASSED $first) []
       assert equal (do $named $PLANNED {role: investigate, row: any}) []
+      assert equal (do $named $PLANNED {role: plan, row: job}) []
+      assert equal (do $named $BLOCKED_JOB {role: plan, row: job}) []
       let implemented = [...$PLANNED "dispatch k=2 role=implement row=standard" $PR ($DONE | str replace k=1 k=2)]
       assert equal (do $named $implemented {role: review}) []
 
@@ -2108,6 +2139,13 @@ def start-cases []: nothing -> list<any> {
       assert equal (do $named [$CONSULT] $planner) []
       assert equal (do $named $CONSULTED $planner) ["Earlier report: C:/work/1-plan.md"]
       assert equal (do $named $INVESTIGATED_CONSULT {role: investigate, row: any}) ["Earlier report: C:/work/1-investigate.md"]
+      for unchanged in [[...$PLANNING $UNCHANGED] $UNCHANGED_ISSUE] {
+        assert equal (do $named [...$unchanged $NOTE] $planner) ["Earlier report: C:/work/1-plan.md"]
+      }
+      assert equal (do $named [...$INVESTIGATING $NOT_FIXED $NOTE] {role: investigate, row: any}) ["Earlier report: C:/work/1-investigate.md"]
+      let blocked_look = [...$PLANNING $UNCHANGED $NOTE "dispatch k=2 role=plan row=job" "report k=2 role=plan outcome=blocked path=C:/work/2-plan.md"]
+      assert equal (do $named $blocked_look $planner) ["Earlier report: C:/work/1-plan.md"]
+      assert equal (do $named $twice $planner) []
     }}
     {name: "start-plan: a plan or an investigation raises a review's row, and never lowers it", run: {||
       for worker in [["role=plan row=job" "role=plan recommend=trivial slices=0"] ["role=investigate row=any" "role=investigate recommend=trivial fix=yes"]] {
@@ -4595,7 +4633,7 @@ def next-cases []: nothing -> list<any> {
       for case in [
         [flags steps expected];
         [["--answered"] $waiting {action: owner-answered, code: consult}]
-        [[] $waiting {action: ask, code: consult}]
+        [[] $waiting {action: owner-answered, code: consult}]
         [[] [...$waiting $NOTE] {action: followup, to: plan, kind: owner}]
       ] {
         let run = run-factory [...$NEXT ...$case.flags] {steps: $case.steps}
@@ -5263,20 +5301,25 @@ def look-first-cases []: nothing -> list<any> {
     assert equal (facts-written $run) ["malformed k=1 reason=header-line"]
   }
   $walks ++ $resumed ++ $recorded ++ $contradicted ++ [
-    {name: "next: an investigation that asks for no fix closes the job with its answer", run: {||
+    {name: "next: an investigation that asks for no fix ends the job once its owner has the answer", run: {||
       let looking = started [$JOB] investigate any
       let looked = record-of $looking.steps investigate {Fix: no, Next: "The cache is stale."} {} "Item: 12  Start: 1"
-      do $next $looked {action: close, how: answered}
-      let run = run-close answered {steps: $looked}
+      do $next $looked {action: ask, code: unchanged}
+      let refused = run-close answered {steps: $looked}
+      assert-ended $refused 6 {refused: "nothing says the job is answered"}
+      assert equal $refused.changes []
+      let answered = [...$looked ...(asked unchanged Done)]
+      do $next $answered {action: close, how: answered}
+      let run = run-close answered {steps: $answered}
       assert-ended $run 0 {closed: true}
       assert ($"orca worktree rm --worktree ($JOB_TREE) --delete-branch --json" in $run.changes)
       assert (facts-written $run | any {|fact| $fact starts-with "closed how=answered" })
       assert not ($run.calls | any {|call| $call has "worker-start" })
     }}
-    {name: "next: a plan with nothing to change ends a typed request, and asks about an issue", run: {||
+    {name: "next: a plan with nothing to change is shown to the owner, and asks about an issue", run: {||
       for case in [
         [job action];
-        [$JOB {action: close, how: answered}] [$ISSUE_JOB {action: ask, code: no-change}]
+        [$JOB {action: ask, code: unchanged}] [$ISSUE_JOB {action: ask, code: no-change}]
       ] {
         let planning = started [$case.job] plan job
         let planned = record-of $planning.steps plan {Recommend: none, Next: "It works."} {} "Item: 12  Start: 1"
@@ -5345,14 +5388,15 @@ def look-first-cases []: nothing -> list<any> {
       let row = $text | lines | where $it starts-with "| `owner-answered`" | first
       for part in [
         "nothing is ever approved or merged on words"
-        "On a `consult` ask it may begin with the label of the option they pressed; then the messages after it decide."
+        "On a `consult` or `unchanged` ask it may begin with the label of the option they pressed; then the messages after it decide."
         "When those only thank or agree, do what the label says: `Done` is `close --answered`, `Build it` is `next --build`."
         "When they say anything else, the label counts for nothing."
         "With a `seen`, every `close` and `next --build` of this row also takes `--seen <seen>`."
         "but for the code `no-change`" "`close --answered --issue close`" "`close --answered --issue keep`" "`ask --code no-change` again"
-        'on any ask ("stop", "never mind"), or that the job is over, on any ask but a `consult` one ("that is all"): `close --abandoned`'
+        'on any ask ("stop", "never mind"), or that the job is over, on any ask but a `consult` or `unchanged` one ("that is all"): `close --abandoned`'
         "go on as in the `close` row"
-        "a bare yes, no or ok, on a `consult` ask too): `ask --code with-you`"
+        "a bare yes, no or ok, on a `consult` ask too but not on an `unchanged` one): `ask --code with-you`"
+        'for the code `unchanged`: words that only thank, agree or say it is enough ("ok", "fine", "thanks", "that is all") are `close --answered`, and a bare yes or no is a note, as below'
         "for the code `consult`" '("done", "thanks", "that is all") are `close --answered`'
         "with `buildable`" '("build it", "yes, build it", "go ahead and build it") are `next --build`'
         "(exit 6 with `refused` `newer words`: as in the `close` row; any other exit 6: a note, as below)"
@@ -5381,7 +5425,7 @@ def look-first-cases []: nothing -> list<any> {
         assert (open --raw ($roles | path join $role.file) | lines | any {|line| $line has "eport headings" and $line has $role.heading }) $role.file
       }
       let investigator = open --raw ($roles | path join "investigate.md")
-      assert ($investigator has "`no` ends the job, and `Next` is then the answer your owner reads; a consult goes by step 7 instead.")
+      assert ($investigator has "`no` builds nothing, and `Next` is then the answer your owner is shown, in one whole sentence; a consult goes by step 7 instead.")
     }}
     {name: "the role files name every header line their reports need", run: {||
       let lines = {plan: [Recommend Slices], investigate: [Fix Recommend], implement: [PR Branch Head], review: [Verdict Reviewed-sha Findings Ran]}
@@ -6368,6 +6412,65 @@ def answer-recorded [steps: list<any>, answer: record, --kept: record = {}]: not
 # The comment that a run's ask showed on the item.
 def asked-text [run: record]: nothing -> string { open --raw $"($run.folder)/state/bodies/12-ask.md" }
 
+# Jobs that need no change walked through the script, from the first worker to the end of the job.
+def unchanged-cases []: nothing -> list<any> {
+  let next = {|steps, expected| assert-ended (run-factory $NEXT {steps: $steps}) 0 $expected }
+  let ask = [ask "--item" "12" "--code" unchanged]
+  let finding = "The badge is not needed, since the page shows the version; say so when you want it all the same."
+  let detail = "## Check\nThe page was read.\n\n## Open questions\nDo you want the badge?"
+  [
+    [name job role row header who];
+    ["a typed request's plan" $JOB plan job {Recommend: none, Slices: "0"} planner]
+    ["a typed request's investigation" $JOB investigate any {Recommend: routine, Fix: no} investigator]
+    ["an issue's investigation" $ISSUE_JOB investigate any {Recommend: routine, Fix: no} investigator]
+  ] | each-case "a job that needs no change waits for its owner, is looked at again and is closed" {|case|
+    let report = {role: $case.role, header: ($case.header | insert Next $finding), place: "Item: 12  Start: 1", detail: $detail}
+    let first = answer-recorded (started [$case.job] $case.role $case.row).steps $report
+    do $next $first.steps {action: ask, code: unchanged}
+    let asked = run-factory $ask {steps: $first.steps, files: $first.kept}
+    assert-ended $asked 0 {asked: true, code: unchanged}
+    assert equal (facts-written $asked) ["ask code=unchanged"]
+    let question = $asked.changes.0 | parse --regex '--ask (?<text>.*?) --option Done --recommended 1 ' | get 0.text
+    assert ($question starts-with $"The ($case.who) found nothing to change: The badge is not needed, since the page shows the version") $question
+    assert (($question | str length --grapheme-clusters) <= 140) $question
+    let text = asked-text $asked
+    assert ($text starts-with $"($finding)\n\n($detail)\n\nDone means: ") $text
+    for part in [
+      "\n\n**What happened**\n" $", in the sidebar as '"
+      "\n\nTo ask more, or to have something changed all the same, answer in your own words: a worker looks again. `Done` ends the job, and nothing is changed.\n"
+    ] { assert ($text has $part) $text }
+
+    let shown = [...$first.steps {ask: unchanged, context: $text}]
+    do $next $shown {action: wait-owner}
+    let words = [...$shown {answer: "Build it anyway, I want the badge."}]
+    assert-ended (run-factory [...$NEXT "--answered"] {steps: $words}) 0 {
+      action: owner-answered, code: unchanged, answer: "Build it anyway, I want the badge.", seen: (read-mark $words)
+    }
+    let noted = [...$words ...(facts-written (run-factory $NOTE_WORDS {steps: $words, files: $ADDED}))]
+    do $next $noted {action: start, role: $case.role, row: $case.row}
+
+    let sent = [...$noted $"dispatch k=2 role=($case.role) row=($case.row)"]
+    assert-holds (next-of $sent {later: 1min}) {action: wait-worker}
+    assert-ended (run-close answered {steps: $sent}) 6 {refused: "nothing says the job is answered"}
+    let second = answer-recorded $sent ($report | update place "Item: 12  Start: 2") --kept $first.kept
+    do $next $second.steps {action: ask, code: unchanged}
+
+    let thanked = [...$second.steps {ask: unchanged, context: $text} {answer: "Fine, that is all"}]
+    let close = run-close answered {steps: $thanked, files: $second.kept} --read $thanked
+    assert-ended $close 0 {closed: true, notes: []}
+    assert ($"orca bot item done 12 --note No change made: ($finding) --json" in $close.changes) ($close.changes | str join "\n")
+    assert ((facts-written $close | last) starts-with "closed how=answered")
+    for run in [$first.run $asked $second.run $close] { assert equal ($run.changes | where $it starts-with "gh ") [] }
+  } | append [
+    {name: "ask: a finding whose report is gone can still be asked about", run: {||
+      let run = run-factory [ask "--item" "12" "--code" unchanged] {steps: [...$PLANNING $UNCHANGED]}
+      assert-ended $run 0 {asked: true, code: unchanged}
+      assert ((asked-text $run) starts-with "The report with the answer cannot be read any more. Ask again in your own words.\n\nDone means: ")
+      assert ($run.changes.0 has " --ask The planner found nothing to change: see its report. --option Done --recommended 1 ")
+    }}
+  ]
+}
+
 # Consults walked through the script, from the first worker to the end of the job.
 def consult-cases []: nothing -> list<any> {
   let next = {|steps, expected| assert-ended (run-factory $NEXT {steps: $steps}) 0 $expected }
@@ -7025,7 +7128,11 @@ def ask-cases []: nothing -> list<any> {
         [["--code" merge] $PASSED] [["--code" budget] $PASSED] [["--code" budget "--cap" escalation] $PASSED]
         [["--code" checks] [$JOB]] [["--code" blocked] [$JOB]] [["--code" hello] $PASSED]
         [["--code" no-change] $PASSED] [["--code" no-change] [...$PLANNING $UNCHANGED]]
-        [["--code" no-change] [$ISSUE_JOB ...($PLANNED | skip 1)]]
+        [["--code" no-change] [$ISSUE_JOB ...($PLANNED | skip 1)]] [["--code" no-change] $ISSUE_NOT_FIXED]
+        [["--code" unchanged] $PASSED] [["--code" unchanged] [$JOB]] [["--code" unchanged] $PLANNED]
+        [["--code" unchanged] $UNCHANGED_ISSUE] [["--code" unchanged] $CONSULTED] [["--code" unchanged] $NOTHING_TO_BUILD]
+        [["--code" unchanged] $INVESTIGATED_CONSULT] [["--code" unchanged] $BLOCKED_JOB]
+        [["--code" unchanged] [...$INVESTIGATING ($NOT_FIXED | str replace fix=no fix=yes)]]
       ] {
         let run = run-factory [ask "--item" "12" ...$case.flags] {steps: $case.steps}
         assert equal $run.exit_code 2
@@ -7916,6 +8023,7 @@ def answered-cases []: nothing -> list<any> {
     }}
     {name: "close --answered: nothing changes unless the job is answered", run: {||
       let looked = [...$INVESTIGATING $NOT_FIXED]
+      let unchanged = [...$PLANNING $UNCHANGED]
       for case in [
         [name steps closes];
         ["a worker at work" $IMPLEMENTING false]
@@ -7942,12 +8050,23 @@ def answered-cases []: nothing -> list<any> {
         ["words that made a consult a change" [...$CONSULTED ...(asked consult "Yes, build it") "kind kind=change"] false]
         ["a consult without its answer" $INVESTIGATED_CONSULT false]
         ["a plan" $PLANNED false]
-        ["a typed request that needs no change" [...$PLANNING $UNCHANGED] true]
-        ["one that words came after" [...$PLANNING $UNCHANGED $NOTE] false]
+        ["a typed request that needs no change" $unchanged false]
+        ["one that its owner has the ask of" [...$unchanged {ask: unchanged}] false]
+        ["Done on one" [...$unchanged ...(asked unchanged Done)] true]
+        ["Done on one, and thanks after it" [...$unchanged ...(asked unchanged Done) {note: "Thanks."}] true]
+        ["words on one" [...$unchanged ...(asked unchanged "Ok, thanks")] true]
+        ["words on one that a worker is to get" [...$unchanged ...(asked unchanged "Build it anyway") $NOTE] false]
+        ["words on one that a worker got" [...$unchanged ...(asked unchanged "Build it anyway") $NOTE "dispatch k=2 role=plan row=job"] false]
+        ["words on another ask of one" [...$unchanged ...(asked with-you "Thanks")] false]
+        ["one that words came after" [...$unchanged $NOTE] false]
         ["an issue that needs no change" $UNCHANGED_ISSUE false]
         ["one that its owner keeps open" [...$UNCHANGED_ISSUE ...(asked no-change "Keep it open")] true]
         ["one that its owner wrote words on, without --issue" [...$UNCHANGED_ISSUE ...(asked no-change "Close it, please")] false]
-        ["an investigation" $looked true]
+        ["an investigation" $looked false]
+        ["Done on an investigation" [...$looked ...(asked unchanged Done)] true]
+        ["words on an investigation" [...$looked ...(asked unchanged "That is all")] true]
+        ["an issue's investigation" $ISSUE_NOT_FIXED false]
+        ["Done on an issue's investigation" [...$ISSUE_NOT_FIXED ...(asked unchanged Done)] true]
         ["one that wants a fix" [...$INVESTIGATING ($NOT_FIXED | str replace "fix=no" "fix=yes")] false]
         ["one whose owner said Build it" [...$looked "kind kind=change"] false]
         ["one that words came after" [...$looked $NOTE] false]
@@ -7968,8 +8087,11 @@ def answered-cases []: nothing -> list<any> {
       let worded = [...$CONSULTED ...(asked consult "Thanks")]
       let typed = [...$BLOCKED_JOB ...(asked blocked "I will do it")]
       let pressed = [...$CONSULTED ...(asked consult Done)]
+      let unchanged = [...$PLANNING $UNCHANGED ...(asked unchanged Done)]
       for case in [
         [steps refused];
+        [[...$PLANNING $UNCHANGED ...(asked unchanged "Thanks")] "nothing says the job is answered"]
+        [[...$unchanged {note: "Thanks."}] "newer words"]
         [$worded "nothing says the job is answered"]
         [[...$typed {note: "Thanks."}] "newer words"]
         [[...$typed {note: "Thanks."} $NOTE] "nothing says the job is answered"]
@@ -7980,7 +8102,7 @@ def answered-cases []: nothing -> list<any> {
         assert-ended $run 6 {refused: $case.refused}
         assert equal $run.changes []
       }
-      for steps in [$typed $pressed] { assert-ended (run-close answered {steps: $steps}) 0 {closed: true} }
+      for steps in [$typed $pressed $unchanged] { assert-ended (run-close answered {steps: $steps}) 0 {closed: true} }
     }}
     {name: "close: a refusal names the mark that the owner's words came without", run: {||
       let worded = [...$CONSULTED ...(asked consult "Thanks")]
@@ -8090,12 +8212,15 @@ def answered-cases []: nothing -> list<any> {
       assert equal $refused.changes [$left]
     }}
     {name: "close --answered: a typed request that needs no change ends with the planner's finding", run: {||
-      let planned = [$JOB $"dispatch k=1 role=plan row=job ($IN_FOLDER)" ($UNCHANGED | str replace "C:/work/1-plan.md" "<dir>/report.md")]
+      let planned = [
+        $JOB $"dispatch k=1 role=plan row=job ($IN_FOLDER)" ($UNCHANGED | str replace "C:/work/1-plan.md" "<dir>/report.md")
+        ...(asked unchanged Done)
+      ]
       let report = job-report plan {Recommend: none, Next: "The settings come back after a restart."}
       let run = run-close answered {steps: $planned, files: {"report.md": $report}}
       let finding = "No change made: The settings come back after a restart."
       assert-ended $run 0 {closed: true}
-      assert equal ($run.printed.notes | first) $finding
+      assert equal $run.printed.notes []
       assert ($"orca bot item done 12 --note ($finding) --json" in $run.changes)
       assert not ($run.changes | any {|change| $change has "gh issue" })
     }}
@@ -8219,7 +8344,7 @@ def answered-cases []: nothing -> list<any> {
     {name: "close --answered: an investigator's report is on the item already", run: {||
       let steps = [
         $JOB "dispatch k=1 role=investigate row=any worktree=id:repo-1::<dir>/tree"
-        "report k=1 role=investigate recommend=routine fix=no path=<dir>/tree/1-investigate.md"
+        "report k=1 role=investigate recommend=routine fix=no path=<dir>/tree/1-investigate.md" ...(asked unchanged Done)
       ]
       let report = build-report investigate {Next: "The cache is stale."}
       let run = run-close answered {steps: $steps, files: {"tree/1-investigate.md": $report}}
@@ -8227,10 +8352,10 @@ def answered-cases []: nothing -> list<any> {
       assert not ($run.changes | any {|change| $change has "--file" })
       let answer = "No change made: The cache is stale."
       assert ($"orca bot item done 12 --note ($answer) --json" in $run.changes)
-      assert equal $run.printed.notes [$answer]
+      assert equal $run.printed.notes []
 
       let lost = run-close answered {steps: $steps}
-      assert equal $lost.printed.notes ["No change made: see the report on the item."]
+      assert ("orca bot item done 12 --note No change made: see the report on the item. --json" in $lost.changes)
       let left = [...($steps | first 2) "report k=1 role=investigate outcome=blocked fix=none recommend=none path=<dir>/tree/1-investigate.md" ...$will_do]
       let blocked = build-report investigate {Outcome: blocked, Fix: none, Recommend: none, Next: "Needs a log."}
       let given_up = run-close answered {steps: $left, files: {"tree/1-investigate.md": $blocked}}
@@ -13591,7 +13716,7 @@ def main [--only: string = ""] {
     (policy-cases) (routing-cases) (review-row-cases) (text-cases) (path-tag-cases) (report-cases) (state-cases)
     (forgery-cases) (fail-type-cases) (dod-cases) (crew-cases) (transition-cases) (answer-cases) (resume-cases) (early-wake-cases) (combined-cases) (start-cases)
     (brief-header-cases) (carry-cases) (land-cases) (adapter-cases)
-    (stand-in-cases) (refusal-cases) (upkeep-cases) (ownership-cases) (join-cases) (intake-cases) (backlog-cases) (idea-cases) (record-cases) (next-cases) (worker-cases) (look-first-cases) (consult-cases) (push-guard-cases) (followup-cases)
+    (stand-in-cases) (refusal-cases) (upkeep-cases) (ownership-cases) (join-cases) (intake-cases) (backlog-cases) (idea-cases) (record-cases) (next-cases) (worker-cases) (look-first-cases) (unchanged-cases) (consult-cases) (push-guard-cases) (followup-cases)
     (wait-cases) (second-job-cases) (app-cases) (history-cases) (feedback-cases) (as-bot-cases) (owner-words-cases) (issue-cases) (definition-cases) (ask-cases) (landing-cases) (closing-cases) (answered-cases) (changed-output-cases) (dry-run-cases) (usage-cases)
     (doctor-cases) (provision-cases) (routing-check-cases) (sweep-cases) (health-cases)
   ] | flatten | where name =~ $only

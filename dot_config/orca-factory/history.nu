@@ -30,6 +30,7 @@ const PUBLIC_ASKS = {
   conflict: "Asked the owner what to do: the branch kept conflicting"
   dod: "Asked the owner what to do: the definition of done was not met"
   no-change: "Asked the owner whether to close the issue: nothing needs changing"
+  unchanged: "Told the owner that nothing needs changing"
   consult: "Gave the owner the answer"
 }
 
