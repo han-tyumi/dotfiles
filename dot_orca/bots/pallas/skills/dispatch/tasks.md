@@ -23,8 +23,7 @@ Role notes:
 - A plan for an epic gets "Write one slice file per PR".
 - A job with `previous_pr` gets that URL under Pointers.
 - An implementer that follows a plan or investigate report (the hint is its path) needs nothing for it: the script names that report in the brief.
-- A consult gets the question as its Goal and the line "Change nothing; answer in your report."
-- A routing review (my owner asks to review the routing) is a consult on plan `job` with the Goal "Do the review that `~/.config/orca-factory/routing.md` describes under Review."
+- A consult gets the question as its Goal and the line "Change nothing; answer in your report." A routing review (my owner asks to review the routing) is a consult on plan `job` with the Goal "Do the review that `~/.config/orca-factory/routing.md` describes under Review."
 - A look for ideas (the hint `template:scout`) gets the Goal "Find work worth doing in this repo that no open issue or pull request covers" and the line "Change nothing; write the ideas file the brief names."
 - A request that is a chosen idea (it says "This is an idea the factory found") names no protected path: its `Where:` line is the look's guess, not my owner's words, so the task gets `Allowed protected paths: none`.
 - An upkeep job (any other hint that starts `template:`) gets the Goal "Do what the issue asks." and protected paths only as the issue names them.
