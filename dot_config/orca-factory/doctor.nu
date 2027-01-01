@@ -776,8 +776,9 @@ def repo-file [context: record, repo: string, name: string]: nothing -> any {
 }
 
 # Which of the factory's two labels a repo has and lacks, in one line.
-def label-line [context: record, repo: string]: nothing -> string {
+def label-line [context: record, repo: string, repo_policy: any]: nothing -> string {
   if $context.policy == null { return "labels: not checked, since the policy file does not load" }
+  if $repo_policy.intake? == false { return "labels: not needed, since intake is off for this repo" }
   let missing = missing-labels $context.gh (require-policy $context) $repo
   if $missing == [] { "labels: present" } else { $"labels: (lacking-labels $missing $repo)" }
 }
@@ -797,10 +798,11 @@ def repo-lines [context: record, repo: string]: nothing -> list<string> {
   let view = $view_run.stdout | from json
   let heads = read-heads $context.gh $repo
   let branch = $heads.default_branch
-  let check_command = try {
+  let repo_policy = try {
     let login = gh-output $context.gh [api user "--jq" ".login"] | str trim
-    (policy-for (require-policy $context) $repo {login: $login, path: null, os: $nu.os-info.name}).check_command?
+    policy-for (require-policy $context) $repo {login: $login, path: null, os: $nu.os-info.name}
   } catch { null }
+  let check_command = $repo_policy.check_command?
   let rules = api-read $context [$"repos/($repo)/rules/branches/($branch)"]
   let classic = api-read $context [$"repos/($repo)/branches/($branch)/protection"]
   let is_private = $view.private? | default $heads.private
@@ -823,7 +825,7 @@ def repo-lines [context: record, repo: string]: nothing -> list<string> {
     $"squash merge commit: title ($view.squash_merge_commit_title?), message ($view.squash_merge_commit_message?)"
     $"delete branch on merge: (if $view.delete_branch_on_merge? == true { 'on' } else { 'off' })"
     $"default branch ($branch): ($protection.words)"
-    (label-line $context $repo)
+    (label-line $context $repo $repo_policy)
     (guard-line $context $repo)
   ] ++ (if $app_check != null {
     [$"GitHub App: (if $app_check.exit_code == 0 { $'($app | shown-author) may work here' } else { last-words $app_check })"]

@@ -128,7 +128,7 @@ const EXCLUDED_WORDS = {
   "not owned": "its owner is not one the factory works for"
   "excluded": "the policy keeps it out"
   "wrong os": "the policy keeps it off this system"
-  "factory source": "the factory itself is made from this clone"
+  "factory source": "the factory itself is made from this clone, and its own row in the policy does not open it"
 }
 
 # How long a run waits for another one that is changing the ideas of a repo, and when a lock

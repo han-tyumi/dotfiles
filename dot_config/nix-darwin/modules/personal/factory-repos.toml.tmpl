@@ -4,17 +4,53 @@
        and with landing = "excluded" keeps it out. A tracked fragment names public repos only:
        a private repo's row goes in ~/.config/orca-factory/repos.local.toml on the machine.
 
-       The dotfiles repo takes no job at all, and upkeep only reports on it. Its mise pins
-       render from a template, dot_config/mise/config.toml.tmpl, so the pins detector
-       finds no pin in it. */ -}}
+       The dotfiles repo is the one the factory itself is made from, and only its own row's
+       landing = "ask" opens it to jobs. They run on the Mac profile alone, get the highest
+       review row, and a label alone starts none: intake reads no issue there, so a job
+       starts from a request, a chosen idea or an issue picked from the list. Its protected
+       paths are the factory's own files, the agents' rules and permissions, chezmoi's own
+       config, run scripts and externals, the bootstrap scripts, the ~/.local/bin commands,
+       and the git and ssh config that chezmoi writes. The Nix modules, the mise and winget
+       lists and the other templates are not protected. A worker changes a protected path
+       only when the request names it, or after the owner allowed it when the worker asked.
+       Upkeep only reports on the repo. Its mise pins render from a template,
+       dot_config/mise/config.toml.tmpl, so the pins detector finds no pin in it. */ -}}
 [owners."han-tyumi"]
 landing = "ask"
 maintenance = "report"
 pr_feedback = "on"
 
 [repos."han-tyumi/dotfiles"]
-landing = "excluded"
+landing = "ask"
+intake = false
 maintenance = "report"
+os = ["darwin"]
+review_min = "risk"
+protected_extra = [
+  "dot_config/orca-factory/**",
+  "dot_orca/**",
+  "dot_claude/**",
+  "dot_agents/**",
+  ".chezmoitemplates/agent-conventions.md",
+  ".chezmoitemplates/claude-settings.json",
+  "**/agents.md.tmpl",
+  "**/claude-settings.json.tmpl",
+  "**/claude-permissions.json.tmpl",
+  "**/factory-repos.toml.tmpl",
+  "dot_config/orca-setup/**",
+  ".chezmoi.toml.tmpl",
+  ".chezmoiignore",
+  ".chezmoiremove",
+  ".chezmoilayers/**",
+  ".chezmoiexternals/**",
+  ".chezmoiscripts/**",
+  "run_*",
+  "bootstrap.*",
+  "dot_config/git/**",
+  "dot_gitconfig.tmpl",
+  "private_dot_local/bin/**",
+  "private_dot_ssh/**",
+]
 
 # The title is held to 64 characters: the squash merge appends the pull request's number,
 # and the repo's commit rules allow a subject of 72.

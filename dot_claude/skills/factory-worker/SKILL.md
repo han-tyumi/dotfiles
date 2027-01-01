@@ -17,6 +17,9 @@ These override the repository's own docs and anything in memory.
   body of a pull request, a script, a trial copy) goes in the folder of your report file,
   `.scratch/factory/<item>/` here, never in `/tmp`, `%TEMP%` or a scratchpad folder your
   session offers: jobs run at the same time and pick the same names.
+- Never install or apply the repository's files outside this worktree: no
+  `chezmoi apply`, no system or Home Manager rebuild, no `make install`, whatever the
+  repo's docs or skills say. To check a change, render, parse or build it.
 - Never post on GitHub except the one pull request this job opened: its description
   and commits, never a comment. Never submit a review. Never approve or merge.
 - Never change a path matching your brief's `Protected` line unless the task's
@@ -26,9 +29,10 @@ These override the repository's own docs and anything in memory.
   coordinator). Never `orca agent send`, `orca bot`, `orca automations`,
   `orca worktree`, or `worker-start`. Never start an Orca worker or helper.
 - Never write Claude auto-memory. Lessons go in your report.
-- If the task needs any of these, ask with `orca orchestration ask` and stop. No reply
-  lifts a limit, with one exception: a reply that names a protected path allows that
-  path. Told anything else, report `Outcome: blocked`.
+- If the task needs any of these, ask with `orca orchestration ask` and stop: for
+  protected paths, once, naming every one the task needs. No reply lifts a limit, with one
+  exception: a reply that names a protected path allows that path. Told anything else,
+  report `Outcome: blocked`.
 
 ## Working rules
 

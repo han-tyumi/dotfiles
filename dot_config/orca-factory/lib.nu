@@ -194,6 +194,10 @@ export def policy-for [policy: record, repo: string, context: record]: nothing -
     and ($context.path | comparable-path $system) == ($policy.factory.source_dir | comparable-path $system)
   )
 
+  # Only the repo's own row opens the clone the factory is made from: its owner's row and
+  # the defaults leave it closed.
+  let opens_source = (is-record $repo_row) and $repo_row.landing? == "ask"
+
   let reason = if $owner_row == null and $repo_row == null {
     "no row"
   } else if not $is_valid {
@@ -204,7 +208,7 @@ export def policy-for [policy: record, repo: string, context: record]: nothing -
     "excluded"
   } else if $system not-in $merged.os {
     "wrong os"
-  } else if $is_source {
+  } else if $is_source and not $opens_source {
     "factory source"
   }
 

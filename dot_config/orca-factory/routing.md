@@ -1,8 +1,9 @@
 # Routing reference
 
 The owner's reference for the routing rows of `policy.toml`. No chat loads it; the routing
-review reads it. A row changes only by the owner's one-line edit to the policy template.
-`upkeep.nu` and `doctor.nu` parse the Snapshot. Prices are list dollars per million tokens.
+review reads it and changes nothing. A row changes only in the policy template, by the owner's
+edit or by a dotfiles job the owner asked for. `upkeep.nu` and `doctor.nu` parse the Snapshot.
+Prices are list dollars per million tokens.
 
 ## Snapshot
 

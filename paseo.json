@@ -7,7 +7,7 @@
       "instructions": "`<area>: <imperative summary>` — e.g. \"bootstrap.sh: use a generic example key name in the SSH prompt\". Plain sentences, not Conventional Commits; no feat:/fix: prefixes or parenthesized scopes."
     },
     "pullRequest": {
-      "instructions": "This repo does not use pull requests; changes land directly on `main`. If a description is ever needed, keep it to one paragraph: what changed and why."
+      "instructions": "Changes made by hand land directly on `main`, with no pull request. When one is opened, keep its description to one paragraph: what changed and why."
     }
   }
 }

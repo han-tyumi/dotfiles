@@ -298,6 +298,13 @@ def policy-cases []: nothing -> list<any> {
     ["a system the repo leaves out" $REPO {repos: {$REPO: {os: [darwin]}}} {} "wrong os"]
     ["macos is darwin" $REPO {repos: {$REPO: {os: [darwin]}}} {os: macos} null]
     ["the factory's source" $REPO {repos: {$REPO: {}}} {path: 'c:\users\DEV\dotfiles\'} "factory source"]
+    ["the factory's source, with landing from its owner's row" $REPO {owners: {octo-dev: {landing: ask}}, repos: {$REPO: {review_min: risk}}} {path: 'c:\users\DEV\dotfiles\'} "factory source"]
+    ["the factory's source, opened by its own row" $REPO {repos: {$REPO: {landing: ask}}} {path: 'c:\users\DEV\dotfiles\'} null]
+    ["the factory's source on macos" $REPO {repos: {$REPO: {os: [darwin]}}} {path: "C:/Users/dev/dotfiles", os: macos} "factory source"]
+    ["the factory's source, opened on its own system" $REPO {repos: {$REPO: {landing: ask, os: [darwin]}}} {path: "C:/Users/dev/dotfiles", os: macos} null]
+    ["the factory's source, on a system its row leaves out" $REPO {repos: {$REPO: {landing: ask, os: [darwin]}}} {path: 'c:\users\DEV\dotfiles\'} "wrong os"]
+    ["the factory's source, opened by its own row under an excluded owner" $REPO {owners: {octo-dev: {landing: excluded}}, repos: {$REPO: {landing: ask}}} {path: 'c:\users\DEV\dotfiles\'} null]
+    ["the factory's source, excluded by its own row" $REPO {repos: {$REPO: {landing: excluded}}} {path: 'c:\users\DEV\dotfiles\'} "excluded"]
     ["a repo that is not cloned" $REPO {repos: {$REPO: {}}} {path: null} null]
   ] | each-case "policy-for" {|case|
     let result = policy-for (with-rows $case.policy) $case.repo ($CONTEXT | merge $case.context)
@@ -10792,6 +10799,8 @@ def doctor-cases []: nothing -> list<any> {
       ] {
         assert equal (run-doctor ["--repo" $REPO] {answers: [{call: "gh label list", replies: [(labels-of $case.labels)]}]}).lines.7 $case.line
       }
+      let without_intake = run-doctor ["--repo" $REPO] {rows: {repos: {$REPO: {intake: false}}}, answers: [{call: "gh label list", replies: [(labels-of [bug])]}]}
+      assert equal $without_intake.lines.7 "labels: not needed, since intake is off for this repo"
       let unguarded = run-doctor ["--repo" $REPO] {is_guarded: false}
       assert equal $unguarded.lines.8 $"push guard: off; run factory.nu join --repo ($REPO)"
       let unreadable = run-doctor ["--repo" $REPO] {clone_path: "C:/none"}

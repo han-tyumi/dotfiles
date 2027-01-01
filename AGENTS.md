@@ -287,11 +287,36 @@ worktrees, and brings you each finished pull request to approve or to merge your
   `landing = "excluded"` keeps a repo out. A repo with no row of its own or its owner's takes
   no job and no upkeep; a repo given a row in both a fragment and `repos.local.toml` is a TOML
   error that stops every script until one row goes. `doctor.nu --repo <owner>/<name>` prints
-  what a repo lacks before it joins. In `personal`'s fragment the dotfiles row
-  takes no job at all, and upkeep only reports on it. The pins detector finds no pin
-  there, since the mise pins render from `dot_config/mise/config.toml.tmpl`; the
-  security detector is silent in any repo whose Dependabot alerts are off, which the
-  doctor warns of.
+  what a repo lacks before it joins. In the dotfiles repo upkeep only reports. The pins
+  detector finds no pin there, since the mise pins render from
+  `dot_config/mise/config.toml.tmpl`; the security detector is silent in any repo whose
+  Dependabot alerts are off, which the doctor warns of.
+- **Jobs in this repo** — the clone the factory is made from takes a job only when its own
+  row says `landing = "ask"`; its owner's row does not open it. `personal`'s fragment opens
+  it on the Mac profile (a job asked for on another system is refused), with
+  `review_min = "risk"`, the highest review row, for every job, and with `intake = false`,
+  so a label alone starts nothing: a job starts from your request, a chosen idea or an
+  issue you pick from the list. The row's `protected_extra` adds to the protected paths the
+  factory's own files, the agents' rules and permissions, chezmoi's own config, run scripts
+  and externals, the bootstrap scripts, the `~/.local/bin` commands, and the git and ssh
+  config that chezmoi writes. The Nix modules (which hold the Mac's git identity and
+  signing), the mise and winget lists and the other templates are not protected, though
+  `apploi` runs or installs from them. Protection is a rule for the worker and blocks
+  nothing by itself: the worker changes a protected path only when your request names it,
+  or after you allowed it when the worker asked, and the ask for the merge lists the
+  protected paths the pull request touches. The tests and this file are protected by
+  default (`.github/**`, `**/AGENTS.md`), so a request that needs them names them. A job
+  works in its own worktree and opens a pull request like any other, whose text is public:
+  it names no private repo, machine or person. It never runs `chezmoi apply`, `apploi` or a
+  rebuild, so a merged change reaches a machine only when you run `apploi` there (`-c` is
+  enough for the factory's own files). Until the source has pulled it the doctor fails
+  there; the doctor does not see whether the change was applied. `apploi` skips its pull
+  while the source has uncommitted changes, and with commits of your own that are not
+  pushed yet the pull cannot fast-forward: `git pull --rebase` in the source brings the
+  two together. The doctor also fails for this clone until the push guard is set in it,
+  which the first job does (or the two commands below). The guard then refuses a push to
+  `main` from a linked worktree of this checkout, an agent's own included, so land on
+  `main` from the main checkout.
 - **The push guard** — goes in the clone's own config, which its worktrees share. It is set
   when a repo joins, and by every job whose clone lacks it; `doctor.nu` fails for a clone
   without it. To set it sooner, on either OS, run `factory.nu join --repo <owner>/<name>`, or
@@ -416,7 +441,8 @@ worktrees, and brings you each finished pull request to approve or to merge your
   pauses intake, upkeep, the digest and the sweep's detectors (`hold off` lets them go,
   `hold status` reads it); jobs already running carry on. After 7 days a hold fails the
   doctor until `hold on` is run again.
-- **Changing the definition** — edit the source, commit and push to `main`, then run
+- **Changing the definition** — edit the source, commit and push to `main`, or merge a
+  job's pull request (see **Jobs in this repo**), then run
   `apploi -c` on each machine; until then that machine keeps the old text. After a lead
   skill changes, `/clear` the bot's Home chat if it has loaded that skill.
 - **Recovery** — `chezmoi diff --recursive ~/.orca/bots/pallas` shows what the

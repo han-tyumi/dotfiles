@@ -46,4 +46,4 @@ A repeat needs no memory: a second retry or nudge exits 3, and the dispatch skil
 
 **Access failures.** Raise the ask on this item with the Ask form: "`<cause>`. Fixed?" with options `Fixed`, `Stop`. On `Fixed`: `next` again.
 
-**MEMORY.md.** Record an owner preference as a dated one-liner. Never record a merge rule: name `dot_config/orca-factory/policy.toml.tmpl` in dotfiles instead.
+**MEMORY.md.** Record an owner preference as a dated one-liner. Never record a merge rule: it is a change to `dot_config/orca-factory/policy.toml.tmpl`, by a job in dotfiles.
