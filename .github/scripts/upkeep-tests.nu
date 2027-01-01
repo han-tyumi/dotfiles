@@ -1484,6 +1484,37 @@ def digest-cases []: nothing -> list<any> {
       let kept = open $"($run.state)/upkeep/digest.json"
       assert equal [$kept.consecutive_errors $kept.weekly_hold $kept.red $kept.digest_at] [0 false [] (time-text $TUESDAY)]
     }}
+    {name: "digest: a text that is too long for the item is cut, and says so", run: {||
+      let url = $"https://github.com/octo-dev/widgets/pull/31#("" | fill --width 8100 --character a)"
+      let closed = {"7": {closed_at: ($TUESDAY - 1hr), texts: [
+        "FACTORY job repo=octo-dev/widgets issue=none login=octo-dev previous=none kind=change"
+        $"FACTORY pr url=($url) number=31 branch=fix base=main"
+        "FACTORY closed how=merged"
+      ]}}
+      let run = run-digest [digest] {answers: (digest-answers {} $closed)}
+      assert equal [$run.exit_code ($run.printed | get posted)] [0 [true]] $run.stderr
+      let text = open --raw $"($run.state)/bodies/digest.md"
+      assert (($text | str length) <= 8000) $"($text | str length)"
+      assert ($text ends-with "\n\n**Cut here: this is too long for the item.**") ($text | str substring (-200)..)
+    }}
+    {name: "digest: a text that is too long for one comment goes out as several, each line whole", run: {||
+      let url = {|number, mark| $"https://github.com/octo-dev/widgets/pull/($number)#('' | fill --width 5000 --character $mark)" }
+      let job = {|number, mark| {closed_at: ($TUESDAY - 1hr), texts: [
+        "FACTORY job repo=octo-dev/widgets issue=none login=octo-dev previous=none kind=change"
+        $"FACTORY pr url=(do $url $number $mark) number=($number) branch=fix base=main"
+        "FACTORY closed how=merged"
+      ]} }
+      let run = run-digest [digest] {answers: (digest-answers {} {"7": (do $job 31 a), "8": (do $job 32 b)})}
+      assert equal [$run.exit_code ($run.printed | get posted)] [0 [true]] $run.stderr
+      let files = [$"($run.state)/bodies/digest.md" $"($run.state)/bodies/digest-2.md"]
+      assert equal ($run.calls | where $it starts-with "orca bot item comment 4 ") ($files | each {|file| $"orca bot item comment 4 --text-file ($file) --json" })
+      assert equal ($files | each {|file| open --raw $file }) [$"Merged: (do $url 31 a)." $"Merged: (do $url 32 b).\nIn flight: none."]
+
+      let dry = run-digest [digest "--dry-run"] {answers: (digest-answers {} {"7": (do $job 31 a), "8": (do $job 32 b)})}
+      let announced = $dry.stderr | lines | where $it starts-with "Would run: " | where $it =~ '"comment","4"'
+      assert equal ($announced | each {|line| $line | parse --regex 'bodies/(?<name>[a-z0-9-]+\.md)"' | get name.0 }) [digest.md digest-2.md] $dry.stderr
+      assert not ($"($dry.state)/bodies/digest.md" | path exists)
+    }}
     {name: "digest: a consult is in flight or closed like any job, and merges nothing", run: {||
       let consult = "FACTORY job repo=octo-dev/widgets issue=none login=octo-dev previous=none kind=consult"
       let closed = {"7": {closed_at: ($MONDAY - 1day), texts: [$consult "FACTORY closed how=answered"]}}

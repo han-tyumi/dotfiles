@@ -85,8 +85,15 @@ const FINDING_LENGTH = 200
 const FINDINGS_SHOWN = 6
 const IN_REVIEW = "more in the attached review"
 
-# How much of a consult's report its ask shows, in characters.
-const ANSWER_LENGTH = 12000
+# What ends a worker's answer on an item that was cut because Orca takes no longer comment,
+# and the same for what a merge ask shows of its review.
+const ANSWER_CUT = "**Cut here: the answer is too long for the item.** The attached report has the rest."
+const REVIEW_CUT = "**Cut here: this is too long for the item.** The attached review has the rest."
+
+# How much an ask shows of a line that the owner or a worker wrote, in characters, and of the
+# protected paths that a pull request touches, in bytes.
+const FACT_LENGTH = 600
+const PROTECTED_LENGTH = 1500
 
 # How many issues of a repo `backlog` shows: of each repo, and of the one `--repo` names.
 const BACKLOG_OF_EACH = 5
@@ -204,6 +211,11 @@ def save-text [context: record, file: string, text: string] {
   if $context.dry_run { return }
   mkdir ($file | path dirname)
   $text | save --force --raw $file
+}
+
+# Saves the text of a comment on an item, cut where it is longer than Orca takes.
+def save-comment [context: record, file: string, text: string] {
+  save-text $context $file ($text | fitted $COMMENT_LIMIT $COMMENT_CUT)
 }
 
 # A name that two calls in one second do not share.
@@ -354,7 +366,7 @@ def is-private-answer [context: record, state: record, text: string, clones: lis
 def show-withheld [context: record, state: record, comment: record, text: string] {
   print --stderr $"The answer to ($comment.ref) names something private, so it was put on the item."
   let text_file = $"($context.state)/bodies/($state.item)-withheld-($comment.ref).md"
-  save-text $context $text_file (
+  save-comment $context $text_file (
     $"The worker's answer to this comment is not on GitHub, since it names a folder on this computer or a private repository:\n($comment.url)\n\n($text)"
   )
   change-item $context [comment $"($state.item)" "--text-file" $text_file] | ignore
@@ -440,6 +452,22 @@ def write-as-factory [context: record, state: record, arguments: list<string>]: 
   } catch {|failure| $failure.msg | one-line }
 }
 
+# Other people's comments in groups, each of which the item takes as one comment.
+def surfaced-groups [others: list<any>, login: string]: nothing -> list<any> {
+  mut groups = []
+  mut group = []
+  for comment in $others {
+    let wider = $group | append $comment
+    if $group != [] and (surfaced-text $wider $login | str length) > $COMMENT_LIMIT {
+      $groups = $groups | append [$group]
+      $group = [$comment]
+    } else {
+      $group = $wider
+    }
+  }
+  if $group == [] { $groups } else { $groups | append [$group] }
+}
+
 # Takes up what is new on a job's pull request: the owner's words become a note for the
 # worker, each marked as seen there, and everyone else's are shown on the item. Returns whether
 # there was any.
@@ -450,12 +478,11 @@ def take-up-feedback [context: record, state: record, comments: list<any>]: noth
     let problem = write-as-factory $context $state (seen-command $fresh.owner)
     if $problem != null { print --stderr $"The comments were not marked as seen: ($problem)" }
   }
-  if $fresh.others != [] {
-    let refs = $fresh.others.ref | str join ","
+  for group in (surfaced-groups $fresh.others $state.login) {
     let text_file = $"($context.state)/bodies/($state.item)-surfaced-(file-stamp).md"
-    save-text $context $text_file (surfaced-text $fresh.others $state.login)
+    save-comment $context $text_file (surfaced-text $group $state.login)
     change-item $context [comment $"($state.item)" "--text-file" $text_file] | ignore
-    record-done $context $state.item surfaced {refs: $refs} "The comments were shown on the item"
+    record-done $context $state.item surfaced {refs: ($group.ref | str join ",")} "The comments were shown on the item"
   }
   $fresh.owner != [] or $fresh.others != []
 }
@@ -2383,10 +2410,11 @@ def request-changes-text [state: record]: nothing -> any {
 
 # The parts of an ask that only shows what a worker found: its report, which stands before the
 # job's own lines, and after them what happened, who worked on it and what the owner can do. A
-# report that is no answer to a consult is led by its `Next`.
+# report that is no answer to a consult is led by its `Next`. Where the whole is too long for the
+# item, what happened gives way first, and then the report, which is attached.
 def answer-parts [state: record, code: string]: nothing -> record {
   let file = report-file $state ($state.reports | last)
-  let answer = answer-text (report-text $file) $ANSWER_LENGTH
+  let answer = answer-text (report-text $file)
   let shown = if $answer == "" { "The report with the answer cannot be read any more. Ask again in your own words." } else { $answer }
   let build = if $code == "consult" and (is-buildable-answer $state) {
     " `Build it` makes this an ordinary job, with a pull request for you to approve."
@@ -2397,12 +2425,12 @@ def answer-parts [state: record, code: string]: nothing -> record {
     "To ask more, or to have something changed all the same, answer in your own words: a worker looks again."
   }
   {
-    before: ([(if $code != "consult" { next-line $file }) $shown] | compact | str join "\n\n")
-    after: ([
-      (told-history $state)
+    before: [(if $code != "consult" { next-line $file | yielding 4 }) ($shown | yielding 3 $ANSWER_CUT)]
+    after: [
+      (told-history $state | yielding 1)
       (crew-block $state | str join "\n")
       $"($more) `Done` ends the job, and nothing is changed."
-    ] | compact | str join "\n\n")
+    ]
   }
 }
 
@@ -2470,21 +2498,37 @@ def same-text [posted: string, body: string]: nothing -> bool {
   $words.0 == $words.1
 }
 
+# The protected paths that a pull request touches, in the words of an ask: as many as
+# `PROTECTED_LENGTH` bytes hold, then how many more there are.
+def protected-words [paths: list<string>]: nothing -> string {
+  if $paths == [] { return "none" }
+  mut shown = []
+  for path in $paths {
+    if $shown != [] and ($shown | append $path | str join ", " | str length) > $PROTECTED_LENGTH { break }
+    $shown = $shown | append $path
+  }
+  let more = ($paths | length) - ($shown | length)
+  $shown | append (if $more > 0 { $"and ($more) more" }) | str join ", "
+}
+
 # Raises an ask on a job's item, then writes the comment that names it. `ask` is {code,
 # question, options, fields, pr, before, after, report}: the comment's fields, the live pull
 # request or null, the paragraphs that stand before and after the job's own lines, and the
-# report to attach, or null.
+# report to attach, or null. A paragraph is a text, null or what `yielding` gives: Orca takes
+# no comment of any length, and those say what gives way in one that is too long.
 def raise-ask [context: record, state: record, ask: record] {
   let implemented = $state.reports | where role == implement | last
   let newest = $state.reports | last
   let facts = [
-    (if $state.done_means != null { $"Done means: ($state.done_means)" })
+    (if $state.done_means != null { $"Done means: ($state.done_means | shortened $FACT_LENGTH)" })
     (if $state.pr != null { $"Pull request: ($state.pr.url)" })
     (if $ask.pr != null { $"Checks: ($ask.pr.checks)" })
-    (if $newest != null { $"Assumptions: ($implemented | default $newest | get assumptions)" })
-    (if $ask.pr != null { $"Protected paths touched: ($ask.pr.protected_hits | default --empty [none] | str join ', ')" })
+    (if $newest != null { $"Assumptions: ($implemented | default $newest | get assumptions | default "" | into string | shortened $FACT_LENGTH)" })
+    (if $ask.pr != null { $"Protected paths touched: (protected-words ($ask.pr.protected_hits | default []))" })
   ] | compact | str join "\n"
-  let text = [$ask.before $facts $ask.after] | compact --empty | str join "\n\n"
+
+  # The line end that closes the file counts towards what Orca takes.
+  let text = [...$ask.before $facts ...$ask.after] | fitted-parts ($COMMENT_LIMIT - 1)
   let text_file = $"($context.state)/bodies/($state.item)-ask.md"
   save-text $context $text_file $"($text)\n"
 
@@ -2557,16 +2601,21 @@ def "main ask" [
     }
     let details = {bot: (load-policy $context.policy).factory.bot, cap: $cap, next: $next, sha: $pr.head?, lines: $missed}
     let doubts = if $code == "script-error" { doubted-records $job } else { [] }
-    let added = if $comment_file != null { open --raw $comment_file | into string | str trim }
-    let parts = if $code in [consult unchanged] { answer-parts $job $code } else { {before: $finding, after: null} }
+
+    # In a comment that is too long, the given text gives way before what a worker found, but
+    # keeps half of the comment.
+    let added = if $comment_file != null {
+      open --raw $comment_file | into string | str trim | yielding 2 --floor ($COMMENT_LIMIT // 2)
+    }
+    let parts = if $code in [consult unchanged] { answer-parts $job $code } else { {before: [($finding | yielding 3)], after: []} }
     raise-ask $context $job (ask-form $job $code $details | merge {
       code: $code
       fields: $fields
       pr: $pr
       before: (if ($doubts | is-not-empty) {
-        $"These records on the item do not count, since they contradict each other or what Orca holds: ($doubts | str join '; ')."
+        [($"These records on the item do not count, since they contradict each other or what Orca holds: ($doubts | str join '; ')." | yielding 3)]
       } else { $parts.before })
-      after: ([$parts.after $added] | compact --empty | str join "\n\n")
+      after: [...$parts.after $added]
       report: ($job.reports | last)
     })
     if $job.pr != null { refresh-history $context $item $live.policy? $identity }
@@ -2694,20 +2743,20 @@ def "main land" [
           code: merge
           fields: {sha: $landing.sha}
           pr: $pr
-          before: ([
-            (told-history $job)
-            (request-changes-text $job)
+          before: [
+            (told-history $job | yielding 1)
+            (request-changes-text $job | yielding 4)
             (if ($waived | is-not-empty) { $"Definition of done waived: ($waived | str join ', ')." })
             (if $unchanged != null {
               $"The worker changed nothing for your last note.(if $unchanged_file != null { $' Its report: ($unchanged_file)' })"
             })
-          ] | compact | str join "\n\n")
-          after: ([
+          ]
+          after: [
             (crew-block $job | str join "\n")
-            (open-findings-text $job $verdict)
-            (if $comments != null { others-text $job $comments })
+            (open-findings-text $job $verdict | yielding 3 $REVIEW_CUT)
+            (if $comments != null { others-text $job $comments | yielding 2 })
             $"($places), or merge it yourself on GitHub. For a change, ($change) in your own words."
-          ] | compact | str join "\n\n")
+          ]
           report: $verdict
         })
         let notes = if $landing.is_repeat { [] } else { request-owner-review $context $job }
@@ -2831,7 +2880,7 @@ def missing-mark [state: record, seen: any]: nothing -> string {
 # words on the newest ask: whether they ask for the end of the job is for the lead to say.
 def abandon-ground [context: record, state: record, --said: list<any>]: nothing -> any {
   let refusal = $state.refusals | last
-  if $refusal != null { return $"My owner answered: ($refusal.text)" }
+  if $refusal != null { return $"My owner answered: ($refusal.text | shortened 200)" }
   if $said != [] { return $"My owner answered: ($said | get text | str join ' ' | one-line | shortened 200)" }
   if $state.pr != null and (read-pr-state $context $state.pr.url) == "CLOSED" { return "The pull request was closed." }
   let rows = (read-repo $context $state.repo $state.login).policy
@@ -2904,7 +2953,7 @@ def undelivered-words [state: record]: nothing -> list<string> {
 
 # Marks a job's item done. A refusal ends the script.
 def finish-item [context: record, item: int, note: string] {
-  let done = change-orca $context [bot item done $"($item)" "--note" $note "--json"]
+  let done = change-orca $context [bot item done $"($item)" "--note" ($note | shortened 200) "--json"]
   if not $done.ok { stop 6 {refused: $done.error.code} (orca-words $done) }
 }
 
@@ -2920,7 +2969,7 @@ def abandon-job [context: record, job: record, ground: string]: nothing -> list<
   let uncommitted = $worktrees.uncommitted
   if not $job.closed and ($uncommitted | is-not-empty) {
     let text_file = $"($context.state)/bodies/($item)-uncommitted.md"
-    save-text $context $text_file ($uncommitted | each { $"($in)\n" } | str join)
+    save-comment $context $text_file ($uncommitted | each { $"($in)\n" } | str join)
     change-item $context [comment $"($item)" "--text-file" $text_file] | ignore
   }
   if not $job.closed { cancel-item $context $item $ground }
@@ -3580,7 +3629,7 @@ def raise-health [context: record, item: int]: nothing -> record {
     let about = $health.item?
     let form = health-ask-form $health.code $about
     let body_file = $"($context.state)/bodies/health-($entry.key).md"
-    save-text $context $body_file (health-body $health)
+    save-comment $context $body_file (health-body $health)
     change-item $context [comment $"($item)" "--text-file" $body_file] | ignore
     let options = $form.options | each {|option| ["--option" $option] } | flatten
     change-item $context [set $"($item)" "--status" needs-you "--ask" $form.question ...$options "--recommended" "1"] | ignore

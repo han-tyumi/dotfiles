@@ -304,10 +304,23 @@ export def has-owner-news [state: record, comments: list<any>]: nothing -> bool 
   $fresh.owner != [] or ($fresh.others | any {|comment| ($comment.login | lowercase) == ($state.login | lowercase) })
 }
 
+# A text on one line of at most `count` characters as a reader counts them, and of at most four
+# bytes for each, which bounds a text whose characters are each made of many.
 def cut [count: int]: string -> string {
   let text = $in | str trim | str replace --all --regex '\s+' ' '
-  if ($text | str length --grapheme-clusters) <= $count { return $text }
-  $"($text | str substring --grapheme-clusters 0..<($count - 1) | str trim)…"
+  let characters = $text | split chars --grapheme-clusters
+  let room = $count * 4
+  if ($characters | length) <= $count and ($text | str length) <= $room { return $text }
+
+  # The ellipsis is one character of three bytes.
+  mut kept = []
+  mut size = 3
+  for character in ($characters | first ($count - 1)) {
+    $size = $size + ($character | str length)
+    if $size > $room { break }
+    $kept = $kept | append $character
+  }
+  $"($kept | str join | str trim)…"
 }
 
 def quoted []: string -> string { lines | each {|line| $"> ($line)" | str trim --right } | str join "\n" }

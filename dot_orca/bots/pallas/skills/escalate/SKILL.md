@@ -24,7 +24,7 @@ description: "Decide whether something is critical, raise a Needs-you ask, answe
 
 Everything else: decide, and when the decision is not obvious record it: `orca bot item comment <item> --text 'DECISION: <one line>'`.
 
-**Ask form** for asks the script has no code for. One decision, under 140 characters, two to four options, recommended first, no apostrophes in the question or the options, the last option `Stop`:
+**Ask form** for asks the script has no code for. One decision, under 140 characters, two to four options, recommended first, no apostrophes in the question or the options, the last option `Stop`. The context file holds under 8000 characters, which is all Orca takes:
 Only on the item this chat owns: I never raise an ask on, or set the status of, an item another chat owns.
 `orca bot item set <item> --status needs-you --comment-file "<context file>" --ask '<question?>' --option '<a>' --option '<b>' --option 'Stop' --recommended 1`.
 

@@ -557,7 +557,8 @@ def text-cases []: nothing -> list<any> {
     if $case.start == null { assert equal $text null } else { assert ($text starts-with $case.start) }
   }
 
-  let cut_here = "\n\n**Cut here: the answer is too long for the item.** The attached report has the rest."
+  let cut_note = "**Cut here: the answer is too long for the item.** The attached report has the rest."
+  let cut_here = $"\n\n($cut_note)"
   let answers = [
     [name detail limit expected];
     ["what the heading Answer holds comes first, without the heading" "Check: read.\n\n## Answer\nKeep it.\n\nIt works.\n\n## Steps\n1. Nothing." 500 "Keep it.\n\nIt works.\n\nCheck: read.\n\n## Steps\n1. Nothing."]
@@ -607,9 +608,121 @@ def text-cases []: nothing -> list<any> {
   ] | each-case "answer-text" {|case|
     for header_end in ["\n\n" "\n"] {
       let report = $"FACTORY-REPORT v1\nRole: plan\nNext: Read it.($header_end)($case.detail)\n"
-      assert equal (answer-text $report $case.limit) $case.expected $"after ($header_end | to json)"
+      assert equal (answer-text $report | cut-at-line $case.limit $cut_note) $case.expected $"after ($header_end | to json)"
     }
   }
+
+  let counted = 1..40 | each {|number| $"($number). Zähle die Wörter — alle." } | str join "\n"
+  let fits = [
+    [name text];
+    ["lines" $counted]
+    ["a code block" $"Run:\n```\n($counted)\n```\nThen look."]
+    ["one long line" ($counted | str replace --all "\n" " ")]
+  ] | each-case "fitted: a text is never longer than its limit" {|case|
+    let length = $case.text | str length
+    assert equal ($case.text | fitted $length "**Cut.**") $case.text
+    for limit in [0 1 2 3 7 8 9 10 11 12 13 40 41 42 43 100 333 ($length - 1)] {
+      let fit = $case.text | fitted $limit "**Cut.**"
+      assert (($fit | str length) <= $limit) $"($limit): ($fit)"
+      if $limit >= 40 { assert ($fit ends-with "\n\n**Cut.**") $"($limit): ($fit)" }
+    }
+  } | append [
+    {name: "fitted: a cut text keeps whole lines, ends an open code block and says that it was cut", run: {||
+      assert equal ("one\ntwo\nthree four five" | fitted 18 "**Cut.**") "one\ntwo\n\n**Cut.**"
+      assert equal ("one\ntwo\nthree four five" | fitted 17 "**Cut.**") "one\n\n**Cut.**"
+      assert equal ("```\none\ntwo\nthree\nfour five\n```" | fitted 25 "**Cut.**") "```\none\ntwo\n```\n\n**Cut.**"
+      assert equal ("```\none\ntwo\nthree\nfour five\n```" | fitted 24 "**Cut.**") "```\none\n```\n\n**Cut.**"
+    }}
+    {name: "fitted: where no line fits beside the note, the note stands alone or is shortened", run: {||
+      assert equal ("one two three four" | fitted 16 "**Cut.**") "one…\n\n**Cut.**"
+      assert equal ("one two three four" | fitted 12 "**Cut.**") "**Cut.**"
+      assert equal ("one two three four" | fitted 9 "**Cut.**") "**Cut.**"
+      assert equal ("one two three four" | fitted 8 "**Cut.**") "**Cut.**"
+      assert equal ("one two three four" | fitted 7 "Cut it here.") "Cut…"
+      assert equal ("one two three four" | fitted 2 "Cut it here.") ""
+      assert equal ("one two three four" | fitted 0 "Cut it here.") ""
+    }}
+    {name: "fitted: an empty text, a limit below zero, characters of four bytes and line ends of two", run: {||
+      assert equal ("" | fitted 10 "**Cut.**") ""
+      assert equal ("" | fitted 0 "**Cut.**") ""
+      assert equal ("\n\n\n\n\n\n\n\n\n\n\n\n" | fitted 9 "Cut.") "Cut."
+      assert equal ("one two" | fitted -1 "Cut.") ""
+      assert equal ("😀😀😀😀 😀😀😀😀\nmore words here" | fitted 20 "Cut.") "😀😀…\n\nCut."
+      assert equal ("😀😀😀😀😀😀😀😀😀😀" | fitted 20 "Cut.") "😀😀…\n\nCut."
+      assert equal ("one\r\ntwo\r\nthree four five" | fitted 18 "**Cut.**") "one\ntwo\n\n**Cut.**"
+      assert equal ("one\r\ntwo" | fitted 18 "**Cut.**") "one\r\ntwo"
+      assert equal ("one\r\ntwo" | fitted 7 "Cut.") "one\ntwo"
+      assert equal ("aaaa\r\nbbbb" | paged 9 "cut") ["aaaa\nbbbb"]
+      assert equal ($"(1..7000 | each { 'a' } | str join)(1..2000 | each { '😀' } | str join)" | fitted 8000 "Cut." | str length) 7997
+    }}
+    {name: "fitted: a line that ends in one long word is cut within the word", run: {||
+      let text = $"Read (1..500 | each { 'x' } | str join)"
+      assert equal ($text | fitted 100 "**Cut.**") $"Read (1..82 | each { 'x' } | str join)…\n\n**Cut.**"
+      assert equal ($"one two (1..20 | each { 'x' } | str join)" | fitted 21 "**Cut.**") "one two…\n\n**Cut.**"
+    }}
+    {name: "fitted-parts: the paragraphs that give way are cut in their order, and the others stand", run: {||
+      let lines = {|word| 1..5 | each { 1..40 | each { $word } | str join " " } | str join "\n" }
+      let lines_of = {|text, word| $text | lines | where $it starts-with $word | length }
+      let first = do $lines one | yielding 1 "A cut."
+      let second = do $lines two | yielding 2 "B cut."
+      assert equal (["head" null ("middle" | yielding 1) "" "tail"] | fitted-parts 30) "head\n\nmiddle\n\ntail"
+      assert equal (null | yielding 1) null
+      assert equal ("" | yielding 1) null
+
+      let whole = ["Head." $first $second "Tail."] | fitted-parts 1620
+      assert equal $whole $"Head.\n\n(do $lines one)\n\n(do $lines two)\n\nTail."
+
+      let one_cut = ["Head." $first $second "Tail."] | fitted-parts 1500
+      assert equal [(do $lines_of $one_cut one) (do $lines_of $one_cut two)] [4 5]
+      assert ($one_cut | str contains "one\n\nA cut.\n\ntwo") $one_cut
+      assert (not ($one_cut | str contains "B cut.") and ($one_cut ends-with "two\n\nTail.")) $one_cut
+
+      let noted = ["Head." $first $second "Tail."] | fitted-parts 700
+      assert ($noted starts-with "Head.\n\nA cut.\n\ntwo two") $noted
+      assert ($noted ends-with "two\n\nB cut.\n\nTail.") $noted
+      assert equal [(do $lines_of $noted one) (do $lines_of $noted two)] [0 4]
+
+      let short = ["Head." ("Few." | yielding 1 "A cut.") $second "Tail."] | fitted-parts 700
+      assert ($short starts-with "Head.\n\nFew.\n\ntwo two") $short
+      assert ($short ends-with "two\n\nB cut.\n\nTail.") $short
+
+      let floored = ["Head." (do $lines one | yielding 1 "A cut." --floor 500) $second "Tail."] | fitted-parts 1200
+      assert equal [(do $lines_of $floored one) (do $lines_of $floored two)] [3 4]
+      assert ($floored | str contains "one\n\nA cut.\n\ntwo") $floored
+      assert ($floored ends-with "two\n\nB cut.\n\nTail.") $floored
+
+      let reversed = ["Head." (do $lines one | yielding 2 "A cut.") (do $lines two | yielding 1 "B cut.") "Tail."] | fitted-parts 1500
+      assert equal [(do $lines_of $reversed one) (do $lines_of $reversed two)] [5 4]
+
+      for limit in [1620 1500 1200 700 300 90 12 0] {
+        let fit = ["Head." $first $second "Tail."] | fitted-parts $limit
+        assert (($fit | str length) <= $limit) $"($limit): ($fit | str length)"
+      }
+    }}
+    {name: "fitted-parts: what is too long with nothing left to give way is cut at its end", run: {||
+      let lines = 1..5 | each { 1..40 | each { "one" } | str join " " } | str join "\n"
+      let fit = [$lines "Tail."] | fitted-parts 300
+      assert equal $fit $"(1..40 | each { 'one' } | str join ' ')\n\n($COMMENT_CUT)"
+    }}
+    {name: "paged: a text that is too long for one comment goes out as several, with each line whole", run: {||
+      assert equal ("a\nb\nc\nd" | paged 3 "cut") ["a\nb" "c\nd"]
+      assert equal ("a\r\nb" | paged 10 "cut") ["a\r\nb"]
+      assert equal ("aaaa\r\nbbbb\r\ncccc" | paged 9 "cut") ["aaaa\nbbbb" "cccc"]
+      assert equal ("" | paged 9 "cut") [""]
+      assert equal ("one two three\nfour\n\nfive six seven eight nine ten\neleven" | paged 14 "Cut.") [
+        "one two three" "four" "five…\n\nCut." "eleven"
+      ]
+
+      let text = 1..60 | each {|number| $"($number). The parser reads (1..(($number mod 7) + 1) | each { 'more' } | str join ' ')" } | str join "\n"
+      for limit in [64 65 100 333 1000] {
+        let pages = $text | paged $limit "Cut."
+        assert ($pages | all {|page| ($page | str length) <= $limit }) $"($limit): ($pages | each { str length })"
+        assert equal ($pages | str join "\n") $text $"($limit)"
+        let fewest = (($text | str length) / $limit | math ceil)
+        assert (($pages | length) <= $fewest + ($fewest // 2) + 1) $"($limit): ($pages | length) pages"
+      }
+    }}
+  ]
 
   let headers = [
     [name header detail expected];
@@ -624,7 +737,7 @@ def text-cases []: nothing -> list<any> {
     ["a line with an unknown name right after it" "Next: Read it." "Note: the lexer is separate.\n\nKeep it." "Note: the lexer is separate.\n\nKeep it."]
     ["a sentence with a colon ends it" "Next: Read it." "Keep the old parser: it works.\nFix: none." "Keep the old parser: it works.\nFix: none."]
   ] | each-case "answer-text header" {|case|
-    assert equal (answer-text $"FACTORY-REPORT v1\nRole: plan\n($case.header)\n($case.detail)\n" 500) $case.expected
+    assert equal (answer-text $"FACTORY-REPORT v1\nRole: plan\n($case.header)\n($case.detail)\n") $case.expected
   }
 
   let kinds = [
@@ -682,18 +795,18 @@ def text-cases []: nothing -> list<any> {
     assert ((error-of {|| check-task $"Mend the parser\n($case.line)\nGoal: it works" }) != null)
   }
 
-  $finishing ++ $answers ++ $headers ++ $kinds ++ $globs ++ $checks ++ $task_starts ++ [
+  $finishing ++ $answers ++ $fits ++ $headers ++ $kinds ++ $globs ++ $checks ++ $task_starts ++ [
     {name: "answer-text: the time a report takes grows with its length alone", run: {||
       let step = "- ```sh\n  make\n  ```\n\n```\none\ntwo\n```\n"
       let report_of = {|blocks| $"FACTORY-REPORT v1\nNext: Read it.\n\n('' | fill --character $step --width $blocks)\n## Answer\nYes." }
       let long = do $report_of 160
       let short = do $report_of 40
-      assert (answer-text $long 100000 | str starts-with "Yes.\n\n- ```sh")
+      assert (answer-text $long | str starts-with "Yes.\n\n- ```sh")
 
       # Four short reports are as many lines as the long one. A busy machine may slow one try.
       let is_even = [1 2 3] | any {|_|
-        let parts = timeit { for _ in 1..4 { answer-text $short 100000 } }
-        (timeit { answer-text $long 100000 }) < $parts * 2
+        let parts = timeit { for _ in 1..4 { answer-text $short } }
+        (timeit { answer-text $long }) < $parts * 2
       }
       assert $is_even
     }}
@@ -3409,6 +3522,28 @@ def stand-in-cases []: nothing -> list<any> {
       assert equal (run-ext $command [issue]).exit_code 99
       assert equal (calls-in $folder | first 1) [[gh ...$arguments]]
     }}
+    {name: "the stand-in: a comment on an item of more than 8000 characters is refused as Orca refuses it", run: {||
+      let folder = mktemp --tmpdir-path $env.CASE_FOLDERS --directory
+      write-stand-in $folder [{call: "orca bot item", replies: [(reply done)]}]
+      let command = stand-in-path $folder orca
+      let fits = "" | fill --width 8000 --character "é"
+      $fits | save --raw $"($folder)/fits.md"
+      $"($fits)!" | save --raw $"($folder)/long.md"
+      for flags in [["--text" $fits] ["--comment" $fits] ["--text-file" $"($folder)/fits.md"] ["--comment-file" $"($folder)/fits.md"]] {
+        assert equal (run-ext $command [bot item comment "12" ...$flags "--json"]).stdout done
+      }
+      for flags in [["--text" $"($fits)!"] ["--comment" $"($fits)!"] ["--text-file" $"($folder)/long.md"] ["--comment-file" $"($folder)/long.md"]] {
+        let refused = run-ext $command [bot item set "12" ...$flags "--json"]
+        assert equal $refused.exit_code 1
+        assert equal ($refused.stdout | from json).error {code: invalid_argument, message: "Too big: expected string to have <=8000 characters"}
+      }
+      assert equal (run-ext $command [worktree create "--comment" $"($fits)!"]).exit_code 99
+
+      # Orca counts a character of four bytes as two.
+      let pairs = "" | fill --width 4000 --character "😀"
+      assert equal (run-ext $command [bot item comment "12" "--text" $pairs "--json"]).stdout done
+      assert equal (run-ext $command [bot item comment "12" "--text" $"($pairs)!" "--json"]).exit_code 1
+    }}
   ]
 }
 
@@ -5438,7 +5573,7 @@ def look-first-cases []: nothing -> list<any> {
         | parse --regex '^(?<key>[A-Z][A-Za-z-]*):' | get key
       assert ([Role Next] | all {|key| $key in $shared })
       for key in ($shared ++ ($lines | values | flatten) ++ [Ideas]) {
-        assert equal (answer-text $"FACTORY-REPORT v1\n($key): x\nKeep it." 500) "Keep it." $key
+        assert equal (answer-text $"FACTORY-REPORT v1\n($key): x\nKeep it.") "Keep it." $key
       }
       let plan = open --raw ($SCRIPTS | path join ../../dot_claude/skills/factory-worker/roles/plan.md)
       assert ($plan has "`Outcome: done` with `Recommend: none` and `Slices: 0`")
@@ -6468,6 +6603,21 @@ def unchanged-cases []: nothing -> list<any> {
       assert ((asked-text $run) starts-with "The report with the answer cannot be read any more. Ask again in your own words.\n\nDone means: ")
       assert ($run.changes.0 has " --ask The planner found nothing to change: see its report. --option Done --recommended 1 ")
     }}
+    {name: "ask: a long report of a job that needs no change is cut on the item, below its finding", run: {||
+      let lines = 1..700 | each {|number| $"($number). Read the next list." }
+      let header = {Recommend: none, Slices: "0", Next: $finding}
+      let found = answer-recorded (started [$JOB] plan job).steps {role: plan, header: $header, place: "Item: 12  Start: 1", detail: ($lines | str join "\n")}
+      let asked = run-factory $ask {steps: $found.steps, files: $found.kept}
+      assert-ended $asked 0 {asked: true, code: unchanged}
+      let text = asked-text $asked
+      let shown = $text | split row "\n\n**Cut here: the answer is too long for the item.** The attached report has the rest.\n\nDone means: "
+      assert equal ($shown | length) 2
+      let kept = $shown.0 | lines | skip 2
+      assert equal ($shown.0 | lines | first 2) [$finding ""]
+      assert equal $kept ($lines | first ($kept | length))
+      assert (($text | str length) <= 8000 and ($"($text)($lines | get ($kept | length))\n" | str length) >= 8000) $"($text | str length)"
+      assert ($text ends-with "a worker looks again. `Done` ends the job, and nothing is changed.\n") ($text | lines | last)
+    }}
   ]
 }
 
@@ -6599,12 +6749,16 @@ def consult-cases []: nothing -> list<any> {
       let lines = 1..700 | each {|number| $"($number). Read the next list." }
       let asking = started [$CONSULT] plan job
       let found = answer-recorded $asking.steps {role: plan, header: {}, detail: (["## Answer" ...$lines] | str join "\n")}
-      let text = asked-text (run-factory $ask {steps: $found.steps, files: $found.kept})
+      let asked = run-factory $ask {steps: $found.steps, files: $found.kept}
+      assert-ended $asked 0 {asked: true, code: consult}
+      let text = asked-text $asked
       let shown = $text | split row "\n\n**Cut here: the answer is too long for the item.** The attached report has the rest.\n\nDone means: "
       assert equal ($shown | length) 2
-      assert equal ($shown.0 | lines) ($lines | first ($shown.0 | lines | length))
-      let one_more = $"($shown.0)\n($lines | get ($shown.0 | lines | length))"
-      assert (($shown.0 | str length) <= 12_000 and ($one_more | str length) >= 12_000)
+      let kept = $shown.0 | lines | length
+      assert equal ($shown.0 | lines) ($lines | first $kept)
+      assert (($text | str length) <= 8000 and ($"($text)($lines | get $kept)\n" | str length) >= 8000) $"($text | str length)"
+      assert ($text ends-with " `Done` ends the job, and nothing is changed.\n") ($text | lines | last)
+      assert ($asked.changes.0 has " --file ") $asked.changes.0
     }}
     {name: "a consult: an answer whose file is gone is asked for again", run: {||
       let run = run-factory $ask {steps: $CONSULTED}
@@ -7092,6 +7246,52 @@ def ask-cases []: nothing -> list<any> {
         "Protected paths touched: AGENTS.md" "" "The parser is wrong." ""
       ] | str join "\n")
     }}
+    {name: "ask: a finding that is too long for the item is cut, and the lines below it stay", run: {||
+      let finding = 1..1800 | each {|number| $"word($number)" } | str join " "
+      let steps = [$ISSUE_JOB $"dispatch k=1 role=plan row=job ($IN_FOLDER)" ($UNCHANGED | str replace "C:/work/1-plan.md" "<dir>/report.md")]
+      let run = run-factory [ask "--item" "12" "--code" no-change] {
+        steps: $steps, files: {"report.md": (job-report plan {Recommend: none, Next: $finding})}
+      }
+      assert-ended $run 0 {asked: true, code: no-change}
+      let text = asked-text $run
+      let parts = $text | split row "…\n\n**Cut here: this is too long for the item.**\n\nDone means: "
+      assert equal ($parts | length) 2 ($text | str substring (-300)..)
+      assert ($finding starts-with $parts.0)
+      assert (($text | str length) <= 8000 and ($text | str length) > 7980) $"($text | str length)"
+    }}
+    {name: "ask: a given text is cut only where the comment is too long, and keeps half of it at the least", run: {||
+      let words = {|count| 1..$count | each {|number| $"($number). The parser is wrong." } | str join "\n" }
+      let finding = 1..1800 | each {|number| $"word($number)" } | str join " "
+      let blocked = job-report implement {Outcome: blocked, PR: none, Branch: none, Head: none, Next: $finding}
+      let stuck = [$JOB $"dispatch k=1 role=implement row=standard ($IN_FOLDER)" $"($BLOCKED) path=<dir>/report.md"]
+      let known = "Done means: The parser reads an empty list.\n"
+      let cut = "\n\n**Cut here: this is too long for the item.**"
+      for case in [
+        {name: "a text with room", count: 250, steps: $PASSED, files: {}, begins: $known, ends: "\n250. The parser is wrong.\n", given: 6000..7000, whole: 6000..7200}
+        {name: "a long text", count: 600, steps: $PASSED, files: {}, begins: $known, ends: $"The parser is wrong.($cut)\n", given: 7700..7900, whole: 7950..8000}
+        {
+          name: "a long text below a long finding", count: 600, steps: $stuck, files: {"report.md": $blocked}
+          begins: "word1 word2 ", ends: $"The parser is wrong.($cut)\n", given: 3950..4000, whole: 7950..8000
+        }
+      ] {
+        let run = run-factory [ask "--item" "12" "--code" blocked "--comment-file" "<dir>/words.md"] {
+          steps: $case.steps, files: ($case.files | insert "words.md" (do $words $case.count))
+        }
+        assert-ended $run 0 {asked: true, code: blocked}
+        let text = asked-text $run
+        assert ($text starts-with $case.begins) $"($case.name): ($text | str substring 0..200)"
+        assert ($text ends-with $case.ends) $"($case.name): ($text | str substring (($text | str length) - 200)..)"
+        let given = $text | split row "\n\n1. The parser is wrong.\n"
+        assert equal ($given | length) 2 $"($case.name): the given text begins once"
+        let given_length = ($given | last | str length) + ("1. The parser is wrong.\n" | str length)
+        assert ($given_length in $case.given) $"($case.name): the given text has ($given_length) bytes"
+        assert (($text | str length) in $case.whole) $"($case.name): the comment has ($text | str length) bytes"
+      }
+      let short = run-factory [ask "--item" "12" "--code" blocked "--comment-file" "<dir>/words.md"] {
+        steps: $stuck, files: {"report.md": $blocked, "words.md": "The parser is wrong.\n"}
+      }
+      assert ((asked-text $short) ends-with $"…($cut)\n\n($known)Assumptions: 1\n\nThe parser is wrong.\n") (asked-text $short | str substring ((asked-text $short | str length) - 300)..)
+    }}
     {name: "ask: a doubt about the item's records says which", run: {||
       let words = {|steps, sent|
         let run = run-factory [ask "--item" "12" "--code" script-error] {steps: $steps, extra: (links-with $steps $sent)}
@@ -7374,6 +7574,52 @@ def landing-cases []: nothing -> list<any> {
         let body = open --raw $"($run.folder)/state/bodies/12-ask.md" | lines | skip until {|line| $line starts-with "Findings: " } | skip 1 | drop 2
         assert equal $body $case.lines $case.name
       }
+    }}
+    {name: "land: a merge ask that is too long for the item cuts what happened, then what others wrote, and keeps its findings and what to do", run: {||
+      let long = {|word| 1..45 | each { $word } | str join " " }
+      let listed = {|mark, word, count = 10| 1..$count | each {|number| $"- ($mark) ($number): (do $long $word)" } | str join "\n" }
+      let review = $"($PASS | str replace 'C:/work/2-review.md' '<dir>/review.md') should=10"
+      let reviewed = [
+        $JOB $"dispatch k=1 role=implement row=standard ($IN_FOLDER)" $PR "report k=1 role=implement outcome=done head=<sha> path=<dir>/work.md"
+        $"dispatch k=2 role=review row=deep ($IN_FOLDER)" $review
+        "followup n=1 kind=polish to=implement k=1" "report k=1 role=implement outcome=done head=<sha> path=<dir>/left.md"
+        $"dispatch k=3 role=review row=deep ($IN_FOLDER)" ($review | str replace "k=2" "k=3")
+        "followup n=2 kind=polish to=implement k=1" "report k=1 role=implement outcome=done head=<sha> path=<dir>/left.md"
+      ]
+      let steps = [...$reviewed ...(asked dod "Land anyway" $"sha=($SHA) line=title")]
+      let files = {
+        "work.md": $"## Changed from the request\n(do $listed Word differs 20)\n"
+        "review.md": $"## Findings\n\n(do $listed should found | str replace --all --regex '(?m)^- should \d+' '- should')\n\n## Left open\n\n(do $listed Step agreed)\n"
+        "left.md": $"## Left open\n(do $listed Step reason)\n"
+      }
+      let paths = 1..80 | each {|number| $"docs/part-($number)/a/long/folder/AGENTS.md" }
+      let run = run-land $steps {files: $files, row: {title_pattern: $TITLE_PATTERN}, pr: {title: Nope, paths: $paths}}
+      assert-ended $run 0 {decision: asked}
+      let text = asked-text $run
+      let last = "Approve here, or merge it yourself on GitHub. For a change, answer in your own words."
+      let length = $text | str length
+      assert ($length <= 8000 and $length > 7700) $"the ask fills the room it has and no more: ($length) bytes"
+      assert ($text =~ '^\*\*What happened\*\*\n\n- [A-Z][a-z]+ \d+, \d+:\d\d [AP]M: Built it') ($text | str substring 0..200)
+      assert ($text | str contains "\n\n**Cut here: this is too long for the item.**\n\nDiffers from the request:\n- Word 1: differs") "what happened is cut, and says so"
+      assert ($text | str contains "\n- Word 6: differs") "the differences from the request stay"
+      assert ($text | str contains "\n- and 14 more\n\nDefinition of done waived: title.\n\nDone means: ") "the waiver stays"
+      assert ($text =~ 'Protected paths touched: docs/part-1/a/long/folder/AGENTS\.md, .* and \d+ more\n') "the protected paths are counted past their room"
+      assert ($text | str contains "\n\nStill open:\n- should: found") "the findings begin"
+      assert ($text | str contains "\n\nWhy the worker left them:\n- Step 1: reason") "the worker's reasons stay"
+      assert not ($text | str contains "The attached review has the rest.") "the findings are whole"
+      assert ($text ends-with $"\n- and 4 more in the attached review\n\n($last)\n") ($text | str substring ($length - 300)..)
+
+      let faces = 1..200 | each { "😀" } | str join
+      let others = 40..45 | each {|number| {number: $number, login: $"passer-($number)", body: $faces} }
+      let options = followed [...$reviewed "surfaced refs=c40,c41,c42,c43,c44,c45"] $others {files: $files, pr: {paths: $paths}}
+      let with_others = asked-text (run-land $options.steps ($options | reject steps))
+      let listed_first = $"- passer-40: (1..159 | each { '😀' } | str join)… ($PR_URL)#issuecomment-40"
+      let asks = "Approve here or on GitHub, or merge it yourself on GitHub. For a change, comment on it there, or answer here in your own words."
+      assert (($with_others | str length) <= 8000) $"($with_others | str length) bytes"
+      assert ($with_others starts-with $"($COMMENT_CUT)\n\nDiffers from the request:\n- Word 1: differs") "what happened gives way first"
+      assert ($with_others | str contains "\n\nStill open:\n- should: found") "the findings stay"
+      assert ($with_others | str contains "\n- and 4 more in the attached review\n\nWritten by others on the pull request, and not acted on:\n") "the findings are whole"
+      assert ($with_others ends-with $"\n($listed_first)\n\n($COMMENT_CUT)\n\n($asks)\n") ($with_others | str substring (($with_others | str length) - 400)..)
     }}
     {name: "land: the merge ask attaches the review of its head, whatever was reported since", run: {||
       let steps = [
@@ -12444,6 +12690,16 @@ def health-cases []: nothing -> list<any> {
         ""
       ] | str join "\n")
     }}
+    {name: "health: a body that is too long for the item is cut, and says so", run: {||
+      let problems = 1..5 | each {|number| $"($number): (1..500 | each { 'broken' } | str join ' ')" }
+      let file = {code: health, lines: $problems, at: "2026-01-05T11:00:00+00:00", asked: false}
+      let run = run-health [] {files: {"state/health/doctor.json": ($file | to json)}}
+      assert-ended $run 0 {raised: true, code: health, item: null}
+      let body = open --raw $"($run.folder)/state/bodies/health-doctor.md"
+      assert (($body | str length) <= 8000 and ($body | str length) > 7000) $"($body | str length)"
+      assert ($body starts-with "The factory checks its own setup once a day. This time it found 5 problems:\n\n- 1: broken") ($body | str substring 0..200)
+      assert ($body ends-with "broken\n\n**Cut here: this is too long for the item.**") ($body | str substring (($body | str length) - 200)..)
+    }}
     {name: "health: the ask of a failed check counts its failures, lists up to five, and leaves warnings out", run: {||
       let listed = {|findings|
         let body = health-body {code: health, lines: (doctor-lines $findings true)}
@@ -13302,6 +13558,29 @@ def feedback-cases []: nothing -> list<any> {
       assert not ($text has Coverage) $text
       assert equal (calls-as-app $run.folder) []
     }}
+    {name: "feedback: more of what others wrote than one comment holds goes on the item as several", run: {||
+      let others = 10..39 | each {|number| {number: $number, login: $"passer-($number)", body: (1..150 | each { "word" } | str join " ")} }
+      let run = run-factory $next (followed $asked $others)
+      assert equal $run.exit_code 0 $run.stderr
+      let facts = [
+        $"surfaced refs=(10..22 | each {|number| $'c($number)' } | str join ',')"
+        $"surfaced refs=(23..35 | each {|number| $'c($number)' } | str join ',')"
+        "surfaced refs=c36,c37,c38,c39"
+      ]
+      assert equal (facts-written $run) $facts
+      let shown = $run.changes | parse "orca bot item comment 12 --text-file {file} --json" | get file | each {|file| open --raw $file }
+      assert equal ($shown | length) 3
+      for text in $shown {
+        assert ($text starts-with "Written by others on the pull request. No worker acts on it unless you say so here:\n\npasser-") ($text | str substring 0..200)
+        assert (($text | str length) <= 8000) $"($text | str length)"
+        assert not ($text has "Cut here") ($text | str substring (($text | str length) - 200)..)
+      }
+      assert equal ($shown | each {|text| $text | parse --regex '(?m)^(?<writer>passer-\d+): ' | get writer } | flatten) ($others | get login)
+
+      let again = run-factory $next (followed [...$asked ...$facts] $others)
+      assert equal $again.exit_code 0 $again.stderr
+      assert equal [(facts-written $again) ($again.changes | where $it has "--text-file")] [[] []]
+    }}
     {name: "feedback: nothing is read with the policy off, for a job of the owner's or once it is merged", run: {||
       let options = followed $PASSED [$OWNER_COMMENT]
       let owners = $options | merge {steps: $PASSED, pr: {}}
@@ -13403,6 +13682,14 @@ def feedback-cases []: nothing -> list<any> {
         assert equal ($unmarked | length) 1
         assert (($unmarked.0 has '"N_31"') and not ($unmarked.0 has '"N_32"')) $unmarked.0
         assert ($run.stderr has "The answer to c32 names something private, so it was put on the item.") $run.stderr
+      }
+      let long = do $look $"See .scratch/plan.md. (1..1800 | each {|number| $'word($number)' } | str join ' ')" {}
+      assert equal (facts-written $long) ["replied refs=c31 how=withheld" "replied refs=c32 how=withheld"] $long.stderr
+      for file in ($long.changes | parse "orca bot item comment 12 --text-file {file} --json" | get file) {
+        let shown = open --raw $file
+        assert (($shown | str length) <= 8000 and ($shown | str length) > 7900) $"($shown | str length)"
+        assert ($shown has "\n\nSee .scratch/plan.md. word1 word2 ") ($shown | str substring 0..400)
+        assert ($shown ends-with "…\n\n**Cut here: this is too long for the item.**") ($shown | str substring (-200)..)
       }
       let public = do $look "As in octo-dev/vault." {$repo_call: (reply "false")}
       assert equal (facts-written $public) ["replied refs=c31" "replied refs=c32"] $public.stderr

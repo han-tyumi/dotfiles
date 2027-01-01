@@ -758,21 +758,29 @@ def usage-facts [context: record, now: datetime]: nothing -> record {
   usage-gate $usage $context.policy $now | insert is_known (not $is_stale)
 }
 
-# Posts the digest's text as a comment on the open `Factory digest` item and returns the
-# item's number. Raises when there is no such item or Orca refuses the comment.
+# Posts the digest's text as a comment on the open `Factory digest` item, or as several where
+# it is longer than Orca takes in one, each from a file of its own, and returns the item's
+# number. Raises when there is no such item or Orca refuses a comment: those before the
+# refused one stay on the item, and the next run posts them again.
 def post-digest [context: record, text: string]: nothing -> int {
   let item = list-open-rows $context.orca $context.policy.factory.bot | where {|row| $row.title == $DIGEST_TITLE } | get -o 0.number
   if $item == null { error make {msg: $"no open item is titled ($DIGEST_TITLE)"} }
-  let body_file = $"($context.state)/bodies/digest.md"
-  let command = [bot item comment $"($item)" "--text-file" $body_file "--json"]
+  let folder = $"($context.state)/bodies"
+  let command = {|body_file| [bot item comment $"($item)" "--text-file" $body_file "--json"] }
+  let pages = $text | paged $COMMENT_LIMIT $COMMENT_CUT | enumerate | each {|page|
+    let name = if $page.index == 0 { "digest" } else { $"digest-($page.index + 1)" }
+    {text: $page.item, file: $"($folder)/($name).md"}
+  }
   if $context.dry_run {
-    announce [$context.orca ...$command]
+    for page in $pages { announce [$context.orca ...(do $command $page.file)] }
     return $item
   }
-  mkdir ($body_file | path dirname)
-  $text | save --force --raw $body_file
-  let envelope = orca-envelope (run-ext $context.orca $command)
-  if not $envelope.ok { error make {msg: $"orca: ($envelope.error.code): ($envelope.error.message)"} }
+  mkdir $folder
+  for page in $pages {
+    $page.text | save --force --raw $page.file
+    let envelope = orca-envelope (run-ext $context.orca (do $command $page.file))
+    if not $envelope.ok { error make {msg: $"orca: ($envelope.error.code): ($envelope.error.message)"} }
+  }
   $item
 }
 

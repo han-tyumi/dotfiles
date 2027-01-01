@@ -281,6 +281,21 @@ def cases []: nothing -> list<any> {
       assert equal ($listed | length) 8
       assert equal ($listed | last) "- and 3 earlier"
     }}
+    {name: "surfaced-text and others-text: a comment is cut by its characters, and by its bytes where those are each made of many", run: {||
+      let one_of = {|body| others-text ($JOB | merge {surfaced: [{refs: c1}]}) (records [] [(node 1 passer-by $body)]) | lines | last }
+      let line = {|shown| $"- passer-by: ($shown) ($URL)#issuecomment-1" }
+      let repeated = {|count, text| 1..$count | each { $text } | str join }
+      assert equal (do $one_of (do $repeated 160 "é")) (do $line (do $repeated 160 "é"))
+      assert equal (do $one_of (do $repeated 161 "é")) (do $line $"(do $repeated 159 'é')…")
+      assert equal (do $one_of (do $repeated 200 "😀")) (do $line $"(do $repeated 159 '😀')…")
+
+      # A family is one character of seven code points, which take 25 bytes.
+      assert equal (do $one_of (do $repeated 160 "👨‍👩‍👧‍👦")) (do $line $"(do $repeated 25 '👨‍👩‍👧‍👦')…")
+      assert equal (do $one_of $"e(do $repeated 5000 (char --unicode '0301')) and more") (do $line "…")
+
+      let shown = surfaced-text (records [] [(node 1 passer-by (do $repeated 600 "👨‍👩‍👧‍👦"))]) octo-dev
+      assert equal ($shown | lines | get 2) $"passer-by: (do $repeated 79 '👨‍👩‍👧‍👦')…"
+    }}
     {name: "due-replies: the worker's own words, a plain one for a push, and none before the work is done", run: {||
       let first = {order: 1, outcome: done, class: ok, head: $OLD_SHA, replies: []}
       let state = $JOB | merge {notes: [{order: 3, refs: "r1,c2"}], followups: [{to: implement, kind: owner, order: 4}]}

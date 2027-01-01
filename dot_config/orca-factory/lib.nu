@@ -1686,10 +1686,143 @@ def closed-text []: list<any> -> string {
   $lines | get text | append ($lines | last | get -o open) | str join "\n"
 }
 
+# The most that Orca takes in one comment. It counts UTF-16 units, and a text never has more of
+# those than of UTF-8 bytes, which is what the factory counts.
+export const COMMENT_LIMIT = 8000
+
+# What ends a comment on an item that was cut because Orca takes no longer one.
+export const COMMENT_CUT = "**Cut here: this is too long for the item.**"
+
+# A text of at most `limit` bytes, shortened as `shortened` does. Where that would leave more
+# than half of the room empty, as before one long word, it is cut within the word.
+def shortened-bytes [limit: int]: string -> string {
+  let text = $in
+  if ($text | str length) <= $limit { return $text }
+  let short = {|count|
+    let at_word = $text | shortened $count
+    if ($at_word | str length) * 2 < $limit { $"($text | first-characters ($count - 1))…" } else { $at_word }
+  }
+
+  # The ellipsis is one character of three bytes, so no more than `limit - 2` characters fit.
+  mut fits = 0
+  mut over = $limit - 1
+  while $over - $fits > 1 {
+    let count = ($fits + $over) // 2
+    if (do $short $count | str length) <= $limit { $fits = $count } else { $over = $count }
+  }
+  if $fits == 0 { "" } else { do $short $fits }
+}
+
+# A text with the line ends of Unix, when it has more than `limit` bytes: a line end of two
+# bytes would count towards a cut that loses nothing.
+def unix-lines-over [limit: int]: string -> string {
+  let text = $in
+  if ($text | str length) <= $limit { $text } else { $text | str replace --all "\r\n" "\n" }
+}
+
+# A text as it stands when it has at most `limit` bytes. A longer one is cut at the end of a
+# line to fewer than that, and `note` is added as its last paragraph. A line that would leave
+# more than half of the room empty is shortened and not left out. A code block that the cut
+# leaves open is ended, which comes on top like the note.
+export def cut-at-line [limit: int, note: string]: string -> string {
+  let text = $in | unix-lines-over $limit
+  if ($text | str length) <= $limit { return $text }
+  mut shown = []
+  mut length = 0
+  for line in ($text | lines | with-fences) {
+    let size = ($line.text | str length) + 1
+    if $length + $size > $limit {
+      let short = if $length * 2 < $limit { $line.text | shortened-bytes ($limit - $length) } else { "" }
+      if $short != "" { $shown = $shown | append ($line | update text $short) }
+      break
+    }
+    $length = $length + $size
+    $shown = $shown | append $line
+  }
+  if $shown == [] { return $note }
+  [($shown | closed-text | str trim --right) $note] | compact --empty | str join "\n\n"
+}
+
+# A text of at most `limit` bytes, all told: a longer one is cut as `cut-at-line` does. Where
+# not even a line fits beside the note, the note stands alone.
+export def fitted [limit: int, note: string]: string -> string {
+  let text = $in | unix-lines-over $limit
+  if ($text | str length) <= $limit { return $text }
+  mut room = $limit - ($note | str length) - 2
+  while $room >= 1 {
+    let cut = $text | cut-at-line $room $note
+    let excess = ($cut | str length) - $limit
+    if $excess <= 0 { return $cut }
+    $room = $room - $excess
+  }
+  $note | shortened-bytes $limit
+}
+
+# The least room in which a paragraph that gives way is still worth showing beside its note.
+const PART_ROOM = 80
+
+# A paragraph of a comment that gives way when the whole is too long, or null for no text.
+# Those with the lowest `yields` go first, each down to `floor` bytes at the least, and `note`
+# ends one that was cut.
+export def yielding [yields: int, note: string = $COMMENT_CUT, --floor: int = 0]: any -> any {
+  let text = $in
+  if ($text | is-not-empty) { {text: $text, yields: $yields, floor: $floor, note: $note} }
+}
+
+# The paragraphs of a comment as one text of at most `limit` bytes. Each is a text, which
+# stands whole, or what `yielding` gives. When the whole is too long, those give way in their
+# order, each cut as `fitted` does to the room that the others leave. Of one that is left
+# without room only its note stays, unless it is no longer than that. What is still too long
+# then is cut at its end.
+export def fitted-parts [limit: int]: list<any> -> string {
+  mut parts = $in | compact --empty | each {|part|
+    if (is-record $part) { $part } else { {text: $part, yields: 0, floor: 0, note: ""} }
+  }
+  let order = $parts | enumerate | where item.yields > 0 | sort-by item.yields | get index
+  for index in $order {
+    let size = $parts.text | where $it != "" | str join "\n\n" | str length
+    if $size <= $limit { break }
+    let part = $parts | get $index
+    let room = [($limit - $size + ($part.text | str length)) $part.floor] | math max
+    let text = if ($part.text | str length) <= ($part.note | str length) {
+      $part.text
+    } else if $room < ($part.note | str length) + $PART_ROOM {
+      $part.note
+    } else {
+      $part.text | fitted $room $part.note
+    }
+    $parts = $parts | update $index ($part | update text $text)
+  }
+  $parts.text | where $it != "" | str join "\n\n" | fitted $limit $COMMENT_CUT
+}
+
+# The lines of a text in as few texts as hold them all with at most `limit` bytes each, so
+# that each goes out as a comment of its own. A line that is longer by itself is cut as
+# `fitted` does.
+export def paged [limit: int, note: string]: string -> list<string> {
+  let text = $in | unix-lines-over $limit
+  if ($text | str length) <= $limit { return [$text] }
+  mut pages = []
+  mut page = []
+  mut length = 0
+  for line in ($text | lines) {
+    let shown = $line | fitted $limit $note
+    let size = ($shown | str length) + 1
+    if $page != [] and $length + $size > $limit + 1 {
+      $pages = $pages | append ($page | str join "\n")
+      $page = []
+      $length = 0
+    }
+    $page = $page | append $shown
+    $length = $length + $size
+  }
+  $pages | append ($page | str join "\n") | each {|lines| $lines | str replace --regex '^\n+' "" | str trim --right } | where $it != ""
+}
+
 # A consult's report as its owner reads it on the item: what stands under the heading Answer,
 # then the rest of the detail, without the header. A report without that heading is given as it
-# stands. One longer than `limit` characters is cut at the end of a line, and says so.
-export def answer-text [report: string, limit: int]: nothing -> string {
+# stands.
+export def answer-text [report: string]: nothing -> string {
   let lines = $report | str trim --right | lines | skip 1
 
   # The header goes on over a name that is not known, up to the last one that is.
@@ -1701,22 +1834,9 @@ export def answer-text [report: string, limit: int]: nothing -> string {
   let from_answer = $detail | skip ($before | length)
   let answer = $from_answer | skip 1 | take until {|line| $line.end == null and $line.text =~ '^#{1,3}\s' }
   let after = $from_answer | skip (($answer | length) + 1)
-  let ordered = [$answer $before $after]
+  [$answer $before $after]
     | each {|part| $part | closed-text | str trim }
     | where $it != "" | str join "\n\n"
-  if ($ordered | str length --grapheme-clusters) <= $limit { return $ordered }
-
-  mut shown = []
-  mut length = 0
-  let lines = $ordered | lines | with-fences
-  for line in $lines {
-    $length = $length + ($line.text | str length --grapheme-clusters) + 1
-    if $length > $limit { break }
-    $shown = $shown | append $line
-  }
-  let kept = if $shown == [] { [($lines | first | update text {|line| $line.text | shortened $limit })] } else { $shown }
-  let closed = $kept | closed-text | str trim --right
-  $"($closed)\n\n**Cut here: the answer is too long for the item.** The attached report has the rest."
 }
 
 # The findings of a review report, in its order, each {mark, words}: `must`, `should` or
