@@ -2292,8 +2292,10 @@ def ask-form [state: record, code: string, details: record]: nothing -> record {
     }
     "consult" => {
       let answered = $"The (role-word ($state.reports | last).role | lowercase) has answered."
+
+      # An answer that proposes a change recommends building it.
       if (is-buildable-answer $state) {
-        {question: $"($answered) What next?", options: [Done "Build it"]}
+        {question: $"($answered) What next?", options: ["Build it" Done]}
       } else {
         {question: $"($answered) What next?", options: [Done]}
       }

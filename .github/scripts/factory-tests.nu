@@ -116,7 +116,7 @@ def usual-question [code: any, fields: string]: nothing -> string {
 # The buttons of an ask, the recommended one first.
 def usual-buttons [code: any]: nothing -> list<string> {
   match $code {
-    "consult" => [Done "Build it"]
+    "consult" => ["Build it" Done]
     "no-change" => ["Close the issue" "Keep it open"]
     "unchanged" => [Done]
     _ => [Yes Stop]
@@ -6684,7 +6684,7 @@ def consult-cases []: nothing -> list<any> {
     ]
     for part in $closing { assert ($text has $part) $text }
     assert ($asked.changes.0 has $" --file ($asked.folder)/state/reports/12/1-($case.role)-f0-none-")
-    assert ($asked.changes.0 has $" --ask ($case.question) What next? --option Done --option Build it --recommended 1 ")
+    assert ($asked.changes.0 has $" --ask ($case.question) What next? --option Build it --option Done --recommended 1 ")
     assert equal (facts-written $asked) ["ask code=consult"]
 
     let question = {ask: consult, context: $text}
