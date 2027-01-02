@@ -1690,6 +1690,11 @@ def closed-text []: list<any> -> string {
 # those than of UTF-8 bytes, which is what the factory counts.
 export const COMMENT_LIMIT = 8000
 
+# The room that one file attached to a comment takes of that limit, unless it is an image: Orca
+# counts the path of its own copy of the file, which begins with its data folder on the machine.
+# This is enough for a long one.
+export const ATTACHED_ROOM = 300
+
 # What ends a comment on an item that was cut because Orca takes no longer one.
 export const COMMENT_CUT = "**Cut here: this is too long for the item.**"
 

@@ -62,7 +62,7 @@ Every `classify` and `start` action also carries `kind`, `done_means`, `source`,
 **Exit 6** from `note`: the job is over. End the turn with its last stderr line, so my owner sees that no worker gets the words.
 **Exit 1** from `note`: the other-exit rule below. When my owner answers that ask `Resume`, run `note` once more with the same file before `next`: no worker has the words yet.
 
-**Any other non-zero exit** this skill does not list, from any command, `ask` included: write the last stderr line to `<dir>/error.md` and `ask --code script-error --comment-file "<dir>/error.md"`. Only when that `script-error` ask itself exits non-zero (any exit but 12) do I raise it by hand with the `escalate` skill's Ask form: `<dir>/error.md` as the context file, the question 'The factory script failed. See the comment.', the options `Resume` and `Stop`. An exit a row answers once counts as not listed the second time in a turn.
+**Any other non-zero exit** this skill does not list, from any command, `ask` included: write the last stderr line to `<dir>/error.md` and `ask --code script-error --comment-file "<dir>/error.md"`. Only when that `script-error` ask itself exits non-zero (any exit but 12) do I raise it by hand with the `escalate` skill's Ask form: `<dir>/error.md` as the context file, the question 'The factory script failed. The error is in the message above.', the options `Resume` and `Stop`. An exit a row answers once counts as not listed the second time in a turn.
 
 Other wakes (first matching row):
 

@@ -2256,7 +2256,7 @@ def ask-form [state: record, code: string, details: record]: nothing -> record {
   match $code {
     "merge" => {question: (merge-question $state.pr.number $details.sha), options: [Approve "Do not merge"]}
     "merge-refused" => {
-      question: $"GitHub refused to merge ($pr). See the comment."
+      question: $"GitHub refused to merge ($pr). Its reason is in the message above."
       options: ["Try again" "I will merge it" Stop]
     }
     "budget" => {
@@ -2302,7 +2302,7 @@ def ask-form [state: record, code: string, details: record]: nothing -> record {
     "start-failed" => {question: $"A worker did not start on item ($item). Retry?", options: [Retry Stop]}
     "lost-contact" => {question: $"A worker on item ($item) lost contact. Retry?", options: [Retry "I will look" Stop]}
     "script-error" => {
-      question: $"The factory script failed on item ($item). See the comment."
+      question: $"The factory script failed on item ($item). The error is in the message above."
       options: [Resume "I will look" Stop]
     }
     "stalled" => {question: $"Item ($item) stalled. Resume or cancel?", options: [Resume Cancel]}
@@ -2527,14 +2527,16 @@ def raise-ask [context: record, state: record, ask: record] {
     (if $ask.pr != null { $"Protected paths touched: (protected-words ($ask.pr.protected_hits | default []))" })
   ] | compact | str join "\n"
 
-  # The line end that closes the file counts towards what Orca takes.
-  let text = [...$ask.before $facts ...$ask.after] | fitted-parts ($COMMENT_LIMIT - 1)
+  let report_file = report-file $state $ask.report
+  let attached = if $report_file != null { ["--file" $report_file] } else { [] }
+
+  # The line end that closes the file counts towards what Orca takes, and so does the report.
+  let room = $COMMENT_LIMIT - 1 - (if $report_file != null { $ATTACHED_ROOM } else { 0 })
+  let text = [...$ask.before $facts ...$ask.after] | fitted-parts $room
   let text_file = $"($context.state)/bodies/($state.item)-ask.md"
   save-text $context $text_file $"($text)\n"
 
   let comment = if $text != "" { ["--comment-file" $text_file] } else { [] }
-  let report_file = report-file $state $ask.report
-  let attached = if $report_file != null { ["--file" $report_file] } else { [] }
   let options = $ask.options | each {|option| ["--option" $option] } | flatten
   change-item $context [
     set $"($state.item)" "--status" needs-you ...$comment ...$attached "--ask" $ask.question ...$options "--recommended" "1"
@@ -2603,19 +2605,25 @@ def "main ask" [
     let doubts = if $code == "script-error" { doubted-records $job } else { [] }
 
     # In a comment that is too long, the given text gives way before what a worker found, but
-    # keeps half of the comment.
+    # keeps half of the comment. Where it is what the ask is about, it opens the comment.
+    let is_fault = $code in [script-error merge-refused]
     let added = if $comment_file != null {
-      open --raw $comment_file | into string | str trim | yielding 2 --floor ($COMMENT_LIMIT // 2)
+      let given = open --raw $comment_file | into string | str trim
+      let shown = if $is_fault and $given != "" { $"**What went wrong**\n\n($given)" } else { $given }
+      $shown | yielding 2 --floor ($COMMENT_LIMIT // 2)
+    }
+    let fault_help = if $code == "script-error" {
+      "`Resume` tries again from where it stopped. `I will look` leaves the job with you, and `Stop` ends it."
     }
     let parts = if $code in [consult unchanged] { answer-parts $job $code } else { {before: [($finding | yielding 3)], after: []} }
     raise-ask $context $job (ask-form $job $code $details | merge {
       code: $code
       fields: $fields
       pr: $pr
-      before: (if ($doubts | is-not-empty) {
+      before: [(if $is_fault { $added }) ...(if ($doubts | is-not-empty) {
         [($"These records on the item do not count, since they contradict each other or what Orca holds: ($doubts | str join '; ')." | yielding 3)]
-      } else { $parts.before })
-      after: [...$parts.after $added]
+      } else { $parts.before })]
+      after: [...$parts.after (if not $is_fault { $added }) $fault_help]
       report: ($job.reports | last)
     })
     if $job.pr != null { refresh-history $context $item $live.policy? $identity }

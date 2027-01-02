@@ -3529,20 +3529,41 @@ def stand-in-cases []: nothing -> list<any> {
       let fits = "" | fill --width 8000 --character "é"
       $fits | save --raw $"($folder)/fits.md"
       $"($fits)!" | save --raw $"($folder)/long.md"
-      for flags in [["--text" $fits] ["--comment" $fits] ["--text-file" $"($folder)/fits.md"] ["--comment-file" $"($folder)/fits.md"]] {
+
+      # The stand-in is a `.cmd` on Windows, which takes no command line of that length.
+      let given = if $nu.os-info.name == "windows" { [] } else { ["--text" "--comment"] }
+      let from_file = {|file| ["--text-file" "--comment-file"] | each {|flag| [$flag $"($folder)/($file)"] } }
+      for flags in [...($given | each {|flag| [$flag $fits] }) ...(do $from_file fits.md)] {
         assert equal (run-ext $command [bot item comment "12" ...$flags "--json"]).stdout done
       }
-      for flags in [["--text" $"($fits)!"] ["--comment" $"($fits)!"] ["--text-file" $"($folder)/long.md"] ["--comment-file" $"($folder)/long.md"]] {
+      for flags in [...($given | each {|flag| [$flag $"($fits)!"] }) ...(do $from_file long.md)] {
         let refused = run-ext $command [bot item set "12" ...$flags "--json"]
         assert equal $refused.exit_code 1
         assert equal ($refused.stdout | from json).error {code: invalid_argument, message: "Too big: expected string to have <=8000 characters"}
       }
-      assert equal (run-ext $command [worktree create "--comment" $"($fits)!"]).exit_code 99
+      assert equal (run-ext $command [worktree create "--comment-file" $"($folder)/long.md"]).exit_code 99
 
       # Orca counts a character of four bytes as two.
       let pairs = "" | fill --width 4000 --character "😀"
-      assert equal (run-ext $command [bot item comment "12" "--text" $pairs "--json"]).stdout done
-      assert equal (run-ext $command [bot item comment "12" "--text" $"($pairs)!" "--json"]).exit_code 1
+      $pairs | save --raw $"($folder)/pairs.md"
+      $"($pairs)!" | save --raw $"($folder)/pairs-long.md"
+      assert equal (run-ext $command [bot item comment "12" "--text-file" $"($folder)/pairs.md" "--json"]).stdout done
+      assert equal (run-ext $command [bot item comment "12" "--text-file" $"($folder)/pairs-long.md" "--json"]).exit_code 1
+
+      # A file that is no image takes room of the comment's: the path of Orca's copy of it.
+      let copy = $"@\"/Users/stand-in/Library/Application Support/orca/agent-session-attachments/(random uuid)/report.md\""
+      let beside = "" | fill --width (8000 - ($copy | str length) - 2) --character "a"
+      $"($beside)\n" | save --raw $"($folder)/beside.md"
+      $"($beside)!\n" | save --raw $"($folder)/beside-long.md"
+      let attached = {|text, file| run-ext $command [bot item set "12" "--comment-file" $"($folder)/($text)" "--file" $file "--json"] }
+      assert equal (do $attached beside.md "C:/work/report.md").stdout done
+      assert equal (do $attached beside-long.md "C:/work/shot.PNG").stdout done
+      let refused = do $attached beside-long.md "C:/work/report.md"
+      assert equal $refused.exit_code 1
+      assert equal ($refused.stdout | from json).error {
+        code: invalid_argument
+        message: "The comment and its files' paths come to 8001 characters; the limit is 8000. Shorten the comment. Nothing was posted."
+      }
     }}
   ]
 }
@@ -6615,7 +6636,9 @@ def unchanged-cases []: nothing -> list<any> {
       let kept = $shown.0 | lines | skip 2
       assert equal ($shown.0 | lines | first 2) [$finding ""]
       assert equal $kept ($lines | first ($kept | length))
-      assert (($text | str length) <= 8000 and ($"($text)($lines | get ($kept | length))\n" | str length) >= 8000) $"($text | str length)"
+      let room = $COMMENT_LIMIT - $ATTACHED_ROOM
+      assert (($text | str length) <= $room and ($"($text)($lines | get ($kept | length))\n" | str length) >= $room) $"($text | str length)"
+      assert ($asked.changes.0 has " --file ") "the report is attached, and the text leaves it room"
       assert ($text ends-with "a worker looks again. `Done` ends the job, and nothing is changed.\n") ($text | lines | last)
     }}
   ]
@@ -6756,7 +6779,8 @@ def consult-cases []: nothing -> list<any> {
       assert equal ($shown | length) 2
       let kept = $shown.0 | lines | length
       assert equal ($shown.0 | lines) ($lines | first $kept)
-      assert (($text | str length) <= 8000 and ($"($text)($lines | get $kept)\n" | str length) >= 8000) $"($text | str length)"
+      let room = $COMMENT_LIMIT - $ATTACHED_ROOM
+      assert (($text | str length) <= $room and ($"($text)($lines | get $kept)\n" | str length) >= $room) $"($text | str length)"
       assert ($text ends-with " `Done` ends the job, and nothing is changed.\n") ($text | lines | last)
       assert ($asked.changes.0 has " --file ") $asked.changes.0
     }}
@@ -7150,7 +7174,7 @@ def ask-cases []: nothing -> list<any> {
   let blocked_report = job-report implement {Outcome: blocked, PR: none, Branch: none, Head: none, Next: $next_line}
   let ask_codes = [
     [name steps flags fact question options];
-    ["merge-refused" $PASSED [] "" "GitHub refused to merge PR #7. See the comment." ["Try again" "I will merge it" Stop]]
+    ["merge-refused" $PASSED [] "" "GitHub refused to merge PR #7. Its reason is in the message above." ["Try again" "I will merge it" Stop]]
     ["budget" $PASSED ["--cap" fix] " cap=fix" "Item 12 used its budget (fix). Keep going?" ["Allow one more round" Stop]]
     ["block" $PASSED [] "" "The reviewer blocked PR #7. What now?" $i_will_look]
     ["changes" $FAULTED [] " fail=none" "PR #7 still has review findings after the fix rounds." $i_will_look]
@@ -7160,7 +7184,7 @@ def ask-cases []: nothing -> list<any> {
     ["malformed" $IMPLEMENTING [] "" "A worker's report on item 12 cannot be read." $i_will_look]
     ["start-failed" [$JOB] [] "" "A worker did not start on item 12. Retry?" [Retry Stop]]
     ["lost-contact" $IMPLEMENTING [] "" "A worker on item 12 lost contact. Retry?" [Retry "I will look" Stop]]
-    ["script-error" $IMPLEMENTING [] "" "The factory script failed on item 12. See the comment." [Resume "I will look" Stop]]
+    ["script-error" $IMPLEMENTING [] "" "The factory script failed on item 12. The error is in the message above." [Resume "I will look" Stop]]
     ["with-you" $PASSED [] "" "Item 12 is with you. Tell Pallas what to do next, or merge or close the PR. Resume when ready?" [Resume Stop]]
   ] | each-case "ask" {|case|
     let run = run-factory [ask "--item" "12" "--code" $case.name ...$case.flags] {
@@ -7257,7 +7281,9 @@ def ask-cases []: nothing -> list<any> {
       let parts = $text | split row "…\n\n**Cut here: this is too long for the item.**\n\nDone means: "
       assert equal ($parts | length) 2 ($text | str substring (-300)..)
       assert ($finding starts-with $parts.0)
-      assert (($text | str length) <= 8000 and ($text | str length) > 7980) $"($text | str length)"
+      let room = $COMMENT_LIMIT - $ATTACHED_ROOM
+      assert (($text | str length) <= $room and ($text | str length) > $room - 20) $"($text | str length)"
+      assert ($run.changes.0 has " --file ") "the report is attached, and the text leaves it room"
     }}
     {name: "ask: a given text is cut only where the comment is too long, and keeps half of it at the least", run: {||
       let words = {|count| 1..$count | each {|number| $"($number). The parser is wrong." } | str join "\n" }
@@ -7271,7 +7297,7 @@ def ask-cases []: nothing -> list<any> {
         {name: "a long text", count: 600, steps: $PASSED, files: {}, begins: $known, ends: $"The parser is wrong.($cut)\n", given: 7700..7900, whole: 7950..8000}
         {
           name: "a long text below a long finding", count: 600, steps: $stuck, files: {"report.md": $blocked}
-          begins: "word1 word2 ", ends: $"The parser is wrong.($cut)\n", given: 3950..4000, whole: 7950..8000
+          begins: "word1 word2 ", ends: $"The parser is wrong.($cut)\n", given: 3950..4000, whole: 7650..7700
         }
       ] {
         let run = run-factory [ask "--item" "12" "--code" blocked "--comment-file" "<dir>/words.md"] {
@@ -7291,6 +7317,25 @@ def ask-cases []: nothing -> list<any> {
         steps: $stuck, files: {"report.md": $blocked, "words.md": "The parser is wrong.\n"}
       }
       assert ((asked-text $short) ends-with $"…($cut)\n\n($known)Assumptions: 1\n\nThe parser is wrong.\n") (asked-text $short | str substring ((asked-text $short | str length) - 300)..)
+    }}
+    {name: "ask: what went wrong opens the message of an ask about a fault, and the script's says what each answer does", run: {||
+      let text = {|code|
+        let run = run-factory [ask "--item" "12" "--code" $code "--comment-file" "<dir>/error.md"] {
+          steps: $PASSED, files: {"error.md": "orca: the item is gone\n"}
+        }
+        asked-text $run
+      }
+      let begins = "**What went wrong**\n\norca: the item is gone\n\nDone means: The parser reads an empty list.\n"
+      let answers = "`Resume` tries again from where it stopped. `I will look` leaves the job with you, and `Stop` ends it."
+      let failed = do $text script-error
+      assert ($failed starts-with $begins) $failed
+      assert ($failed ends-with $"\n\n($answers)\n") $failed
+      let refused = do $text merge-refused
+      assert ($refused starts-with $begins) $refused
+      assert not ($refused has "`Resume`") $refused
+      let blocked = do $text blocked
+      assert ($blocked starts-with "Done means: ") $blocked
+      assert ($blocked ends-with "\n\norca: the item is gone\n") $blocked
     }}
     {name: "ask: a doubt about the item's records says which", run: {||
       let words = {|steps, sent|
@@ -7598,7 +7643,9 @@ def landing-cases []: nothing -> list<any> {
       let text = asked-text $run
       let last = "Approve here, or merge it yourself on GitHub. For a change, answer in your own words."
       let length = $text | str length
-      assert ($length <= 8000 and $length > 7700) $"the ask fills the room it has and no more: ($length) bytes"
+      let room = $COMMENT_LIMIT - $ATTACHED_ROOM
+      assert ($length <= $room and $length > $room - 300) $"the ask fills the room beside its review and no more: ($length) bytes"
+      assert ($run.changes.0 has " --file ") "the review is attached"
       assert ($text =~ '^\*\*What happened\*\*\n\n- [A-Z][a-z]+ \d+, \d+:\d\d [AP]M: Built it') ($text | str substring 0..200)
       assert ($text | str contains "\n\n**Cut here: this is too long for the item.**\n\nDiffers from the request:\n- Word 1: differs") "what happened is cut, and says so"
       assert ($text | str contains "\n- Word 6: differs") "the differences from the request stay"
@@ -7611,11 +7658,11 @@ def landing-cases []: nothing -> list<any> {
 
       let faces = 1..200 | each { "😀" } | str join
       let others = 40..45 | each {|number| {number: $number, login: $"passer-($number)", body: $faces} }
-      let options = followed [...$reviewed "surfaced refs=c40,c41,c42,c43,c44,c45"] $others {files: $files, pr: {paths: $paths}}
+      let options = followed [...$reviewed "surfaced refs=c40,c41,c42,c43,c44,c45"] $others {files: $files, pr: {paths: ($paths | first 28)}}
       let with_others = asked-text (run-land $options.steps ($options | reject steps))
       let listed_first = $"- passer-40: (1..159 | each { '😀' } | str join)… ($PR_URL)#issuecomment-40"
       let asks = "Approve here or on GitHub, or merge it yourself on GitHub. For a change, comment on it there, or answer here in your own words."
-      assert (($with_others | str length) <= 8000) $"($with_others | str length) bytes"
+      assert (($with_others | str length) <= $room) $"($with_others | str length) bytes"
       assert ($with_others starts-with $"($COMMENT_CUT)\n\nDiffers from the request:\n- Word 1: differs") "what happened gives way first"
       assert ($with_others | str contains "\n\nStill open:\n- should: found") "the findings stay"
       assert ($with_others | str contains "\n- and 4 more in the attached review\n\nWritten by others on the pull request, and not acted on:\n") "the findings are whole"

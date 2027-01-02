@@ -52,16 +52,30 @@ export const STAND_IN = r#'def --wrapped main [...arguments: string] {
 
   # Orca takes no comment on an item of more than 8000 characters, and counts one that takes
   # four bytes as two.
-  let comments = if ($arguments | first 3) == [orca bot item] {
-    $arguments | window 2 | where {|pair| $pair.0 in ["--comment" "--text" "--comment-file" "--text-file"] } | each {|pair|
-      if ($pair.0 | str ends-with "-file") { try { open --raw $pair.1 | into string } catch { "" } } else { $pair.1 }
-    }
-  } else { [] }
-  let is_long = {|text|
-    ($text | str length) > 8000 and ($text | split chars | each {|character| if ($character | str length) == 4 { 2 } else { 1 } } | math sum) > 8000
+  let on_item = ($arguments | first 3) == [orca bot item]
+  let pairs = if $on_item { $arguments | window 2 } else { [] }
+  let comments = $pairs | where {|pair| $pair.0 in ["--comment" "--text" "--comment-file" "--text-file"] } | each {|pair|
+    if ($pair.0 | str ends-with "-file") { try { open --raw $pair.1 | into string } catch { "" } } else { $pair.1 }
   }
-  if ($comments | any $is_long) {
+  let size = {|text|
+    if ($text | str length) <= 8000 { $text | str length } else {
+      $text | split chars | each {|character| if ($character | str length) == 4 { 2 } else { 1 } } | math sum
+    }
+  }
+  if ($comments | any {|text| (do $size $text) > 8000 }) {
     print ({ok: false, error: {code: invalid_argument, message: "Too big: expected string to have <=8000 characters"}} | to json)
+    exit 1
+  }
+
+  # A file that is no image counts too: by the quoted path of Orca's copy, which is in a folder
+  # of 36 characters under its data folder, and by the two characters that part it from the text.
+  let copies = "/Users/stand-in/Library/Application Support/orca/agent-session-attachments"
+  let files = $pairs | where {|pair| $pair.0 == "--file" and $pair.1 !~ '(?i)\.(gif|jpe?g|png|webp)$' } | each {|pair| $pair.1 }
+  let paths = $files | each {|file| ($"@\"($copies)/(random uuid)/($file | path basename)\"" | str length) + 2 } | append 0 | math sum
+  let whole = (do $size ($comments | str join | str trim --right)) + $paths
+  if $files != [] and $whole > 8000 {
+    let message = $"The comment and its files' paths come to ($whole) characters; the limit is 8000. Shorten the comment. Nothing was posted."
+    print ({ok: false, error: {code: invalid_argument, message: $message}} | to json)
     exit 1
   }
 
