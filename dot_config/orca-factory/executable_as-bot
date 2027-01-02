@@ -239,6 +239,10 @@ push() {
   [ "$branch" != "$default_branch" ] || fail "$branch is the default branch"
 
   git fetch --quiet origin
+  if git rev-parse --verify --quiet "refs/remotes/origin/$branch" >/dev/null; then
+    git merge-base --is-ancestor "refs/remotes/origin/$branch" HEAD ||
+      fail "$branch moved on GitHub: merge origin/$branch, then push again"
+  fi
   head="$(git rev-parse HEAD)"
   new_commits="$(git rev-list --reverse --topo-order "$head" --not --remotes)"
   to_sign="$(commits_to_sign "$new_commits")"

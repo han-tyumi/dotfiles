@@ -5346,8 +5346,6 @@ def signed-push-cases []: nothing -> list<any> {
   }
 }
 
-# `only` runs the cases whose name matches this regular expression.
-
 def push-guard-cases []: nothing -> list<any> {
   let to_a_branch = "refusing a push to main from a linked worktree. Push this worktree's own branch and open a pull request."
   [
@@ -14091,8 +14089,8 @@ def as-bot-cases []: nothing -> list<any> {
 }
 
 # Stands in for gh as GitHub's call that makes a commit: in the origin beside its folder it
-# writes one with the message on stdin, and with a signature unless the file `unsigned` is
-# there. It answers as the jq expression of that call prints GitHub's answer. A push that is
+# writes one with the message, which it reads from stdin only behind `-F message=@-`, and with
+# a signature unless the file `unsigned` is there. It answers as the jq expression of that call prints GitHub's answer. A push that is
 # to be cut off after the first such commit is killed here.
 const COMMIT_API_STAND_IN = r##'#!/bin/sh
 here="$(cd "$(dirname "$0")" && pwd)"
@@ -14100,12 +14098,16 @@ here="$(cd "$(dirname "$0")" && pwd)"
 echo "$*" >> "$here/commit-calls"
 tree=""
 parents=""
+message=""
+from_stdin=""
 while [ $# -gt 0 ]; do
   case "$1" in
     -f | -F)
-      case "$2" in
-        tree=*) tree="${2#tree=}" ;;
-        'parents[]='*) parents="$parents ${2#*=}" ;;
+      case "$1 $2" in
+        "-F message=@-") from_stdin=yes ;;
+        *" message="*) message="${2#message=}" ;;
+        *" tree="*) tree="${2#tree=}" ;;
+        *" parents[]="*) parents="$parents ${2#*=}" ;;
       esac
       shift 2
       ;;
@@ -14123,7 +14125,7 @@ sha="$({
   printf 'author %s\ncommitter GitHub <noreply@github.com> 1767600000 +0000\n' "$person"
   [ -f "$here/unsigned" ] || printf 'gpgsig -----BEGIN PGP SIGNATURE-----\n \n stand-in\n -----END PGP SIGNATURE-----\n'
   printf '\n'
-  cat
+  if [ -n "$from_stdin" ]; then cat; else printf '%s' "$message"; fi
 } | git hash-object -t commit -w --stdin)"
 if [ "$(cat "$here/cut" 2>/dev/null)" = commit ]; then
   rm "$here/cut"
@@ -14330,9 +14332,12 @@ def sign-cases []: nothing -> list<any> {
         ^git -C $place.clone push --quiet --no-verify origin theirs:f12-job
         let theirs = rev-of $place.origin_repo f12-job
         commit-file $place.tree b "Second."
+        let head = rev-of $place.tree HEAD
+        rm $"($place.folder)/bin/commit-calls"
         let rejected = push-in $place
-        assert not equal $rejected.exit_code 0
-        assert equal [(rev-of $place.origin_repo f12-job) (side-refs $place)] [$theirs ""]
+        assert equal [$rejected.exit_code ($rejected.stderr | str trim)] [1 "as-bot: f12-job moved on GitHub: merge origin/f12-job, then push again"]
+        assert equal [(rev-of $place.tree HEAD) (rev-of $place.origin_repo f12-job) (side-refs $place)] [$head $theirs ""]
+        assert not ($"($place.folder)/bin/commit-calls" | path exists)
         ^git -C $place.tree merge --quiet --no-edit origin/f12-job
         let merged = push-in $place
         assert equal $merged.exit_code 0 $merged.stderr
