@@ -3,6 +3,8 @@
 #
 #   as-bot setup              makes this worktree commit and push as the app
 #   as-bot gh <arguments>     runs gh as the app, in this worktree's repo
+#   as-bot push               pushes this worktree's branch, whose new commits GitHub signs
+#                             first, and prints the branch's new head
 #   as-bot token <owner/repo> prints a token that lasts an hour and reaches that repo only
 #   as-bot check <owner/repo> fails unless `app.json` is right and the app has the access
 #                             the factory needs there
@@ -158,7 +160,107 @@ setup() {
       *) fail "origin does not reach github.com as the app, but goes to $address" ;;
     esac
   done
+
+  # Marks the worktree as one whose commits GitHub signs, which `push` and the push guard read.
+  git config --worktree factory.signs true
   echo "${slug}[bot]"
+}
+
+is_signed() {
+  git cat-file commit "$1" | sed '/^$/q' | grep -q '^gpgsig'
+}
+
+# One field of a commit. `log.showSignature` would print the check of its signature first.
+commit_field() {
+  git log -1 --no-show-signature --format="$1" "$2"
+}
+
+# Of the new commits, oldest first, those that need a signed copy: the unsigned ones, and
+# every commit on top of one, since its parent changes. GitHub puts the app's name on a
+# copy, so each has to be the app's own.
+commits_to_sign() {
+  app_email="$(app_field bot_id)+$(app_field slug)[bot]@users.noreply.github.com"
+  to_sign=" "
+  for commit in $1; do
+    needs_copy=""
+    is_signed "$commit" || needs_copy=yes
+    for parent in $(commit_field %P "$commit"); do
+      case "$to_sign" in *" $parent "*) needs_copy=yes ;; esac
+    done
+    [ -n "$needs_copy" ] || continue
+    [ "$(commit_field %ae "$commit")" = "$app_email" ] ||
+      fail "$commit is by $(commit_field '%an <%ae>' "$commit"), not by the app, whose name GitHub would put on it"
+    to_sign="$to_sign$commit "
+  done
+  printf '%s' "$to_sign"
+}
+
+# Has GitHub make and sign a commit for the app with each one's message and files, on the
+# copies of its parents, and prints the id of the last. No ref points to the copies yet.
+signed_copies() {
+  token="$(repo_token "$repo")"
+  copies=""
+  for commit in $1; do
+    tree="$(git rev-parse "$commit^{tree}")"
+    parents="$(commit_field %P "$commit")"
+    set --
+    for parent in $parents; do
+      copy="$(printf '%s\n' "$copies" | sed -n "s/^$parent //p")"
+      set -- "$@" -f "parents[]=${copy:-$parent}"
+    done
+
+    # GitHub signs only what names no author and no committer.
+    answer="$(git cat-file commit "$commit" | sed '1,/^$/d' |
+      GH_TOKEN="$token" gh api "repos/$repo/git/commits" -F message=@- -f "tree=$tree" "$@" \
+        --jq '"\(.verification.verified) \(.sha) \(.verification.reason)"')" ||
+      fail "GitHub did not make a signed copy of $commit"
+    read -r verified copy reason <<EOF
+$answer
+EOF
+    [ "$verified" = true ] || fail "GitHub did not sign its copy of $commit: $reason"
+    copies="$copies
+$commit $copy"
+  done
+  printf '%s' "$copy"
+}
+
+# GitHub gets the files first, under a ref that is no branch, then makes a signed copy of
+# each new commit, and the local branch moves to the copies before the branch itself is
+# pushed. The branch on GitHub only ever moves forward, by an ordinary push, so a run that
+# is cut off at any point is finished by the next one.
+push() {
+  require_app
+  repo="$(origin_repo)"
+  [ "$(git config --get factory.signs)" = true ] || fail "run as-bot setup in this worktree first"
+  ref="$(git symbolic-ref --quiet HEAD)" || fail "HEAD is detached, so there is no branch to push"
+  branch="${ref#refs/heads/}"
+  default_branch="$(git ls-remote --symref origin HEAD | sed -n 's|^ref: refs/heads/\(.*\)[[:space:]]HEAD$|\1|p')"
+  [ -n "$default_branch" ] || fail "origin did not name its default branch"
+  [ "$branch" != "$default_branch" ] || fail "$branch is the default branch"
+
+  git fetch --quiet origin
+  head="$(git rev-parse HEAD)"
+  new_commits="$(git rev-list --reverse --topo-order "$head" --not --remotes)"
+  to_sign="$(commits_to_sign "$new_commits")"
+
+  side="refs/factory/$branch"
+
+  # Also removes what a run that was cut off left there.
+  trap 'git push --quiet --no-verify origin ":$side" >/dev/null 2>&1 || :' EXIT
+
+  if [ -n "${to_sign# }" ]; then
+    git push --quiet origin "+$head:$side" >&2
+    signed_head="$(signed_copies "$to_sign")"
+    git fetch --quiet --no-tags origin "$signed_head"
+    [ "$(git rev-parse "$signed_head^{tree}")" = "$(git rev-parse "$head^{tree}")" ] ||
+      fail "the signed copy of $head holds other files"
+
+    # The files are the same, so the index and the work in progress stay as they are.
+    git update-ref -m "as-bot: signed by GitHub" "$ref" "$signed_head" "$head"
+  fi
+
+  git push --set-upstream origin "$ref:$ref" >&2
+  git rev-parse HEAD
 }
 
 check() {
@@ -202,6 +304,7 @@ command="${1:-}"
 [ $# -eq 0 ] || shift
 case "$command" in
   setup) setup ;;
+  push) push ;;
   token)
     token="$(repo_token "${1:?owner/repo}")"
     echo "$token"
@@ -220,7 +323,7 @@ case "$command" in
     exec gh "$@"
     ;;
   *)
-    echo "Usage: as-bot <setup|gh|token|check|credential>" >&2
+    echo "Usage: as-bot <setup|gh|push|token|check|credential>" >&2
     exit 2
     ;;
 esac
