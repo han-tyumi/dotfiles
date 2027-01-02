@@ -319,15 +319,18 @@ worktrees, and brings you each finished pull request to approve or to merge your
   `main` from the main checkout.
 - **The push guard** — goes in the clone's own config, which its worktrees share. It is set
   when a repo joins, and by every job whose clone lacks it; `doctor.nu` fails for a clone
-  without it. To set it sooner, on either OS, run `factory.nu join --repo <owner>/<name>`, or
-  by hand:
+  without it. From a worktree that `as-bot setup` prepared, it also refuses to push an unsigned
+  commit to a branch. To set it sooner, on either OS, run
+  `factory.nu join --repo <owner>/<name>`, or by hand:
 
   ```bash
   git -C <clone> config hook.factory-guard-push.event pre-push
   git -C <clone> config hook.factory-guard-push.command '~/.config/orca-factory/guard-push'
   ```
 - **Its own GitHub identity** — with a GitHub App set up on the machine, the factory's
-  commits, pushes, PRs and comments are the app's (`<slug>[bot]`), through `as-bot`.
+  commits, pushes, PRs and comments are the app's (`<slug>[bot]`), through `as-bot`. A worker
+  pushes with `as-bot push`, which first has GitHub sign the new commits, so their ids change
+  at the push.
   Merges, and the issues and chats you write, stay yours. The app is a private one on your
   account, with write access to contents, issues, pull requests, actions and workflows,
   and installed on every repo the factory may work in. Its webhook is optional (see
