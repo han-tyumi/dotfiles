@@ -1,7 +1,8 @@
 #!/bin/sh
 # Refuses a force push to, or a deletion of, the default branch, and from a linked
-# worktree every push to it. Git passes the remote's name and URL as arguments and one
-# line per ref on stdin.
+# worktree every push to it. From a worktree that `as-bot setup` prepared it also refuses
+# to push an unsigned commit to a branch. Git passes the remote's name and URL as arguments
+# and one line per ref on stdin.
 remote="$1"
 url="$2"
 
@@ -20,6 +21,18 @@ fi
 git_dir="$(cd "$(git rev-parse --git-dir)" && pwd -P)"
 common_dir="$(cd "$(git rev-parse --git-common-dir)" && pwd -P)"
 
+signs="$(git config --get factory.signs 2>/dev/null)"
+
+# Fails the push when a commit that the remote lacks carries no signature.
+refuse_unsigned() {
+  new_commits="$(git rev-list "$1" --not --remotes)" || exit 1
+  for commit in $new_commits; do
+    git cat-file commit "$commit" | sed '/^$/q' | grep -q '^gpgsig' && continue
+    echo "guard-push: refusing the unsigned commit $commit. Push with \`~/.config/orca-factory/as-bot push\`, which has GitHub sign it first." >&2
+    exit 1
+  done
+}
+
 # The local ref comes first and can hold spaces, as in `main@{1 hour ago}`, so the
 # other fields are taken from the end of the line.
 while IFS= read -r line; do
@@ -28,6 +41,10 @@ while IFS= read -r line; do
   remote_ref="${line##* }"
   line="${line% *}"
   local_oid="${line##* }"
+  case "$signs $remote_ref $local_oid" in
+    # A deletion has no commit to check.
+    "true refs/heads/"*" "*[!0]*) refuse_unsigned "$local_oid" ;;
+  esac
   [ "$remote_ref" = "refs/heads/$default_branch" ] || continue
   if [ "$git_dir" != "$common_dir" ]; then
     echo "guard-push: refusing a push to $default_branch from a linked worktree. Push this worktree's own branch and open a pull request." >&2

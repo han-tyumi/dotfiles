@@ -5291,12 +5291,59 @@ def guarded-clone [is_new: bool]: nothing -> record {
   git-commit $clone | ignore
   git-commit $tree | ignore
 
+  guard-hook $clone
+  {main: $clone, linked: $tree, first: $first, origin: $"($folder)/origin.git"}
+}
+
+def guard-hook [clone: string] {
   let guard = $SCRIPTS | path join ../../dot_config/orca-factory/executable_guard-push | path expand | str replace --all '\' '/'
   let hook = $"($clone)/.git/hooks/pre-push"
   mkdir ($hook | path dirname)
   $"#!/bin/sh\nexec sh '($guard)' \"$@\"\n" | save --force $hook
   if $nu.os-info.name != "windows" { ^chmod +x $hook }
-  {main: $clone, linked: $tree, first: $first, origin: $"($folder)/origin.git"}
+}
+
+# Moves a worktree's branch to a copy of its head that carries a signature.
+def sign-head [tree: string] {
+  let signature = "gpgsig -----BEGIN PGP SIGNATURE-----\n \n stand-in\n -----END PGP SIGNATURE-----"
+  let signed = ^git -C $tree cat-file commit HEAD | str replace "\n\n" $"\n($signature)\n\n"
+    | ^git -C $tree hash-object -t commit -w --stdin | str trim
+  ^git -C $tree update-ref HEAD $signed
+}
+
+def signed-push-cases []: nothing -> list<any> {
+  [
+    [name signs commits push is_refused];
+    ["an unsigned commit" true [unsigned] HEAD:refs/heads/f12-job true]
+    ["an unsigned commit under a signed one" true [unsigned signed] HEAD:refs/heads/f12-job true]
+    ["a signed commit" true [signed] HEAD:refs/heads/f12-job false]
+    ["an unsigned commit to a ref that is no branch" true [unsigned] HEAD:refs/factory/f12-job false]
+    ["an unsigned commit from a worktree that does not sign" false [unsigned] HEAD:refs/heads/f12-job false]
+  ] | each-case "guard-push" {|case|
+    with-env (without-git-config) {
+      let clone = guarded-clone false
+      if $case.signs {
+        ^git -C $clone.main config extensions.worktreeConfig true
+        ^git -C $clone.linked config --worktree factory.signs true
+      }
+
+      # What the worktree's branch already holds is unsigned, and on the remote.
+      ^git -C $clone.linked push --quiet --no-verify origin HEAD:refs/heads/f11-job
+      for commit in $case.commits {
+        git-commit $clone.linked | ignore
+        if $commit == signed { sign-head $clone.linked }
+      }
+      let run = run-ext git ["-C" $clone.linked push origin $case.push]
+      assert equal ($run.exit_code != 0) $case.is_refused $run.stderr
+      if $case.is_refused {
+        assert ($run.stderr has "guard-push: refusing the unsigned commit ") $run.stderr
+        assert equal (rev-of $clone.origin f12-job) ""
+      } else if $case.signs {
+        let deletion = run-ext git ["-C" $clone.linked push origin $":($case.push | split row ':' | last)"]
+        assert equal $deletion.exit_code 0 $deletion.stderr
+      }
+    }
+  }
 }
 
 def push-guard-cases []: nothing -> list<any> {
@@ -13886,13 +13933,17 @@ def app-place [options: record = {}]: nothing -> record {
 }
 
 # Runs as-bot, or a shell command, in a folder with the stand-ins first on the path. Git's
-# bash puts its own folders first, so the path is set inside it.
+# bash puts its own folders first, so the path is set inside it. Should a stand-in not run,
+# the real gh finds no login and no host to reach.
 def run-as-bot-in [folder: string, place: string, arguments: list<string>, --is-command]: nothing -> record {
   let shell = if $nu.os-info.name == "windows" { find-bash (^git --exec-path) } else { "sh" }
   let command = if $is_command { $arguments | first } else { 'exec sh "$script" "$@"' }
   let start = 'bin="$(cd "$1" && pwd -P)/bin"; PATH="$bin:$PATH"; export PATH; cd "$2"; script="$3"; shift 3; '
   let script = $AS_BOT | str replace --all '\' '/'
-  with-env {ORCA_FACTORY_APP: $"($folder)/app", GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: $"($folder)/no-git-config"} {
+  with-env {
+    ORCA_FACTORY_APP: $"($folder)/app", GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: $"($folder)/no-git-config"
+    GH_HOST: "github.invalid", GH_CONFIG_DIR: $"($folder)/no-gh-config"
+  } {
     run-ext $shell ["-c" $"($start)($command)" as-bot $folder $place $script ...(if $is_command { [] } else { $arguments })]
   }
 }
@@ -13927,6 +13978,7 @@ def as-bot-cases []: nothing -> list<any> {
       assert equal (do $config $place.tree user.name) ["octo-bot[bot]"]
       assert equal (do $config $place.tree commit.gpgsign) ["false"]
       assert equal (do $config $place.clone user.name) []
+      assert equal [(do $config $place.tree factory.signs) (do $config $place.clone factory.signs)] [["true"] []]
       assert equal (^git -C $place.tree remote get-url --push origin) "https://github.com/octo-dev/widgets.git"
       assert equal (^git -C $place.clone remote get-url --push origin) "git@github.com:octo-dev/widgets.git"
       assert equal (do $config $place.tree credential.https://github.com.helper | first) ""
@@ -14036,6 +14088,266 @@ def as-bot-cases []: nothing -> list<any> {
   ]
 }
 
+# Stands in for gh as GitHub's call that makes a commit: in the origin beside its folder it
+# writes one with the message, which it reads from stdin only behind `-F message=@-`, and with
+# a signature unless the file `unsigned` is there. It answers as the jq expression of that call prints GitHub's answer. A push that is
+# to be cut off after the first such commit is killed here.
+const COMMIT_API_STAND_IN = r##'#!/bin/sh
+here="$(cd "$(dirname "$0")" && pwd)"
+[ "$GH_TOKEN" = ghs_test ] || { echo "not the app's token: $GH_TOKEN" >&2; exit 1; }
+echo "$*" >> "$here/commit-calls"
+tree=""
+parents=""
+message=""
+from_stdin=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -f | -F)
+      case "$1 $2" in
+        "-F message=@-") from_stdin=yes ;;
+        *" message="*) message="${2#message=}" ;;
+        *" tree="*) tree="${2#tree=}" ;;
+        *" parents[]="*) parents="$parents ${2#*=}" ;;
+      esac
+      shift 2
+      ;;
+    *) shift ;;
+  esac
+done
+export GIT_DIR="$here/../origin.git"
+for object in $tree $parents; do
+  git cat-file -e "$object" || { echo "gh: $object is not there (HTTP 422)" >&2; exit 1; }
+done
+person="octo-bot[bot] <77+octo-bot[bot]@users.noreply.github.com> 1767600000 +0000"
+sha="$({
+  printf 'tree %s\n' "$tree"
+  for parent in $parents; do printf 'parent %s\n' "$parent"; done
+  printf 'author %s\ncommitter GitHub <noreply@github.com> 1767600000 +0000\n' "$person"
+  [ -f "$here/unsigned" ] || printf 'gpgsig -----BEGIN PGP SIGNATURE-----\n \n stand-in\n -----END PGP SIGNATURE-----\n'
+  printf '\n'
+  if [ -n "$from_stdin" ]; then cat; else printf '%s' "$message"; fi
+} | git hash-object -t commit -w --stdin)"
+if [ "$(cat "$here/cut" 2>/dev/null)" = commit ]; then
+  rm "$here/cut"
+  kill -9 "$(cat "$here/pushing")"
+fi
+if [ -f "$here/unsigned" ]; then echo "false $sha unsigned"; else echo "true $sha valid"; fi
+'##
+
+# Runs git, then kills the script that ran it when the file `cut` names the step that the call
+# was.
+const CUTTING_GIT = r##'#!/bin/sh
+here="$(cd "$(dirname "$0")" && pwd)"
+PATH="${PATH#*:}"
+git "$@"
+status=$?
+case "$*" in
+  "push --quiet origin +"*)
+    echo "$PPID" > "$here/pushing"
+    step=objects
+    ;;
+  "fetch --quiet --no-tags origin "*) step=fetched ;;
+  "update-ref "*) step=local ;;
+  "push --set-upstream origin "*) step=pushed ;;
+  *) step=other ;;
+esac
+if [ "$(cat "$here/cut" 2>/dev/null)" = "$step" ]; then
+  rm "$here/cut"
+  kill -9 "$PPID"
+fi
+exit "$status"
+'##
+
+def without-git-config []: nothing -> record {
+  {GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: $"($env.CASE_FOLDERS)/no-git-config"}
+}
+
+# `app-place` with its worktree set up, an origin on disk that holds `main`, the push guard,
+# and the two stand-ins above.
+def push-place []: nothing -> record {
+  let place = app-place {origin: "https://github.com/octo-dev/widgets.git"}
+  let origin = $"($place.folder)/origin.git"
+  ^git init --quiet --bare --initial-branch main $origin
+  ^git -C $origin config uploadpack.allowAnySHA1InWant true
+  let setup = run-as-bot-in $place.folder $place.tree [setup]
+  assert equal $setup.exit_code 0 $setup.stderr
+  ^git -C $place.clone config $"url.($origin | str replace --all '\' '/').insteadOf" "https://github.com/octo-dev/widgets.git"
+  ^git -C $place.clone push --quiet origin main
+  guard-hook $place.clone
+
+  # A setting of the owner's that puts more than was asked for into what `git log` prints.
+  ^git -C $place.clone config log.showSignature true
+  $COMMIT_API_STAND_IN | save --raw --force $"($place.folder)/bin/gh"
+  $CUTTING_GIT | save --raw $"($place.folder)/bin/git"
+  if $nu.os-info.name != "windows" { ^chmod +x $"($place.folder)/bin/git" }
+  let found = run-as-bot-in $place.folder $place.tree ['command -v gh git'] --is-command
+  let stand_ins = [gh git] | each {|name| $"/($place.folder | path basename)/bin/($name)" }
+  assert equal ($found.stdout | lines | zip $stand_ins | where {|pair| not ($pair.0 | str ends-with $pair.1) }) [] $found.stdout
+  assert equal ($found.stdout | lines | length) 2 $found.stdout
+  $place | insert origin_repo $origin
+}
+
+def push-in [place: record, folder: any = null]: nothing -> record {
+  run-as-bot-in $place.folder ($folder | default $place.tree) [push]
+}
+
+def rev-of [repo: string, name: string]: nothing -> string {
+  run-ext git ["-C" $repo rev-parse "--verify" "--quiet" $name] | get stdout | str trim
+}
+
+def commit-file [tree: string, name: string, message: string] {
+  $"($name)\n" | save $"($tree)/($name)"
+  ^git -C $tree add $name
+  ^git -C $tree commit --quiet --message $message
+}
+
+# The commits of a range that carry no signature.
+def unsigned-in [repo: string, range: string]: nothing -> list<string> {
+  ^git -C $repo rev-list $range | lines | where {|commit| (^git -C $repo cat-file commit $commit) !~ '(?m)^gpgsig ' }
+}
+
+def side-refs [place: record]: nothing -> string {
+  ^git -C $place.origin_repo for-each-ref refs/factory | str trim
+}
+
+def sign-cases []: nothing -> list<any> {
+  let message = "feat: \"quoted\" $x `y` ünï\n\nA \\ backslash, `@someone`.\n\nAssisted-by: claude-code:model"
+  let cuts = [
+    [name cut branch_moved];
+    ["signs every new commit, a merge among them" none true]
+    ["finishes a push cut off after the upload" objects false]
+    ["finishes a push cut off after the first signed commit" commit false]
+    ["finishes a push cut off after the fetch" fetched false]
+    ["finishes a push cut off after the local branch moved" local false]
+    ["finishes a push cut off after the push" pushed true]
+  ] | each-case "as-bot push" {|case|
+    with-env (without-git-config) {
+      let place = push-place
+      let tree = $place.tree
+      "#!/bin/sh\n" | save $"($tree)/x"
+      ^git -C $tree add "--chmod=+x" x
+      commit-file $tree a $message
+      let written = ^git -C $tree log --no-show-signature --format=%B -1
+      let first = push-in $place
+      assert equal [$first.exit_code ($first.stdout | str trim)] [0 (rev-of $tree HEAD)] $first.stderr
+      assert equal (rev-of $place.origin_repo f12-job) (rev-of $tree HEAD)
+      assert equal (^git -C $tree log --no-show-signature --format=%B -1) $written
+
+      git-commit $place.clone | ignore
+      ^git -C $place.clone push --quiet origin main
+      commit-file $tree b "Second."
+      ^git -C $tree fetch --quiet origin
+      ^git -C $tree merge --quiet --no-edit origin/main
+      commit-file $tree c "Third."
+      "More.\n" | save --append $"($tree)/a"
+      "Staged.\n" | save $"($tree)/s"
+      ^git -C $tree add s
+      let before = rev-of $place.origin_repo f12-job
+      $case.cut | save $"($place.folder)/bin/cut"
+      let cut = push-in $place
+      assert equal ($cut.exit_code == 0) ($case.cut == none) $cut.stderr
+      # The step that was to be cut off was reached.
+      if $case.cut != none { assert not ($"($place.folder)/bin/cut" | path exists) }
+      assert equal ((rev-of $place.origin_repo f12-job) != $before) $case.branch_moved
+      assert equal (unsigned-in $place.origin_repo $"main..f12-job") []
+
+      ^git -C $tree commit --quiet --message "After the cut."
+      let status = ^git -C $tree status --porcelain --untracked-files=no
+      let files = rev-of $tree "HEAD^{tree}"
+      let messages = ^git -C $tree log --no-show-signature --format=%B origin/main..HEAD
+      let again = push-in $place
+      assert equal [$again.exit_code ($again.stdout | str trim)] [0 (rev-of $tree HEAD)] $again.stderr
+      assert equal (rev-of $place.origin_repo f12-job) (rev-of $tree HEAD)
+      assert equal (unsigned-in $tree origin/main..HEAD) []
+      assert equal (rev-of $tree "HEAD^{tree}") $files
+      assert equal (^git -C $tree log --no-show-signature --format=%B origin/main..HEAD) $messages
+      assert equal (^git -C $tree rev-list --count origin/main..HEAD | into int) 5
+      assert equal (^git -C $tree rev-list --count --merges origin/main..HEAD | into int) 1
+      assert equal (^git -C $tree status --porcelain --untracked-files=no) $status
+      assert equal (^git -C $tree ls-tree HEAD x | str substring 0..<6) "100755"
+      assert equal (run-ext git ["-C" $tree merge-base "--is-ancestor" $before HEAD]).exit_code 0
+      assert equal (side-refs $place) ""
+    }
+  }
+  $cuts ++ [
+    {name: "as-bot push: copies a signed commit that sits on an unsigned one", run: {||
+      with-env (without-git-config) {
+        let place = push-place
+        commit-file $place.tree a "First."
+        commit-file $place.tree b "Second."
+        sign-head $place.tree
+        let signed = rev-of $place.tree HEAD
+        let run = push-in $place
+        assert equal $run.exit_code 0 $run.stderr
+        assert not equal (rev-of $place.tree HEAD) $signed
+        assert equal (rev-of $place.origin_repo f12-job) (rev-of $place.tree HEAD)
+        assert equal (unsigned-in $place.tree origin/main..HEAD) []
+        assert equal (^git -C $place.tree rev-list --count origin/main..HEAD | into int) 2
+      }
+    }}
+    {name: "as-bot push: moves no branch when GitHub does not sign, or a commit is someone else's", run: {||
+      with-env (without-git-config) {
+        let place = push-place
+        commit-file $place.tree a "First."
+        let head = rev-of $place.tree HEAD
+        "" | save $"($place.folder)/bin/unsigned"
+        let unsigned = push-in $place
+        assert equal $unsigned.exit_code 1
+        assert ($unsigned.stderr has $"as-bot: GitHub did not sign its copy of ($head): unsigned") $unsigned.stderr
+        assert equal [(rev-of $place.tree HEAD) (rev-of $place.origin_repo f12-job) (side-refs $place)] [$head "" ""]
+
+        rm $"($place.folder)/bin/unsigned" $"($place.folder)/bin/commit-calls"
+        ^git -C $place.tree -c user.name=dev -c user.email=dev@example.com commit --quiet --allow-empty --message "Theirs."
+        let theirs = rev-of $place.tree HEAD
+        let foreign = push-in $place
+        assert equal $foreign.exit_code 1
+        assert ($foreign.stderr has $"as-bot: ($theirs) is by dev <dev@example.com>, not by the app") $foreign.stderr
+        assert equal [(rev-of $place.tree HEAD) (rev-of $place.origin_repo f12-job) (side-refs $place)] [$theirs "" ""]
+        assert not ($"($place.folder)/bin/commit-calls" | path exists)
+      }
+    }}
+    {name: "as-bot push: refuses a worktree that is not set up, a detached HEAD and the default branch", run: {||
+      with-env (without-git-config) {
+        let place = push-place
+        let refusal = {|folder|
+          let run = push-in $place $folder
+          assert equal [$run.exit_code $run.stdout] [1 ""] $run.stderr
+          $run.stderr | str trim
+        }
+        assert equal (do $refusal $place.clone) "as-bot: run as-bot setup in this worktree first"
+        ^git -C $place.tree switch --quiet --detach
+        assert equal (do $refusal $place.tree) "as-bot: HEAD is detached, so there is no branch to push"
+        ^git -C $place.clone switch --quiet --create elsewhere
+        ^git -C $place.tree switch --quiet main
+        assert equal (do $refusal $place.tree) "as-bot: main is the default branch"
+      }
+    }}
+    {name: "as-bot push: never forces a branch that moved on GitHub, and takes it once merged", run: {||
+      with-env (without-git-config) {
+        let place = push-place
+        commit-file $place.tree a "First."
+        assert equal (push-in $place).exit_code 0
+        ^git -C $place.clone switch --quiet --create theirs f12-job
+        git-commit $place.clone | ignore
+        ^git -C $place.clone push --quiet --no-verify origin theirs:f12-job
+        let theirs = rev-of $place.origin_repo f12-job
+        commit-file $place.tree b "Second."
+        let head = rev-of $place.tree HEAD
+        rm $"($place.folder)/bin/commit-calls"
+        let rejected = push-in $place
+        assert equal [$rejected.exit_code ($rejected.stderr | str trim)] [1 "as-bot: f12-job moved on GitHub: merge origin/f12-job, then push again"]
+        assert equal [(rev-of $place.tree HEAD) (rev-of $place.origin_repo f12-job) (side-refs $place)] [$head $theirs ""]
+        assert not ($"($place.folder)/bin/commit-calls" | path exists)
+        ^git -C $place.tree merge --quiet --no-edit origin/f12-job
+        let merged = push-in $place
+        assert equal $merged.exit_code 0 $merged.stderr
+        assert equal (rev-of $place.origin_repo f12-job) (rev-of $place.tree HEAD)
+        assert equal (unsigned-in $place.tree $"($theirs)..HEAD") []
+      }
+    }}
+  ]
+}
+
 # `only` runs the cases whose name matches this regular expression.
 def main [--only: string = ""] {
   let folder = mktemp --tmpdir --directory | path expand
@@ -14050,8 +14362,8 @@ def main [--only: string = ""] {
     (policy-cases) (routing-cases) (review-row-cases) (text-cases) (path-tag-cases) (report-cases) (state-cases)
     (forgery-cases) (fail-type-cases) (dod-cases) (crew-cases) (transition-cases) (answer-cases) (resume-cases) (early-wake-cases) (combined-cases) (start-cases)
     (brief-header-cases) (carry-cases) (land-cases) (adapter-cases)
-    (stand-in-cases) (refusal-cases) (upkeep-cases) (ownership-cases) (join-cases) (intake-cases) (backlog-cases) (idea-cases) (record-cases) (next-cases) (worker-cases) (look-first-cases) (unchanged-cases) (consult-cases) (push-guard-cases) (followup-cases)
-    (wait-cases) (second-job-cases) (app-cases) (history-cases) (feedback-cases) (as-bot-cases) (owner-words-cases) (issue-cases) (definition-cases) (ask-cases) (landing-cases) (closing-cases) (answered-cases) (changed-output-cases) (dry-run-cases) (usage-cases)
+    (stand-in-cases) (refusal-cases) (upkeep-cases) (ownership-cases) (join-cases) (intake-cases) (backlog-cases) (idea-cases) (record-cases) (next-cases) (worker-cases) (look-first-cases) (unchanged-cases) (consult-cases) (push-guard-cases) (signed-push-cases) (followup-cases)
+    (wait-cases) (second-job-cases) (app-cases) (history-cases) (feedback-cases) (as-bot-cases) (sign-cases) (owner-words-cases) (issue-cases) (definition-cases) (ask-cases) (landing-cases) (closing-cases) (answered-cases) (changed-output-cases) (dry-run-cases) (usage-cases)
     (doctor-cases) (provision-cases) (routing-check-cases) (sweep-cases) (health-cases)
   ] | flatten | where name =~ $only
   let failures = $cases | par-each --keep-order {|case|
